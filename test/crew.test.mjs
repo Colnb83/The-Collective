@@ -1,0 +1,210 @@
+// Drives the real Crew class against a throwaway state dir to prove the runner wiring: load, list, add,
+// persist, resolve, refuse. No agent is started and the live state is never touched.
+// Run with: node test/crew.test.mjs
+import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Crew, keepImportant, readLine } from '../lib/crew.js'
+
+const dir = mkdtempSync(join(tmpdir(), 'crew-check-'))
+const crew = new Crew({ stateDir: dir })
+
+assert.deepEqual(crew.runnerIds(), ['claude', 'kimi', 'grok', 'cursor-agent', 'codex', 'hermes', 'dsh'])
+console.log(`ok   presets: ${crew.runnerIds().join(', ')}`)
+
+crew.addRunner({ id: 'mine', label: 'My Agent', bin: 'mine', argv: ['-p', '{prompt}', '--model', '{model}'] })
+assert.ok(crew.runnerIds().includes('mine'), 'the added runner is listed')
+assert.equal(crew.runners.length, 1)
+console.log('ok   a runner added to a collective is listed')
+
+const reopened = new Crew({ stateDir: dir })
+assert.ok(reopened.runnerIds().includes('mine'), 'the added runner came back after a restart')
+assert.equal(reopened.runners[0].label, 'My Agent')
+console.log('ok   it survives a restart')
+
+let refused
+try { crew.addRunner({ id: 'broken', bin: 'broken' }) } catch (error) { refused = error }
+assert.match(refused?.message ?? '', /\{prompt\}/)
+assert.ok(!crew.runnerIds().includes('broken'), 'a refused runner is not stored')
+console.log('ok   a runner that would never receive the task is refused, and not stored')
+
+// The rule loop, reached the way the host reaches it: through a team member.
+crew.setTeam([{ name: 'Builder', role: 'builds things' }, { name: 'Reviewer' }])
+assert.equal(crew.rulesOf('Builder').sections.length, 0)
+const made = crew.proposeRule('Builder', { summary: 'rewrote the whole file again', edits: [{ op: 'add', id: 'small-diffs', text: 'Change only the lines the task names.' }] })
+assert.equal(crew.ruleSummary().find(entry => entry.name === 'Builder').waiting, 1)
+assert.equal(crew.ruleSummary().find(entry => entry.name === 'Reviewer').waiting, 0, 'a proposal belongs to one agent')
+crew.adoptRule('Builder', made.version, { lesson: 'he said stop rewriting the file' })
+const summary = crew.ruleSummary().find(entry => entry.name === 'Builder')
+assert.equal(summary.sections, 1)
+assert.equal(summary.waiting, 0)
+assert.ok(summary.chars > 0)
+console.log('ok   an agent can propose a rule, and only the owner makes it live')
+
+let offTeam
+try { crew.proposeRule('Nobody', { summary: 'x', edits: [{ op: 'add', id: 'a', text: 'b' }] }) } catch (error) { offTeam = error }
+assert.match(offTeam?.message ?? '', /on the team/)
+console.log('ok   a run that is not on the team cannot propose one')
+
+// ---- long output keeps its important parts (fixed rules, not a summary)
+{
+  const lines = Array.from({ length: 5000 }, (_, index) => `step ${index + 1} went fine`)
+  lines[2499] = 'ERROR: disk full'
+  lines.push('3 failed, 9 passed')
+  const long = lines.join('\n')
+  const kept = keepImportant(long, 4000)
+  assert.ok(kept.length <= 4000, `it is short: ${kept.length}`)
+  assert.ok(kept.includes('ERROR: disk full'), 'the error in the middle is kept')
+  assert.ok(kept.includes('3 failed, 9 passed'), 'the test count at the end is kept')
+  assert.ok(kept.startsWith('step 1 went fine\n'), 'the first line is kept')
+  assert.ok(kept.includes('step 2499 went fine') && kept.includes('step 2502 went fine'), 'a line before the error and lines after it are kept')
+  assert.match(kept, /… 2,488 lines left out here: none of them mentioned an error, a warning or a failed test …/)
+  console.log('ok   5,000 lines come back short with the error in the middle and the test count at the end')
+}
+{
+  const short = 'line one\n  ERROR: something\n\nplan:\n```collective\n{"a": 1}\n```\n'
+  assert.equal(keepImportant(short, 4000), short)
+  // one very long line with the problem in its middle: the problem is still there after trimming
+  const wide = `${'a '.repeat(30000)}Error: the disk is full ${'b '.repeat(30000)}`
+  assert.match(keepImportant(wide, 4000), /Error: the disk is full/)
+  assert.equal(keepImportant('x'.repeat(4000), 4000), 'x'.repeat(4000))
+  console.log('ok   text that fits comes back exactly as it was')
+}
+{
+  const warnings = Array.from({ length: 10000 }, (_, index) => `warning: thing ${index} is old`).join('\n')
+  const kept = keepImportant(warnings, 4000)
+  assert.ok(kept.length <= 4000, `it stays under the cap: ${kept.length}`)
+  assert.match(kept, /… and 9,920 more lines with errors or warnings, left out to keep this short …/)
+  assert.ok(kept.includes('warning: thing 0 is old') && kept.includes('warning: thing 9999 is old'), 'the first and last lines stay')
+  assert.ok(keepImportant(warnings, 300).length <= 300, 'even a very small cap holds')
+  assert.ok(keepImportant('x'.repeat(100000), 1200).length <= 1200, 'one huge line is cut to the cap')
+  assert.ok(keepImportant('x'.repeat(100000), 1200).endsWith('x'), 'and keeps its end')
+  console.log('ok   10,000 warning lines stay under the cap and say how many were left out')
+}
+{
+  assert.ok(!keepImportant(Array.from({ length: 500 }, (_, index) => `terror ${index}: an errorless, failsafe forewarning`).join('\n'), 2000).includes('… and'), 'whole words only: no line here is important')
+  console.log('ok   only whole words count')
+}
+
+// ---- a long shell run still holds its end, and says its exit code
+{
+  const shellDir = mkdtempSync(join(tmpdir(), 'crew-shell-'))
+  const shells = new Crew({ stateDir: shellDir })
+  const run = shells.start({ command: `yes "$(printf '%0120d' 0)" | head -n 4000; echo "ERROR: boom"; exit 3`, cwd: shellDir }, { kind: 'session', id: 's' })
+  await shells.wait([run.id], { timeoutMs: 30000 })
+  assert.equal(run.status, 'failed')
+  assert.ok(run.result.includes('ERROR: boom'), 'the error after 400,000 characters is kept')
+  assert.ok(run.result.endsWith('Exit code: 3'), `it ends with the exit code: …${run.result.slice(-80)}`)
+  assert.ok(run.result.includes("The run's recorded activity is still there to look at."))
+  assert.ok(!run.result.includes('full output'), 'it does not promise the full output')
+  assert.ok(run.result.length < 61000)
+  const small = shells.start({ command: 'echo hello; echo there', cwd: shellDir }, { kind: 'session', id: 's' })
+  await shells.wait([small.id], { timeoutMs: 30000 })
+  assert.equal(small.result, 'hello\nthere\nExit code: 0', 'short output is kept as it was, with its exit code after it')
+  assert.ok(shells.report(run).recent.every(line => line.length <= 520))
+  shells.close()
+  console.log('ok   a shell run printing over 400,000 characters keeps the error at the end and says "Exit code: 3"')
+}
+
+{ // a long line of data in an ordinary result stays whole
+  const crew = new Crew({ stateDir: mkdtempSync(join(tmpdir(), 'crew-line-')) })
+  const worker = crew.start({ command: `printf '{"a":"'; head -c 10000 /dev/zero | tr '\\0' x; printf ' Error: in the middle '; head -c 10000 /dev/zero | tr '\\0' y; echo '"}'` }, { kind: 'session', id: 's' })
+  await crew.wait([worker.id], { timeoutMs: 20000 })
+  const line = String(worker.result).split('\n').find(text => text.startsWith('{'))
+  assert.equal(JSON.parse(line).a.length, 20000 + ' Error: in the middle '.length)
+  console.log('ok   a 20,000 character line in a result is kept whole and can still be read as data')
+  crew.close()
+}
+
+{ // a tool that prints megabytes without a line break must not fill the memory
+  const crew = new Crew({ stateDir: mkdtempSync(join(tmpdir(), 'crew-wide-')) })
+  const before = process.memoryUsage().rss
+  const worker = crew.start({ command: `head -c 500000 /dev/zero | tr '\\0' x; echo; for i in 1 2 3 4 5 6 7 8; do head -c 20000000 /dev/zero | tr '\\0' y; echo; done; echo 'Error: at the end'` }, { kind: 'session', id: 's' })
+  await crew.wait([worker.id], { timeoutMs: 60000 })
+  assert.equal(worker.status, 'done'); assert.match(String(worker.result), /Error: at the end/)
+  assert.ok(String(worker.result).length < 200000, `the result is ${String(worker.result).length} characters`)
+  assert.ok(process.memoryUsage().rss - before < 400e6, `memory grew by ${Math.round((process.memoryUsage().rss - before) / 1e6)} MB`)
+  console.log('ok   very long lines are cut before they are kept, so a noisy tool cannot fill the memory')
+  crew.close()
+}
+
+// ---- stop-time cleanup: the pass, the program and the helpers under it (Runner-Audit U2, P01-P03)
+{
+  const c = new Crew({ stateDir: mkdtempSync(join(tmpdir(), 'crew-stop-')) })
+  const parent = c.start({ command: 'sleep 30' }, { kind: 'session', id: 's' })
+  const helper = c.start({ command: 'sleep 30' }, { kind: 'worker', id: parent.id })
+  const parentPid = parent.pid, helperPid = helper.pid
+  const ticket = [...c.tickets].find(([, id]) => id === parent.id)
+  const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
+  try {
+    assert.ok(ticket, 'a running run holds a pass')
+    assert.ok(alive(helperPid), 'the helper is running under it')
+    c.stop(parent.id)
+    assert.equal(c.tickets.has(ticket[0]), false, 'a stopped run may not act')
+    // stop sends SIGTERM at once, so this settles well inside the 5 s SIGKILL fallback.
+    for (let turn = 0; turn < 40 && (alive(parentPid) || alive(helperPid)); turn++) await new Promise(done => setTimeout(done, 25))
+    assert.equal(alive(parentPid), false, 'the stopped run is gone')
+    assert.equal(alive(helperPid), false, 'the helper under it is gone too')
+    assert.equal(helper.status, 'stopped', 'the helper is reported stopped, not still running')
+  } finally {
+    for (const pid of [parentPid, helperPid]) { try { if (alive(pid)) process.kill(-pid, 'SIGKILL') } catch { /* already gone */ } }
+    c.close()
+  }
+  console.log('ok   stopping a run revokes its pass, and kills the program and the helper under it')
+}
+
+// ---- a structured CLI result carries the answer, the session and the cost; a failed turn is an error (U3, P10-P14)
+{
+  const c = new Crew({ stateDir: mkdtempSync(join(tmpdir(), 'crew-ndjson-')) })
+  c.addRunner({ id: 'probe-claude', bin: 'sh', stream: 'ndjson', parse: 'claude', argv: ['-c',
+    `echo '{"type":"system","subtype":"init","session_id":"s-1"}'; echo '{"type":"result","result":"done","session_id":"s-1","total_cost_usd":0.25,"num_turns":2,"is_error":false}'`,
+    '{prompt}'] })
+  try {
+    const run = c.start({ cli: 'probe-claude', prompt: 'TASK' }, { kind: 'session', id: 's' })
+    await c.wait([run.id], { timeoutMs: 10000 })
+    assert.equal(run.status, 'done')
+    assert.equal(run.result, 'done', 'the CLI final answer is the run result')
+    assert.equal(run.sessionId, 's-1', 'the session id is kept for a follow-up')
+    assert.equal(run.costUsd, 0.25, 'the reported cost is counted against the budget')
+  } finally { c.close() }
+  // The reader is the only place that knows a result marked is_error was a failed turn.
+  const { events } = readLine('claude', '{"type":"result","result":"boom","is_error":true}')
+  assert.ok(events.some(event => event.kind === 'error'), 'a failed turn is shown as an error')
+  console.log('ok   a structured CLI result keeps its answer, session and cost, and a failed turn is an error')
+}
+
+// ---- a child that ignores SIGTERM is still killed when the run ends (Runner-Audit U5, P05)
+{
+  const dir = mkdtempSync(join(tmpdir(), 'crew-stubborn-'))
+  const c = new Crew({ stateDir: dir })
+  let stubborn
+  const alive = () => { try { process.kill(stubborn, 0); return true } catch { return false } }
+  try {
+    const run = c.start({ command: "trap '' TERM; sleep 30 & echo $! > stubborn.pid; echo done", cwd: dir }, { kind: 'session', id: 's' })
+    await c.wait([run.id], { timeoutMs: 12000 })
+    stubborn = Number(readFileSync(join(dir, 'stubborn.pid'), 'utf8'))
+    assert.ok(stubborn > 0, 'the stubborn child wrote its pid')
+    for (let turn = 0; turn < 120 && alive(); turn++) await new Promise(done => setTimeout(done, 100))
+    assert.equal(alive(), false, 'a child that ignores SIGTERM is still killed')
+  } finally {
+    if (stubborn) { try { process.kill(stubborn, 'SIGKILL') } catch { /* already gone */ } }
+    c.close()
+  }
+  console.log('ok   a background child that ignores SIGTERM is killed after the run ends')
+}
+
+// ---- the new pid is on disk at once, before a crash can lose it (Runner-Audit U6, P08)
+{
+  const dir = mkdtempSync(join(tmpdir(), 'crew-save-'))
+  const c = new Crew({ stateDir: dir })
+  try {
+    const run = c.start({ command: 'sleep 5' }, { kind: 'session', id: 's' })
+    assert.ok(existsSync(join(dir, 'workers.json')), 'the state file exists the moment the run starts')
+    const saved = JSON.parse(readFileSync(join(dir, 'workers.json'), 'utf8'))
+    assert.ok(saved.some(worker => worker.id === run.id && worker.pid), 'the pid is on disk before the run can be lost')
+  } finally { c.close() }
+  console.log('ok   a started run is on disk at once, with its pid')
+}
+
+console.log('\ncrew wiring ok')

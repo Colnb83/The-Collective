@@ -1,0 +1,133 @@
+#!/usr/bin/env node
+// `crew` — for a worker that wants helpers of its own. It only works inside a worker the crew started
+// (which sets CREW_URL, CREW_TICKET and CREW_WORKER_ID). The helper shows up under that worker on the Collective page.
+//
+//   crew run <cli> [--name N] [--role R] [--model M] [--as TEAM_MEMBER] [--cwd DIR] [--no-wait] "<task>" [-- extra cli flags]
+//   crew sh  [--name N] [--role R] "<shell command>"
+//   crew wait <id>      crew stop <id>
+// On a task from the board (CREW_TASK_ID is set):
+//   crew comment "text" [--task T-3]
+//   crew status done|in_review|blocked [--note "why"] [--task T-3]
+//   crew task new --to AGENT "title" [--body "details"]     a subtask of the current task
+//       add --hard for a part that needs the agent's strongest model from the start
+//   crew task show T-3        crew tasks
+//   crew search "words"       find earlier tasks and what was said or decided on them
+//   crew merge T-3            bring a finished subtask's files into your own copy of the project
+//   crew ask "question for the owner"
+//   crew goals                the collective's goals and projects
+//   crew rule status          what this run has learned from the owner's corrections
+//   crew rule propose --summary "..." --id name --text "the rule"
+const { CREW_URL: url, CREW_TICKET: token, CREW_WORKER_ID: parent, CREW_TASK_ID: currentTask } = process.env
+const fail = message => { console.error(`crew: ${message}`); process.exit(2) }
+const [verb, ...rest] = process.argv.slice(2)
+if (!verb || verb === '-h' || verb === '--help') {
+  console.log('crew run <cli> [--name N] [--role R] [--model M] [--as MEMBER] [--cwd DIR] [--no-wait] "<task>" [-- extra flags]\ncrew sh [--name N] [--role R] "<shell command>"\ncrew wait <id>\ncrew stop <id>\ncrew comment "text" [--task T-3]\ncrew status done|in_review|blocked [--note "why"] [--task T-3]\ncrew task new --to AGENT "title" [--body "details"]\ncrew task show T-3\ncrew tasks\ncrew search "words"\ncrew merge T-3\ncrew ask "question for the owner"\ncrew goals\ncrew rule status\ncrew rule propose --summary "what you got wrong" --id short-name --text "the rule"')
+  process.exit(0)
+}
+if (!url || !token || !parent) fail('this command only works inside a worker started by the DSH crew add-on')
+const call = async (path, method = 'GET', body) => {
+  const response = await fetch(`${url}/crew/api/${path}`, { method, headers: { 'x-crew-ticket': token, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined })
+  const value = await response.json().catch(() => ({}))
+  if (!response.ok) fail(value.error || `request failed (${response.status})`)
+  return value
+}
+const wait = async id => {
+  for (;;) {
+    const report = await call(`workers/${id}/wait?s=45`)
+    if (report.status !== 'running') {
+      if (report.result) console.log(report.result)
+      if (report.status !== 'done') { console.error(`crew: ${report.name} ${report.status}\n${(report.recent || []).join('\n')}`); process.exit(1) }
+      return
+    }
+  }
+}
+if (verb === 'wait') await wait(rest[0] || fail('which worker?'))
+else if (verb === 'stop') console.log(JSON.stringify(await call(`workers/${rest[0] || fail('which worker?')}/stop`, 'POST')))
+else if (verb === 'run' || verb === 'sh') {
+  const request = { parent, cwd: process.cwd() }
+  const split = rest.indexOf('--')
+  const args = split < 0 ? rest : rest.slice(0, split)
+  if (split >= 0) request.extra_args = rest.slice(split + 1)
+  let noWait = false
+  const words = []
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === '--no-wait') noWait = true
+    else if (['--name', '--role', '--model', '--as', '--cwd', '--reports-to'].includes(arg)) request[arg.slice(2).replace('-', '_')] = args[++i]
+    else words.push(arg)
+  }
+  if (verb === 'sh') request.command = words.join(' ') || fail('give a shell command')
+  else {
+    if (!request.as) request.cli = words.shift() || fail('say which CLI, for example claude, kimi, codex or dsh')
+    request.prompt = words.join(' ') || fail('give the task in quotes')
+  }
+  const started = await call('start', 'POST', request)
+  if (noWait) console.log(started.id); else await wait(started.id)
+} else if (verb === 'merge') {
+  const id = rest[0] || fail('which subtask? crew merge T-n')
+  await call(`tasks/${id}/merge`, 'POST', {})
+  console.log(`merged ${id} into your copy`)
+} else if (verb === 'search') {
+  const query = rest.join(' ').trim() || fail('say what to look for: crew search "words"')
+  const { text } = await call(`search?q=${encodeURIComponent(query)}`)
+  console.log(text.length ? text.join('\n') : `Nothing found for "${query}". Try fewer or different words.`)
+} else if (['comment', 'status', 'task', 'tasks', 'ask', 'goals'].includes(verb)) {
+  const options = {}, words = []
+  for (let i = 0; i < rest.length; i++) {
+    if (['--task', '--note', '--to', '--body'].includes(rest[i])) options[rest[i].slice(2)] = rest[++i]
+    else if (rest[i] === '--hard') options.hard = true
+    else words.push(rest[i])
+  }
+  const task = options.task || currentTask
+  const show = card => console.log(`${card.id} [${card.status}] ${card.assignee ?? 'nobody'}: ${card.title}`)
+  if (verb === 'goals') {
+    const { goals, projects } = await call('goals')
+    for (const goal of goals) console.log(`${goal.id} [${goal.status}] ${goal.title} (${goal.done}/${goal.tasks} tasks done)${goal.parent ? `, part of ${goal.parent}` : ''}${goal.description ? `\n    ${goal.description}` : ''}`)
+    for (const project of projects) console.log(`${project.id} project ${project.name}${project.goal ? `, for ${project.goal}` : ''}`)
+  } else if (verb === 'tasks') { for (const card of (await call('tasks')).tasks) if (!['done', 'cancelled'].includes(card.status)) show(card) }
+  else if (verb === 'comment') { await call(`tasks/${task || fail('which task? use --task T-n')}/comments`, 'POST', { text: words.join(' ') || fail('give the comment in quotes') }); console.log('posted') }
+  else if (verb === 'status') { show(await call(`tasks/${task || fail('which task? use --task T-n')}`, 'PATCH', { status: words[0] || fail('give a status: done, in_review or blocked'), note: options.note })) }
+  else if (verb === 'task' && words[0] === 'new') {
+    const made = await call('tasks', 'POST', { title: words.slice(1).join(' ').replace(/^--subtask\s+/, '') || fail('give the title in quotes'), description: options.body, assignee: options.to || fail('say who gets it: --to AGENT'), parent: options.task, hard: options.hard, subtask: true })
+    show(made); console.log('You will be woken when it is finished, in review or blocked.')
+  } else if (verb === 'task' && words[0] === 'show') {
+    const detail = await call(`tasks/${words[1] || task || fail('which task?')}`)
+    show(detail); if (detail.description) console.log(detail.description)
+    for (const child of detail.subtasks) console.log(`  subtask ${child.id} [${child.status}] ${child.assignee ?? 'nobody'}: ${child.title}`)
+    for (const entry of detail.thread.filter(item => item.kind !== 'run').slice(-30)) console.log(`[${entry.at.slice(0, 16).replace('T', ' ')}] ${entry.by}: ${entry.text}`)
+  } else if (verb === 'ask') {
+    const asked = await call('approvals', 'POST', { text: words.join(' ') || fail('give the question in quotes'), taskId: options.task })
+    const deadline = Date.now() + 100000
+    for (;;) {
+      const answer = await call(`approvals/${asked.id}/wait?s=45`)
+      if (answer.status === 'approved' || answer.status === 'denied') { console.log(`${answer.status.toUpperCase()}${answer.note ? `: ${answer.note}` : ''}`); break }
+      if (Date.now() > deadline) { console.log('No answer yet. Set this task to blocked with a note and stop. You will be woken with the answer.'); break }
+    }
+  } else fail('usage: crew task new --to AGENT "title" | crew task show T-n')
+} else if (verb === 'rule') {
+  // What this run has learned, and how to propose one more rule from a correction the owner just made.
+  const options = {}, words = []
+  for (let i = 0; i < rest.length; i++) {
+    if (['--summary', '--id', '--text', '--title', '--order', '--op', '--agent'].includes(rest[i])) options[rest[i].slice(2)] = rest[++i]
+    else words.push(rest[i])
+  }
+  const what = words[0] ?? 'status'
+  if (what === 'status') {
+    const view = await call(`rules${options.agent ? `?agent=${encodeURIComponent(options.agent)}` : ''}`)
+    console.log(`${view.adoptedSpecId ? `adopted ${view.adoptedSpecId}` : 'nothing adopted yet'} · ${view.sections.length} rule(s), ${view.totalChars} characters, ${view.proposalCount} waiting`)
+    for (const section of view.sections) console.log(`  ${section.id} (${section.chars} chars) ${section.title}`)
+    for (const proposal of view.proposals) console.log(`  waiting ${proposal.id}: ${proposal.summary || '(no summary)'}`)
+    for (const lesson of view.lessons) console.log(`  lesson: ${lesson.text}`)
+  } else if (what === 'propose') {
+    const op = options.op ?? 'add'
+    if (!options.id) fail('crew rule propose --summary "what you got wrong" --id short-name --text "the rule"')
+    if (op !== 'remove' && !options.text) fail('a rule needs --text: the rule itself, imperative and specific')
+    const edit = { op, id: options.id }
+    if (options.title !== undefined) edit.title = options.title
+    if (options.text !== undefined) edit.text = options.text
+    if (options.order !== undefined) edit.order = Number(options.order)
+    const made = await call('rules/propose', 'POST', { summary: options.summary, edits: [edit] })
+    console.log(`${made.created ? 'proposed' : 'already proposed'} ${made.version} · ${made.totalChars} characters once adopted (${made.waiting} waiting for the owner)`)
+    console.log('This is a proposal. It applies to your next run only if the owner adopts it.')
+  } else fail('crew rule status | crew rule propose --summary "..." --id name --text "..." [--op add|update|remove]')
+} else fail(`unknown command ${verb}`)

@@ -1,0 +1,58 @@
+{
+  "name": "dsh-crew-voice",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Optional local voice for the Collective: speech to text and text to speech. Installed by ../add-voice.sh; the add-on itself stays dependency-free.",
+  "type": "module",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "crew": {
+    "model": "onnx-community/moonshine-base-ONNX",
+    "dtype": "q4",
+    "speak": {
+      "model": "onnx-community/Supertonic-TTS-ONNX",
+      "voice": "M5",
+      "speed": 1.05,
+      "voices": [
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5",
+        "M1",
+        "M2",
+        "M3",
+        "M4",
+        "M5"
+      ],
+      "revision": "cff123c84b0655d9d647641f1b532c3cbb8f7faa",
+      "files": {
+        "config.json": 247,
+        "tokenizer_config.json": 119,
+        "tokenizer.json": 2038,
+        "onnx/voice_decoder.onnx": 59921,
+        "onnx/text_encoder.onnx": 433169,
+        "onnx/latent_denoiser.onnx": 398102,
+        "onnx/text_encoder.onnx_data": 28426752,
+        "onnx/latent_denoiser.onnx_data": 132098880,
+        "onnx/voice_decoder.onnx_data": 101353472
+      },
+      "voiceBytes": 51712
+    },
+    "revision": "b1e9b6aae3c3c7298f10c3798393fdf38e8fbbad",
+    "files": {
+      "config.json": 922,
+      "tokenizer_config.json": 135735,
+      "generation_config.json": 147,
+      "preprocessor_config.json": 128,
+      "tokenizer.json": 3761754,
+      "onnx/encoder_model_q4.onnx": 24755792,
+      "onnx/decoder_model_merged_q4.onnx": 72781828
+    }
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^4.3.2"
+  }
+}
