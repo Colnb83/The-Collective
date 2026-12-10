@@ -2,7 +2,7 @@
 
 An add-on for DeepSeek Harness (DSH) that gives it a team of agents, the way Paperclip has one. You stay in DSH; **The Collective** appears in its sidebar.
 
-Agents can run on **any model your DSH knows** (local models included), or on the Claude, Codex, Kimi or Grok command-line tools. You can mix them in one collective.
+Agents can run on **any model your DSH knows** (local models included), or on the Claude, Codex, Kimi, Grok or Google Antigravity (`agy`) command-line tools. You can mix them in one collective.
 
 - **Say it or type it.** One line on every screen takes an order in plain words, typed or spoken: "tell Tester to run the tests again", "open inbox", "stop everything". It shows what it will do before it does it.
 - **Simple or full.** A simple view with a few screens and tips for people new to this, and a full view with every screen, every setting and keyboard shortcuts.
@@ -59,7 +59,7 @@ The pictures below show a small demo collective. There are nine looks, chosen in
 - Node 22 or newer (DSH already needs it), plus `git` and `bash`. Linux and macOS; on Windows use WSL.
 - DSH must have been started once, so that its `web` profile exists. The Collective installs into that profile.
 - To install: a connection to github.com. For voice also `npm`, and connections to registry.npmjs.org and huggingface.co.
-- Optional: the `claude`, `kimi`, `grok` or `codex` command-line tools, signed in, if you want agents to run on those. Without them, agents can run on DSH itself.
+- Optional: the `claude`, `kimi`, `grok`, `codex` or `agy` command-line tools, signed in, if you want agents to run on those. Without them, agents can run on DSH itself.
 - Optional: a microphone, for voice. See "Voice" below.
 
 It is built to run on an ordinary computer. The page is plain HTML and CSS with light animation that pauses when you are not looking at it, and voice uses a small speech model that runs on a normal processor, with no graphics card.
@@ -169,7 +169,7 @@ These use the full view (press **Show more** at the bottom left if you only see 
 | Name | What you will call it, for example `Builder`. |
 | Role | A few words on what it is for. |
 | Reports to | You, or another agent. This is what builds the hierarchy: an agent can hand work to the agents that report to it. |
-| Runs on | `claude`, `kimi`, `grok`, `codex` (OpenAI Codex), `cursor-agent`, `hermes`, or `dsh` (DSH itself, on any of its models). A session can add another command-line tool with the `runner_add` tool. **If you leave this at "nothing", tasks will not start the agent by themselves.** |
+| Runs on | `claude`, `kimi`, `grok`, `codex` (OpenAI Codex), `agy` (Google Antigravity: Gemini models, and Claude models on Google's allowance), `cursor-agent`, `hermes`, or `dsh` (DSH itself, on any of its models). A session can add another command-line tool with the `runner_add` tool. **If you leave this at "nothing", tasks will not start the agent by themselves.** |
 | Model | For `dsh`: pick from the list of models your DSH knows, or leave it on your DSH default. For the others: the model name that tool expects, or empty for its default. |
 | Extra flags | Extra options for the command-line tool, for example permission flags. |
 | Standing instructions | How this agent should always work. Added to every task it gets. |
@@ -371,8 +371,9 @@ Every task with a folder has a **What changed** button: the list of files it tou
 - Claude reports its own cost, which is used as it is.
 - For an agent that runs on `dsh` or `codex`, enter the **token price** of its model (dollars per million input, cached input and output tokens) and the cost of each run is worked out from the tokens it used. Leave the prices empty for a free local model.
 - Kimi and Grok do not report tokens or cost, so their runs show no cost.
+- `agy` reports the tokens each run used but no cost: it draws on your Google Antigravity allowance, not a per-token bill. `agy usage` shows what is left this week and in the current five hours.
 - Set a **monthly budget** on an agent and it is paused when it gets there. A run that goes over in the middle is stopped. The pause lifts by itself when a new month starts or you raise the budget; Resume also works.
-- Because Kimi and Grok report no cost, a money budget cannot hold them. Set **Most runs in a month** on such an agent instead.
+- Because Kimi, Grok and `agy` report no cost, a money budget cannot hold them. Set **Most runs in a month** on such an agent instead.
 - **Settings → This collective** has a limit for the whole collective. When it is reached every agent waits and running work is stopped, until you raise it or the month ends.
 
 ## Cheap first, strong when needed
@@ -487,12 +488,21 @@ Agents run as you, on your machine, with whatever permissions their tool gives t
 | The page feels slow | Settings → Movement → Off. |
 | **The Collective** is not in the sidebar | Restart DSH after running `add-to-web.sh`, then refresh the page. |
 | A task sits there and nothing starts | Open the task: it says why. Most often the agent has nothing under **Runs on**, is paused, or has reached its budget. |
-| A `claude`, `kimi`, `grok` or `codex` agent fails at once | Run that tool by hand in a terminal to check it is installed and signed in. |
+| A `claude`, `kimi`, `grok`, `codex` or `agy` agent fails at once | Run that tool by hand in a terminal to check it is installed and signed in. |
 | A `dsh` agent fails with an unknown model | Open the agent on the Org page and pick the model again from the list. |
 
 When a run fails, the task says in plain words what went wrong: whether the tool could not sign in, ran out of allowance, was not found on this computer, did not recognise the model name, could not connect, or the computer's disk is full. For anything else it says that The Collective does not recognise the error rather than guessing, and the tool's own words stay in the run's log. **Try again** wakes the agent for another go, the same as commenting on the task; it does not happen by itself. A button beside it opens that agent's settings, so you can fix what the message names. On the command line, `try T-3 again` does the same for task T-3.
 
 Long command output is shortened by fixed rules, not by a model: the beginning and the end are kept, together with every line that mentions an error, a warning or a failed test and a little around it, and a note says how many lines were left out. Output that is short enough is shown exactly as it was. A finished shell command also says its exit code. When output is shortened, the note still says how many lines were left out, the exit code is still shown, and the run's recorded activity stays available on the run's page.
+
+## Google Antigravity (`agy`)
+
+Checked with `agy` 1.5.28, signed in, on a real task: the agent wrote a file in its own copy, committed it and marked its task done with the `crew` command.
+
+- Pick `agy` under **Runs on**; the model list comes from `agy models` (Gemini 4 models, and Claude Sonnet and Opus on Google's allowance).
+- A run carries on its earlier conversation, as Claude and Kimi runs do.
+- In print mode `agy` runs commands and edits files without asking. To restrict its terminal, add `--sandbox` under **Extra flags**.
+- Its answer is shown once it is complete, not word by word.
 
 ## Where things are kept
 

@@ -10,7 +10,7 @@ import { Crew, keepImportant, readLine } from '../lib/crew.js'
 const dir = mkdtempSync(join(tmpdir(), 'crew-check-'))
 const crew = new Crew({ stateDir: dir })
 
-assert.deepEqual(crew.runnerIds(), ['claude', 'kimi', 'grok', 'cursor-agent', 'codex', 'hermes', 'dsh'])
+assert.deepEqual(crew.runnerIds(), ['claude', 'kimi', 'grok', 'cursor-agent', 'codex', 'agy', 'hermes', 'dsh'])
 console.log(`ok   presets: ${crew.runnerIds().join(', ')}`)
 
 crew.addRunner({ id: 'mine', label: 'My Agent', bin: 'mine', argv: ['-p', '{prompt}', '--model', '{model}'] })
@@ -208,3 +208,29 @@ console.log('ok   a run that is not on the team cannot propose one')
 }
 
 console.log('\ncrew wiring ok')
+
+// agy (Google Antigravity): lines as agy 1.5.28 printed them, shortened
+{
+  const init = readLine('agy', '{"event":"init","conversation_id":"c-1","init":{"model":"gemini-4-neon-low","cwd":"/x","tools":["run_command"]}}')
+  assert.equal(init.session, 'c-1', 'agy: the conversation id is kept so the next run can carry on')
+  assert.ok(init.events.some(event => event.kind === 'info' && event.text === 'started on gemini-4-neon-low'))
+  const call = readLine('agy', '{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls /nonexistent-dir"}}}}')
+  assert.equal(call.events[0].kind, 'tool')
+  assert.match(call.events[0].text, /run_command/)
+  assert.match(call.events[0].text, /nonexistent-dir/)
+  const failed = readLine('agy', '{"event":"step_update","step_update":{"conversation_id":"c-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls /nonexistent-dir"},"output":"Command exited with code 2.\\n\\nCommand output:\\nls: cannot access"}}}')
+  assert.equal(failed.events[0].kind, 'error', 'agy: a command that exits non-zero is shown as an error')
+  const fine = readLine('agy', '{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"pwd"},"output":"Command exited with code 0.\\n/x"}}}')
+  assert.equal(fine.events[0].kind, 'result')
+  const fragment = readLine('agy', '{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"agent_response","text_delta":"Running "}}')
+  assert.equal(fragment.events.length, 0, 'agy: answer fragments are not shown one by one')
+  const spent = readLine('agy', '{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","usage":{"input_tokens":2299,"output_tokens":98,"thinking_tokens":59,"cache_read_tokens":8532,"total_tokens":2397}}}')
+  assert.deepEqual(spent.usage, { input: 2299, cached: 8532, output: 157 })
+  assert.equal(spent.tokens, 2397)
+  const done = readLine('agy', '{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"all done","num_turns":1}}')
+  assert.equal(done.final, 'all done')
+  assert.ok(done.events.some(event => event.kind === 'say' && event.text === 'all done'))
+  assert.ok(!done.events.some(event => event.kind === 'error'))
+  const bad = readLine('agy', '{"event":"result","result":{"conversation_id":"c-1","status":"FAILED","response":""}}')
+  assert.ok(bad.events.some(event => event.kind === 'error' && event.text === 'FAILED'), 'agy: a failed result is shown as an error')
+}

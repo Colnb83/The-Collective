@@ -1,7 +1,7 @@
 // Checks the runner table without DSH, a model, or a signed-in CLI: only the argv arithmetic.
 // Run with: node test/runners.test.mjs
 import assert from 'node:assert/strict'
-import { PRESETS, buildArgv, commandFor, normalizeRunner, presetIds, runnerFor, runnerIds } from '../lib/runners.js'
+import { PRESETS, buildArgv, commandFor, normalizeRunner, presetIds, readModels, runnerFor, runnerIds } from '../lib/runners.js'
 
 let passed = 0
 const check = (name, fn) => {
@@ -14,7 +14,7 @@ const hermes = PRESETS.hermes
 const codex = PRESETS.codex
 
 check('the presets changed by this edit are all there', () => {
-  for (const id of ['claude', 'kimi', 'grok', 'cursor-agent', 'codex', 'hermes', 'dsh']) assert.ok(presetIds().includes(id), `${id} is missing`)
+  for (const id of ['claude', 'kimi', 'grok', 'cursor-agent', 'codex', 'agy', 'hermes', 'dsh']) assert.ok(presetIds().includes(id), `${id} is missing`)
   assert.equal(runnerFor('zcode'), undefined, 'zcode was removed')
 })
 
@@ -116,3 +116,11 @@ check('a collective runner is found by id and by label, before the presets', () 
 })
 
 console.log(`\n${passed} checks passed${process.exitCode ? ' - with failures above' : ''}`)
+
+// agy lists its models as name, tab, label, under a heading line
+{
+  const listed = readModels('columns', 'Fetching available models...\ngemini-4-neon-low\tGemini 4 Neon (Low)\nclaude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n')
+  assert.deepEqual(listed.map(entry => entry.value), ['gemini-4-neon-low', 'claude-sonnet-5-5-medium'])
+  assert.equal(listed[0].label, 'Gemini 4 Neon (Low) (gemini-4-neon-low)')
+  assert.equal(normalizeRunner({ id: 'mine', bin: 'x', argv: ['{prompt}'], models: { argv: ['models'], read: 'columns' } }).models.read, 'columns')
+}
