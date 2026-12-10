@@ -370,7 +370,7 @@ Every task with a folder has a **What changed** button: the list of files it tou
 
 - Claude reports its own cost, which is used as it is.
 - For an agent that runs on `dsh` or `codex`, enter the **token price** of its model (dollars per million input, cached input and output tokens) and the cost of each run is worked out from the tokens it used. Leave the prices empty for a free local model.
-- Kimi and Grok do not report tokens or cost, so their runs show no cost.
+- Kimi does not report tokens or cost, so its runs show no cost. Grok reports the tokens each run used but no cost.
 - `agy` reports the tokens each run used but no cost: it draws on your Google Antigravity allowance, not a per-token bill. `agy usage` shows what is left this week and in the current five hours.
 - Set a **monthly budget** on an agent and it is paused when it gets there. A run that goes over in the middle is stopped. The pause lifts by itself when a new month starts or you raise the budget; Resume also works.
 - Because Kimi, Grok and `agy` report no cost, a money budget cannot hold them. Set **Most runs in a month** on such an agent instead.
@@ -495,6 +495,15 @@ When a run fails, the task says in plain words what went wrong: whether the tool
 
 Long command output is shortened by fixed rules, not by a model: the beginning and the end are kept, together with every line that mentions an error, a warning or a failed test and a little around it, and a note says how many lines were left out. Output that is short enough is shown exactly as it was. A finished shell command also says its exit code. When output is shortened, the note still says how many lines were left out, the exit code is still shown, and the run's recorded activity stays available on the run's page.
 
+## Grok
+
+Checked with `grok` 1.0.106, signed in with grok.com, on a real task: the agent wrote a file in its own copy, committed it and marked its task done with the `crew` command.
+
+- Pick `grok` under **Runs on**; the model list comes from `grok models`.
+- Its activity is shown step by step: what it said, its thinking (folded away), each command and file change, and the tokens it used.
+- A run carries on its earlier conversation.
+- In single-prompt mode it runs commands and edits files without asking. Its own `--permission-mode` and `--sandbox` options can be added under **Extra flags**.
+
 ## Google Antigravity (`agy`)
 
 Checked with `agy` 1.5.28, signed in, on a real task: the agent wrote a file in its own copy, committed it and marked its task done with the `crew` command.
@@ -507,10 +516,6 @@ Checked with `agy` 1.5.28, signed in, on a real task: the agent wrote a file in 
 ## Where things are kept
 
 `~/.dsh/state/crew/`: `team.json` (agents), `board.json` (tasks, goals, routines, questions), `workers.json` (runs), and one activity log per run in `logs/`. Other collectives are in `companies/<name>/` with the same files. The voice model, if you installed it, is in `~/the-collective/voice/`. Your view settings are kept in the browser.
-
-## Not included
-
-Step-by-step activity for Grok (it shows plain output).
 
 ## Codex: not yet proven
 
