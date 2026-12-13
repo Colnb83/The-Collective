@@ -1,9 +1,10 @@
 // The board, end to end, against a throwaway state folder. The agents are a tiny shell command that waits a moment
 // and prints a report, so nothing real is started and the live state is never touched.
 // Run with: node test/board.test.mjs
+import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Crew } from '../lib/crew.js'
@@ -23,6 +24,22 @@ const make = ({ maxRunning = 12, seconds = 0.2, script = `sleep ${seconds}; echo
   crew.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', script, '{prompt}'] })
   crew.setTeam([{ name: 'Boss', cli: 'fake' }, { name: 'W1', cli: 'fake', reportsTo: 'Boss' }, { name: 'W2', cli: 'fake', reportsTo: 'Boss' }, { name: 'Lone', cli: 'fake' }])
   return { crew, board, dir }
+}
+/** A throwaway git project folder with one saved starting file. */
+const makeRepo = () => {
+  const repo = mkdtempSync(join(tmpdir(), 'board-attempts-repo-'))
+  const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'main'); writeFileSync(join(repo, 'readme.txt'), 'start\n'); git('add', '-A'); git('commit', '-q', '-m', 'start')
+  return { repo, git }
+}
+/** A board with four workers under Boss, its own git project, and a stand-in that writes a file named after the agent. */
+const attemptSetup = ({ argv = ['-c', 'echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report', '{prompt}'], ...rest } = {}) => {
+  const { repo, git } = makeRepo()
+  const made = make(rest)
+  made.crew.addRunner({ id: 'fake', bin: 'sh', argv })
+  made.crew.setTeam([{ name: 'Boss', cli: 'fake' }, { name: 'W1', cli: 'fake', reportsTo: 'Boss' }, { name: 'W2', cli: 'fake', reportsTo: 'Boss' }, { name: 'W3', cli: 'fake', reportsTo: 'Boss' }, { name: 'W4', cli: 'fake', reportsTo: 'Boss' }])
+  made.repo = repo; made.git = git; made.project = made.board.saveProject({ name: 'app', cwd: repo, isolate: true })
+  return made
 }
 /** A throwaway git repository with one commit, for tasks that work in their own copy of a project. */
 const newRepo = () => {
@@ -306,6 +323,10 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
     ['Error: unknown model "gpt-x-99"', 'model'], ['model_not_found', 'model'], ['The model `mega-1` does not exist', 'model'],
     ['getaddrinfo ENOTFOUND api.example.com', 'connection'], ['connect ECONNREFUSED 127.0.0.1:443', 'connection'],
     ['curl: (6) Could not resolve host: example.com', 'connection'], ['TypeError: fetch failed', 'connection'],
+    ['dsh: TRANSPORT: DeepSeek Messages transport failed', 'connection'],
+    ['model listing from https://api.deepseek.com/models failed (LlmError: could not reach https://api.deepseek.com/models)', 'connection'],
+    ['"message": "The model did not answer within 300s, the headless retry deadline.", "error_kind": "retry_deadline"', 'connection'],
+    ['dsh: session "28cc2f98-f12b" does not exist; omit --session-id to start a new Session', 'session'],
     ['ENOSPC: no space left on device, write', 'disk'], ['write error: No space left on device', 'disk'],
     ['boom', 'unknown'],
   ]
@@ -430,6 +451,357 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
   ok('a stuck part reaches the owner only when it is not with its boss; everything else is told as before')
   await quiet(crew)
   board.stop()
+}
+
+{ // ---- two, three or four agents: one unassigned starting task and one ordinary top-level attempt each
+  const { crew, board, project, git, repo } = attemptSetup()
+  const agents = ['W1', 'W2', 'W3', 'W4']
+  for (const count of [2, 3, 4]) {
+    const start = board.create({ title: `try ${count}`, description: 'The same details for every attempt.', project: project.id, hard: true, attempts: agents.slice(0, count), attemptKey: `press-${count}`, by: 'you' })
+    assert.equal(start.assignee, undefined)
+    assert.equal(start.parent, undefined)
+    assert.equal(start.copy, undefined)
+    assert.equal(start.runs.length, 0)
+    assert.equal(start.group.attempts.length, count)
+    assert.equal(board.children(start.id).length, 0, 'attempts are ordinary top-level tasks, not subtasks')
+    const dirs = new Set()
+    for (const [index, id] of start.group.attempts.entries()) {
+      const task = board.get(id)
+      assert.equal(task.assignee, agents[index])
+      assert.equal(task.parent, undefined)
+      assert.equal(task.attemptOf, start.id)
+      assert.equal(task.title, start.title)
+      assert.equal(task.description, start.description)
+      assert.equal(task.project, start.project)
+      assert.equal(task.hard, true)
+      assert.ok(task.copy && existsSync(task.copy.dir), `${id} has its own copy`)
+      assert.equal(task.copy.into, repo); assert.equal(task.copy.base, git('rev-parse', 'HEAD'))
+      dirs.add(task.copy.dir); assert.match(task.copy.branch, new RegExp(`${id}$`))
+    }
+    assert.equal(dirs.size, count, 'every attempt works in a separate folder')
+    assert.equal(readFileSync(join(repo, 'readme.txt'), 'utf8'), 'start\n', 'the project is not touched')
+    await until(() => board.groupState(start) === 'ended', `the ${count} attempts to finish`)
+    assert.equal(start.status, 'in_review')
+    assert.equal(board.attemptsOf(start).every(task => task.status === 'in_review'), true)
+    assert.equal(git('status', '--porcelain'), '')
+    assert.equal(existsSync(join(repo, 'W1.txt')), false)
+  }
+  ok('two, three and four attempts make one unassigned starting task and ordinary top-level attempts, each with the same task and its own copy')
+  await quiet(crew); board.stop()
+}
+
+{ // ---- invalid groups are refused before anything is made
+  const { crew, board, project, repo } = attemptSetup()
+  const shared = board.saveProject({ name: 'shared', cwd: repo, isolate: false })
+  const notGit = mkdtempSync(join(tmpdir(), 'board-attempts-not-git-'))
+  const plain = board.saveProject({ name: 'no git', cwd: notGit, isolate: true })
+  const emptyRepo = mkdtempSync(join(tmpdir(), 'board-attempts-empty-'))
+  execFileSync('git', ['-C', emptyRepo, 'init', '-q', '-b', 'main'])
+  const empty = board.saveProject({ name: 'empty git', cwd: emptyRepo, isolate: true })
+  const parent = board.create({ title: 'a parent', by: 'you' })
+  const before = board.list().length
+  const refuses = (setup, expected) => { assert.throws(() => board.create({ title: 'several', project: project.id, by: 'you', ...setup }), expected); assert.equal(board.list().length, before, `nothing made for ${expected}`) }
+  refuses({ attempts: ['W1'] }, /at least two/)
+  refuses({ attempts: ['Boss', 'W1', 'W2', 'W3', 'W4'] }, /at most four/)
+  refuses({ attempts: ['W1', 'w1'] }, /chosen twice/)
+  refuses({ attempts: ['W1', 'Ghost'] }, /Nobody called Ghost/)
+  refuses({ project: shared.id, attempts: ['W1', 'W2'] }, /works in one shared folder/)
+  refuses({ project: plain.id, attempts: ['W1', 'W2'] }, /no project folder that is a git repository/)
+  refuses({ project: empty.id, attempts: ['W1', 'W2'] }, /nothing saved in git yet/)
+  refuses({ parent: parent.id, attempts: ['W1', 'W2'] }, /not for a part of another task/)
+  refuses({ assignee: 'W1', attempts: ['W2', 'W3'] }, /Leave the agent empty/)
+  refuses({ by: 'Boss', attempts: ['W1', 'W2'] }, /Only the owner/)
+  refuses({ project: undefined, attempts: ['W1', 'W2'] }, /need a project/)
+  refuses({ attempts: 'W1' }, /Choose two to four/)
+  ok('one, five, duplicates, an unknown agent, a shared or non-git project, a parent, an assignee and an agent caller are all refused, and nothing is made')
+  board.stop(); await quiet(crew)
+}
+
+{ // ---- a repeated press with the same attemptKey returns the same group and makes nothing new
+  const { crew, board, project } = attemptSetup()
+  const start = board.create({ title: 'only once', project: project.id, attempts: ['W1', 'W2'], attemptKey: 'press-once', by: 'you' })
+  const count = board.list().length
+  const again = board.create({ title: 'only once', project: project.id, attempts: ['W1', 'W2'], attemptKey: '  press-once  ', by: 'you' })
+  assert.equal(again.id, start.id)
+  assert.equal(board.list().length, count)
+  assert.deepEqual(again.group.attempts, start.group.attempts)
+  assert.equal(board.get(start.group.attempts[0]).assignee, 'W1')
+  const other = board.create({ title: 'a second group', project: project.id, attempts: ['W3', 'W4'], attemptKey: 'press-once-2', by: 'you' })
+  assert.notEqual(other.id, start.id); assert.equal(board.list().length, count + 3)
+  ok('the same attemptKey returns the same group and makes nothing new; a different key makes a second group')
+  await quiet(crew); board.stop()
+}
+
+{ // ---- attempts still wait under the existing run limits and pauses
+  const { crew, board, project } = attemptSetup({ maxRunning: 1 })
+  const start = board.create({ title: 'many at once', project: project.id, attempts: ['W1', 'W2', 'W3', 'W4'], by: 'you' })
+  const attempts = board.attemptsOf(start)
+  assert.equal(crew.running().length, 1, 'only one place is used')
+  assert.equal(attempts[0].runs.length, 1)
+  assert.equal(attempts.slice(1).every(task => task.runs.length === 0 && task.queued === true), true)
+  assert.match(attempts[1].waiting, /free place/)
+  assert.throws(() => board.keepAttempt(start.id, attempts[0].id), new RegExp(`still going: .*${attempts[1].id} \\(${attempts[1].assignee}\\)`))
+  ok('attempts wait for a free place under the existing limit on agents working at once')
+  await until(() => board.groupState(start) === 'ended', 'every queued attempt to have its turn')
+  assert.equal(board.attemptsOf(start).every(task => task.status === 'in_review'), true)
+  ok('every waiting attempt starts by itself and finishes in its own copy')
+  crew.member('W2').paused = true
+  const paused = board.create({ title: 'one agent paused', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+  const pausedTask = paused.group.attempts.map(id => board.get(id)).find(task => task.assignee === 'W2')
+  assert.equal(pausedTask.runs.length, 0)
+  assert.match(pausedTask.waiting, /paused/)
+  delete crew.member('W2').paused
+  board.wake(pausedTask)
+  await until(() => pausedTask.status === 'in_review', 'the unpaused attempt to finish')
+  ok('a paused agent\'s attempt waits, and goes on once the pause is lifted')
+  const used = board.create({ title: 'a run already used', assignee: 'W4', by: 'you', project: project.id })
+  await until(() => used.status === 'in_review', 'the counted run to finish')
+  crew.member('W4').maxRunsMonth = 1
+  const budget = board.create({ title: 'one agent over its runs', project: project.id, attempts: ['W3', 'W4'], by: 'you' })
+  const over = budget.group.attempts.map(id => board.get(id)).find(task => task.assignee === 'W4')
+  assert.equal(over.runs.length, 0)
+  assert.match(over.waiting, /reached its budget/)
+  assert.equal(crew.member('W4').pausedWhy, 'budget')
+  crew.member('W4').maxRunsMonth = 5
+  board.wake(over)
+  await until(() => over.status === 'in_review', 'the over-budget attempt to finish')
+  ok('an attempt by an agent over its monthly runs waits, and goes on when the budget is raised')
+  await quiet(crew); board.stop()
+}
+
+{ // ---- keep only after every attempt has ended, and only a finished one
+  const { crew, board, project } = attemptSetup({ argv: ['-c', 'if [ "$CREW_AGENT" = W1 ]; then echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report; else sleep 30; echo late; fi', '{prompt}'] })
+  const start = board.create({ title: 'wait for all', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+  const [done, slow] = board.attemptsOf(start)
+  await until(() => done.status === 'in_review' && board.runningNow(slow), 'the first attempt to finish while the second runs')
+  assert.equal(board.attemptState(done), 'finished')
+  assert.equal(board.attemptState(slow), 'working')
+  assert.throws(() => board.keepAttempt(start.id, done.id), /Some work is still going: /)
+  board.stopAttempts(start.id)
+  await quiet(crew)
+  assert.equal(board.attemptState(slow), 'stopped')
+  assert.equal(board.groupState(start), 'ended')
+  assert.throws(() => board.keepAttempt(start.id, slow.id), /did not finish its work \(it was stopped\)/)
+  board.update(done.id, { by: 'you', status: 'cancelled' })
+  assert.equal(board.groupState(start), 'none_finished')
+  assert.throws(() => board.keepAttempt(start.id, done.id), /did not finish its work \(it was cancelled\)/)
+  assert.throws(() => board.keepAttempt(start.id, 'T-999'), /is not one of the attempts at/)
+  assert.throws(() => board.keepAttempt(start.id, done.id, 'W1'), /Only the owner/)
+  ok('keep waits for every attempt, and refuses a stopped, cancelled, unknown or agent-chosen attempt')
+  board.dropAttempts(start.id)
+  assert.throws(() => board.stopAttempts(start.id), /were dropped/)
+  assert.throws(() => board.dropAttempts(start.id), /were dropped/)
+  assert.throws(() => board.keepAttempt(start.id, done.id), /were dropped/)
+  ok('after a group is settled, stop, drop and keep are all refused')
+  board.stop()
+}
+
+{ // ---- a failed attempt is refused and says why; an all-failed group says nothing was put in
+  const { crew, board, project } = attemptSetup({ argv: ['-c', 'if [ "$CREW_AGENT" = W1 ]; then sleep 0.05; echo "boom: it went wrong" >&2; exit 1; else echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report; fi', '{prompt}'] })
+  const start = board.create({ title: 'one fails', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+  await until(() => board.groupState(start) === 'ended', 'the finished attempt to settle')
+  await quiet(crew)
+  const [failed, fine] = board.attemptsOf(start)
+  assert.equal(board.attemptState(failed), 'failed')
+  assert.equal(board.attemptState(fine), 'finished')
+  const failedCard = board.attemptsView(start.id).attempts.find(card => card.id === failed.id)
+  assert.equal(failedCard.state, 'failed')
+  assert.match(failedCard.reason, /does not recognise|went wrong/)
+  assert.equal(failedCard.canKeep, false)
+  assert.throws(() => board.keepAttempt(start.id, failed.id), /did not finish its work \(it failed\)/)
+  ok('a failed attempt says why and cannot be kept; a finished sibling can')
+  board.keepAttempt(start.id, fine.id)
+  assert.equal(start.status, 'done')
+  ok('the finished attempt can still be kept when a sibling failed')
+  crew.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', 'echo "boom: nope" >&2; exit 1', '{prompt}'] })
+  const none = board.create({ title: 'all fail', project: project.id, attempts: ['W3', 'W4'], by: 'you' })
+  await until(() => board.groupState(none) === 'none_finished', 'both failed attempts to end')
+  await quiet(crew)
+  assert.equal(none.status, 'in_review')
+  assert.match(board.attemptsView(none.id).words, /none finished its work, so there is nothing to keep/)
+  assert.equal(board.attemptsView(none.id).attempts.every(card => card.state === 'failed' && card.canKeep === false), true)
+  ok('a group where every attempt failed says nothing was put into the project')
+  board.stop()
+}
+
+{ // ---- a keep whose merge clashes changes nothing at all
+  const { crew, board, project, git, repo } = attemptSetup({ argv: ['-c', 'echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo "$CREW_AGENT was here" > readme.txt; echo report', '{prompt}'] })
+  const start = board.create({ title: 'a clash', project: project.id, attempts: ['W1', 'W2', 'W3'], by: 'you' })
+  await until(() => board.groupState(start) === 'ended', 'all attempts to finish')
+  await quiet(crew)
+  writeFileSync(join(repo, 'readme.txt'), 'the owner changed this line\n'); git('add', '-A'); git('commit', '-q', '-m', 'owner moved on')
+  const attempts = board.attemptsOf(start), head = git('rev-parse', 'HEAD')
+  const statuses = attempts.map(task => task.status), states = board.attemptsView(start.id).attempts.map(card => card.state)
+  assert.throws(() => board.keepAttempt(start.id, attempts[0].id), /clashes with other work in: readme.txt/)
+  assert.equal(git('rev-parse', 'HEAD'), head)
+  assert.equal(git('status', '--porcelain'), '')
+  assert.deepEqual(attempts.map(task => task.status), statuses)
+  assert.equal(attempts.every(task => existsSync(task.copy.dir)), true, 'every copy is still there')
+  assert.equal(attempts.every(task => !task.copy.merged), true)
+  assert.equal(start.status, 'in_review')
+  assert.equal(start.group.closed, undefined)
+  assert.equal(start.group.kept, undefined)
+  const view = board.attemptsView(start.id)
+  assert.equal(view.state, 'ended'); assert.equal(view.kept, undefined)
+  assert.deepEqual(view.attempts.map(card => card.state), states)
+  assert.equal(view.attempts.every(card => card.canKeep), true)
+  assert.equal(readFileSync(join(repo, 'readme.txt'), 'utf8'), 'the owner changed this line\n')
+  assert.equal(existsSync(join(repo, 'W1.txt')), false)
+  const onMain = branch => { try { git('merge-base', '--is-ancestor', branch, 'main'); return true } catch { return false } }
+  assert.equal(attempts.every(task => onMain(task.copy.branch)), false)
+  ok('a keep whose merge clashes leaves every attempt, copy and status exactly as before')
+  board.dropAttempts(start.id)
+  assert.equal(start.status, 'cancelled')
+  assert.equal(attempts.every(task => existsSync(task.copy.dir)), false)
+  assert.equal(git('rev-parse', 'HEAD'), head)
+  ok('the group can still be dropped safely after a refused keep')
+  board.stop()
+}
+
+{ // ---- a good keep brings in exactly one attempt and compares the rest without merging
+  const { crew, board, project, git, repo } = attemptSetup({ argv: ['-c', 'sleep 0.05; echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report', '{prompt}'] })
+  assert.equal(board.needsCount(), 0)
+  const start = board.create({ title: 'keep one of three', project: project.id, attempts: ['W1', 'W2', 'W3'], by: 'you' })
+  const attempts = board.attemptsOf(start), head = git('rev-parse', 'HEAD')
+  const runningView = board.attemptsView(start.id)
+  assert.equal(runningView.state, 'running')
+  assert.equal(runningView.attempts.every(card => card.state === 'working' && card.running === true && card.canKeep === false), true)
+  assert.equal(attempts.every(task => existsSync(task.copy.dir)), true)
+  board.attemptsView(start.id); board.changes(attempts[0].id)
+  assert.equal(git('rev-parse', 'HEAD'), head, 'looking never merges')
+  assert.equal(git('status', '--porcelain'), '')
+  ok('attemptsView shows working attempts and looking at them never merges')
+  await until(() => board.groupState(start) === 'ended', 'all attempts to finish')
+  await quiet(crew)
+  const view = board.attemptsView(start.id)
+  assert.deepEqual(Object.keys(view).sort(), ['attempts', 'id', 'kept', 'state', 'title', 'words'])
+  assert.equal(view.state, 'ended'); assert.equal(view.kept, undefined)
+  for (const [index, card] of view.attempts.entries()) {
+    assert.equal(card.agent, ['W1', 'W2', 'W3'][index])
+    assert.equal(card.state, 'finished')
+    assert.equal(card.reason, '')
+    assert.equal(card.says.text, 'report')
+    assert.ok(card.ms > 0, `elapsed time is reported: ${card.ms}`)
+    assert.equal(card.costUsd, null, 'cost is null when the tool did not report it')
+    assert.deepEqual(card.files, [`${card.agent}.txt`])
+    assert.equal(card.canKeep, true)
+    assert.equal('kept' in card, false)
+    assert.equal(card.running, false)
+  }
+  const reported = crew.list().find(worker => worker.member === 'W2' && worker.status !== 'running')
+  reported.costUsd = 1.25
+  assert.equal(board.attemptsView(start.id).attempts.find(card => card.agent === 'W2').costUsd, 1.25)
+  assert.equal(board.attemptsView(start.id).attempts.find(card => card.agent === 'W1').costUsd, null)
+  assert.equal(board.needsCount(), 1, 'the starting task alone is counted, not each attempt')
+  ok('attemptsView carries every plain field, reports cost when known, and the starting task is counted once')
+  assert.throws(() => board.merge(attempts[0].id, 'you'), /one of several attempts at/)
+  assert.throws(() => board.merge(start.id, 'you'), /holds no work of its own/)
+  assert.equal(git('rev-parse', 'HEAD'), head)
+  ok('an attempt and its starting task cannot be merged on their own')
+  const chosen = attempts[0], rest = attempts.slice(1)
+  const copyDirs = attempts.map(task => task.copy.dir), branches = attempts.map(task => task.copy.branch)
+  board.keepAttempt(start.id, chosen.id)
+  assert.equal(start.status, 'done'); assert.equal(chosen.status, 'done')
+  assert.equal(rest.every(task => task.status === 'cancelled'), true)
+  assert.equal(start.group.closed, 'kept'); assert.equal(start.group.kept, chosen.id)
+  assert.equal(copyDirs.every(dir => !existsSync(dir)), true, 'every copy is removed after the choice')
+  assert.equal(readFileSync(join(repo, 'W1.txt'), 'utf8'), 'by W1\n')
+  assert.equal(existsSync(join(repo, 'W2.txt')), false); assert.equal(existsSync(join(repo, 'W3.txt')), false)
+  assert.equal(readFileSync(join(repo, 'readme.txt'), 'utf8'), 'start\n')
+  assert.equal(git('status', '--porcelain'), '')
+  assert.notEqual(git('rev-parse', 'HEAD'), head)
+  const onMain = branch => { try { git('merge-base', '--is-ancestor', branch, 'main'); return true } catch { return false } }
+  assert.equal(onMain(branches[0]), true, 'the kept work is merged')
+  assert.equal(onMain(branches[1]), false); assert.equal(onMain(branches[2]), false)
+  assert.equal(git('show', `${branches[1]}:W2.txt`), 'by W2')
+  assert.equal(git('show', `${branches[2]}:W3.txt`), 'by W3')
+  ok('keep brings exactly the chosen attempt into the project, marks it and the starting task done, cancels the rest, removes their copies and leaves their work unmerged on their branches')
+  const after = board.attemptsView(start.id)
+  assert.equal(after.state, 'kept'); assert.equal(after.kept, chosen.id)
+  assert.match(after.words, /You kept/)
+  for (const card of after.attempts) { assert.equal(card.kept, card.id === chosen.id); assert.equal(card.canKeep, false) }
+  assert.equal(after.attempts.find(card => card.id === rest[0].id).state, 'cancelled')
+  assert.throws(() => board.keepAttempt(start.id, chosen.id), /already kept/)
+  assert.throws(() => board.stopAttempts(start.id), /already kept/)
+  assert.throws(() => board.dropAttempts(start.id), /already kept/)
+  ok('after a keep the comparison still marks kept and not kept, and stop, drop and a second keep are refused')
+  board.stop()
+}
+
+{ // ---- stop all and drop all never merge, and dropping keeps the work on its branches
+  const { crew, board, project, git, repo } = attemptSetup({ argv: ['-c', 'echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; sleep 30', '{prompt}'] })
+  const start = board.create({ title: 'stop them', project: project.id, attempts: ['W1', 'W2', 'W3'], by: 'you' })
+  const attempts = board.attemptsOf(start)
+  await until(() => crew.running().length === 3 && attempts.every(task => existsSync(join(task.copy.dir, `${task.assignee}.txt`))), 'all three attempts to be working')
+  const head = git('rev-parse', 'HEAD')
+  board.stopAttempts(start.id)
+  await until(() => board.groupState(start) === 'none_finished', 'the stopped attempts to settle')
+  await quiet(crew)
+  assert.equal(attempts.every(task => task.status === 'blocked' && board.attemptState(task) === 'stopped'), true)
+  assert.equal(attempts.every(task => existsSync(task.copy.dir)), true, 'stopping never removes a copy')
+  assert.equal(git('rev-parse', 'HEAD'), head); assert.equal(git('status', '--porcelain'), '')
+  assert.equal(existsSync(join(repo, 'W1.txt')), false)
+  assert.match(start.thread.findLast(entry => entry.by === 'you').text, /stopped all attempts/)
+  ok('stop all stops the running attempts without merging anything or removing a copy')
+  board.dropAttempts(start.id)
+  assert.equal(start.status, 'cancelled'); assert.equal(start.group.closed, 'dropped')
+  assert.equal(attempts.every(task => task.status === 'cancelled' && !existsSync(task.copy.dir)), true)
+  assert.equal(git('rev-parse', 'HEAD'), head)
+  assert.equal(git('status', '--porcelain'), '')
+  assert.equal(git('show', `${attempts[0].copy.branch}:W1.txt`), 'by W1')
+  assert.throws(() => board.stopAttempts(start.id), /were dropped/)
+  assert.throws(() => board.dropAttempts(start.id), /were dropped/)
+  assert.throws(() => board.keepAttempt(start.id, attempts[0].id), /were dropped/)
+  ok('drop all cancels the attempts, removes their copies safely, closes the starting task, leaves the project unchanged and refuses a repeat')
+  const live = board.create({ title: 'drop while running', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+  const liveAttempts = board.attemptsOf(live)
+  await until(() => crew.running().length === 2, 'the second group to be working')
+  board.dropAttempts(live.id)
+  await until(() => liveAttempts.every(task => task.status === 'cancelled' && !existsSync(task.copy.dir)), 'the dropped copies to be removed when their runs stop')
+  await quiet(crew)
+  assert.equal(live.status, 'cancelled'); assert.equal(git('rev-parse', 'HEAD'), head)
+  assert.equal(git('show', `${liveAttempts[0].copy.branch}:W1.txt`), 'by W1')
+  ok('drop all also cancels attempts that are still running and removes their copies when the runs stop')
+  board.stop()
+}
+
+{ // ---- choose agents for me: fixed readiness rules, team order, nothing started
+  const { crew, board } = make({ seconds: 0.05 })
+  crew.addRunner({ id: 'other', bin: 'sh', argv: ['-c', 'sleep 0.05; echo report', '{prompt}'] })
+  crew.setTeam([{ name: 'A', cli: 'fake', model: 'm1' }, { name: 'B', cli: 'fake', model: 'm1' }, { name: 'C', cli: 'other', model: 'x' }, { name: 'D', cli: 'fake', model: 'm1' }])
+  const tasks = board.list().length, running = crew.running().length
+  assert.deepEqual(board.attemptAgents(), { agents: ['A', 'C'] })
+  assert.equal(board.list().length, tasks); assert.equal(crew.running().length, running)
+  ok('choose agents for me picks two ready agents, preferring a different setup only as a tie-breaker, and starts nothing')
+  crew.setTeam(crew.team.map(member => member.name === 'C' ? { ...member, cli: 'fake', model: 'm1' } : member))
+  assert.deepEqual(board.attemptAgents().agents, ['A', 'B'])
+  crew.member('A').paused = true
+  assert.deepEqual(board.attemptAgents().agents, ['B', 'C'])
+  const held = crew.start({ as: 'B', prompt: 'x' }, { kind: 'session', id: 's' })
+  assert.deepEqual(board.attemptAgents().agents, ['C', 'D'])
+  crew.stop(held.id); await quiet(crew)
+  crew.member('D').cli = 'nothing-like-this'
+  assert.deepEqual(board.attemptAgents().agents, ['B', 'C'])
+  delete crew.member('A').paused; crew.member('D').cli = 'fake'
+  ok('paused, busy and unable-to-run agents are skipped, and the rest follow team order')
+  crew.member('A').maxRunsMonth = 1
+  crew.start({ as: 'A', prompt: 'counted' }, { kind: 'session', id: 's' })
+  await quiet(crew)
+  assert.deepEqual(board.attemptAgents().agents, ['B', 'C'])
+  const spent = crew.list().find(worker => worker.member === 'A')
+  spent.costUsd = 2
+  board.setSettings({ budgetUsd: 1 })
+  const capped = board.attemptAgents()
+  assert.deepEqual(capped.agents, [])
+  assert.match(capped.note, /Two agents that are ready to work could not be found.*spent its \$1 budget/)
+  ok('an agent over its monthly runs and a collective over its budget leave nobody to choose')
+  board.setSettings({ budgetUsd: 0 })
+  for (const member of crew.team) member.paused = member.name === 'B' ? undefined : true
+  const one = board.attemptAgents()
+  assert.deepEqual(one.agents, [])
+  assert.match(one.note, /Only B is ready now/)
+  ok('when two ready agents cannot be found it says so and starts nothing')
+  crew.stopAll(); await quiet(crew); board.stop()
 }
 
 // ---- T-107: regression checks for the guards the test audit found unguarded (test-audit/Server-Audit.md 1-11,
@@ -585,6 +957,83 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
   ok('a routine does not make a new task while the one from its last round is still open')
 }
 
+{ // ---- a project can leave a big folder out of every copy; work merges back and the project keeps that folder whole
+  const repo = mkdtempSync(join(tmpdir(), 'board-leaveout-'))
+  const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'main'); writeFileSync(join(repo, 'readme.txt'), 'start\n')
+  execFileSync('mkdir', ['-p', join(repo, 'evidence', 'deep')]); writeFileSync(join(repo, 'evidence', 'deep', 'big.bin'), 'lots\n'); writeFileSync(join(repo, 'evidence', 'note.md'), 'n\n')
+  git('add', '-A'); git('commit', '-q', '-m', 'start')
+  const dir = mkdtempSync(join(tmpdir(), 'board-check-'))
+  const crew = new Crew({ stateDir: dir }), board = new Board(crew)
+  // the agent changes one file and saves everything it sees, as agents are told to
+  crew.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', '[ -e evidence ] && echo "saw evidence" > saw.txt; [ "$CREW_AGENT" = Boss ] || echo "$CREW_AGENT was here" >> readme.txt; git -c user.name=t -c user.email=t@t add -A && git -c user.name=t -c user.email=t@t commit -q -m work; echo report', '{prompt}'] })
+  crew.setTeam([{ name: 'Boss', cli: 'fake' }, { name: 'W1', cli: 'fake', reportsTo: 'Boss' }])
+  assert.throws(() => board.saveProject({ name: 'bad', cwd: repo, isolate: true, leaveOut: ['../x'] }), /plain folder name/)
+  const project = board.saveProject({ name: 'app', cwd: repo, isolate: true, leaveOut: 'evidence' })
+  assert.deepEqual(project.leaveOut, ['evidence'])
+  const top = board.create({ title: 'top', assignee: 'Boss', by: 'you', project: project.id })
+  const one = board.create({ title: 'one', assignee: 'W1', by: 'Boss', parent: top.id })
+  await until(() => one.status === 'in_review', () => `the part to be handed in: ${one.status} ${one.waiting ?? ''} ${one.thread.at(-1)?.text}`)
+  await quiet(crew)
+  assert.equal(existsSync(join(one.copy.dir, 'evidence')), false, 'the copy starts without the folder')
+  assert.equal(existsSync(join(one.copy.dir, 'saw.txt')), false)
+  assert.match(one.thread.find(entry => entry.kind === 'run')?.text ?? '', /./)
+  assert.match(board.brief(one, crew.member('W1')), /starts without these folders of the project: evidence/)
+  board.merge(one.id, 'Boss')
+  assert.match(readFileSync(join(top.copy.dir, 'readme.txt'), 'utf8'), /W1 was here/)
+  board.update(one.id, { by: 'Boss', status: 'done' })
+  board.merge(top.id, 'you')
+  assert.match(readFileSync(join(repo, 'readme.txt'), 'utf8'), /W1 was here/)
+  assert.equal(readFileSync(join(repo, 'evidence', 'deep', 'big.bin'), 'utf8'), 'lots\n', 'the project keeps the folder')
+  assert.equal(git('ls-files', 'evidence').split('\n').length, 2, 'no deletion of its files was committed')
+  crew.stopAll(); await quiet(crew); board.stop()
+  ok('a project can leave a big folder out of every copy; work merges back and the project keeps that folder whole')
+}
+
+{ // ---- a round handed in for checking does not stop the routine: the next round closes it and starts
+  const { crew, board } = make({ seconds: 20 })
+  const routine = board.saveRoutine({ title: 'every hour', assignee: 'W1', minutes: 60 })
+  const first = board.runRoutine(routine)
+  crew.stopAll(); await quiet(crew)
+  board.update(first.id, { by: 'W1', status: 'in_review' })
+  const second = board.runRoutine(routine)
+  assert.ok(second, 'the next round is made')
+  assert.equal(board.get(first.id).status, 'done')
+  assert.match(board.get(first.id).thread.at(-2)?.text + board.get(first.id).thread.at(-1)?.text, /nobody had checked/)
+  crew.stopAll(); await quiet(crew); board.stop()
+  ok('a round handed in for checking does not stop the routine: the next round closes it and starts')
+}
+
+{ // ---- a conversation saved by another tool is not resumed: the run starts fresh
+  const { crew, board } = make()
+  const task = board.create({ title: 't', assignee: 'W1', by: 'you' })
+  await until(() => task.runs.length === 1 && !working(crew, task), 'the first run to end')
+  task.sessions.W1 = 'held-by-another-tool'; task.sessionTools = { W1: 'some-other-tool' }
+  board.comment(task.id, { by: 'you', text: 'carry on' })
+  await until(() => task.runs.length === 2, 'a second run')
+  assert.notEqual(task.sessions.W1, 'held-by-another-tool')
+  assert.equal(task.sessionTools?.W1 === 'some-other-tool', false)
+  crew.stopAll(); await quiet(crew); board.stop()
+  ok('a conversation saved by another tool is not resumed: the run starts fresh')
+}
+
+{ // ---- an order from the agent's boss buys more runs, but never past three times the limit without a person
+  const { crew, board } = make()
+  const task = board.create({ title: 't', assignee: 'W1', by: 'you' })
+  await until(() => task.runs.length === 1 && !working(crew, task), 'the first run to end')
+  crew.maxRunning = 0 // every place taken: a wake that passes the limit only queues, so no real run adds to the count
+  let n = task.thread.at(-1)?.n ?? 0
+  const runs = count => { for (let i = 0; i < count; i++) task.thread.push({ n: ++n, at: new Date().toISOString(), by: 'W1', kind: 'run', text: 'started working' }) }
+  const order = () => task.thread.push({ n: ++n, at: new Date().toISOString(), by: 'Boss', kind: 'comment', text: 'next: do the second part' })
+  const blockedAfterWake = () => { task.status = 'in_progress'; board.wakeOne(task); return task.status === 'blocked' }
+  runs(12); assert.equal(blockedAfterWake(), true, '12 runs with no word stop it')
+  order(); assert.equal(blockedAfterWake(), false, 'an order from its boss lets it go on')
+  runs(12); order(); runs(11); order() // 1 real run + 12 + 12 + 11 = 36 since the person
+  assert.equal(blockedAfterWake(), true, 'never more than 36 runs without a person')
+  board.stop()
+  ok('an order from the agent\'s boss buys more runs, but never past three times the limit without a person')
+}
+
 { // ---- a part that blocks and wakes its boss is with its boss, not the owner's
   const { crew, board } = make()
   const top = board.create({ title: 'top', assignee: 'Boss', by: 'you' })
@@ -610,5 +1059,1868 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
   ok('the loop limit the owner set is kept across a restart')
 }
 
-console.log(`\n${passed} checks passed`)
-process.exit(0)
+// ---- T-61: the several-attempts audit findings (attempts-audit/REPORT.md 2-10, 14 and 16), each reproduced first.
+// A failing check is reported and the next one still runs, so every reproduction can be seen failing before its fix.
+const failures = []
+const regression = async (name, body) => { try { await body(); ok(name) } catch (error) { failures.push(name); console.log(`FAIL ${name}\n     ${String(error?.message ?? error).split('\n')[0]}`) } }
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+/** Attempts with a team two levels deep (X1 reports to W1). Each run writes "by <agent>" and sleeps what `slow` set, 0.05 s otherwise. */
+const treeSetup = ({ maxRunning = 12 } = {}) => {
+  const ctl = mkdtempSync(join(tmpdir(), 'board-ctl-'))
+  const made = attemptSetup({ maxRunning, argv: ['-c', `echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; sleep "$(cat "${ctl}/$CREW_AGENT" 2>/dev/null || echo 0.05)"; echo report`, '{prompt}'] })
+  made.crew.setTeam([{ name: 'Boss', cli: 'fake' }, { name: 'W1', cli: 'fake', reportsTo: 'Boss' }, { name: 'W2', cli: 'fake', reportsTo: 'Boss' }, { name: 'W3', cli: 'fake', reportsTo: 'Boss' }, { name: 'X1', cli: 'fake', reportsTo: 'W1' }])
+  made.slow = (name, seconds) => writeFileSync(join(ctl, name), String(seconds))
+  made.done = async () => { made.board.stop(); made.crew.stopAll(); await quiet(made.crew) }
+  return made
+}
+const card = (board, start, task) => board.attemptsView(start.id).attempts.find(entry => entry.id === task.id)
+const GITTY = /\b(git|branch|branches|checked out|check(ed)? ?out|fetch|refs?|HEAD|worktree|commit)\b/i
+
+await regression('F3: Drop and Keep keep the work of a part three levels down on its own branch in the project', async () => {
+  const made = treeSetup(), { crew, board, project, git } = made
+  try {
+    for (const settle of ['drop', 'keep']) {
+      const start = board.create({ title: `deep ${settle}`, project: project.id, attempts: ['Boss', 'W2'], by: 'you' })
+      const [boss, other] = board.attemptsOf(start)
+      const part = board.create({ title: 'part', assignee: 'W1', parent: boss.id, by: 'Boss' })
+      const deep = board.create({ title: 'deep part', assignee: 'X1', parent: part.id, by: 'W1' })
+      await until(() => part.status === 'in_review' && deep.status === 'in_review' && board.groupState(start) === 'ended', 'the whole tree to hand in')
+      await quiet(crew)
+      if (settle === 'drop') board.dropAttempts(start.id); else board.keepAttempt(start.id, other.id)
+      assert.equal(existsSync(boss.copy.dir) || existsSync(part.copy.dir) || existsSync(deep.copy.dir), false, 'the copies are gone')
+      assert.equal(git('show', `${part.copy.branch}:W1.txt`), 'by W1')
+      assert.equal(git('show', `${deep.copy.branch}:X1.txt`), 'by X1', `${settle}: the part three levels down kept its work`)
+    }
+  } finally { await made.done() }
+})
+
+await regression('F3: a finished task\'s copy carries the branches of every task below it when it is tidied', async () => {
+  const made = treeSetup(), { crew, board, project, git } = made
+  try {
+    const top = board.create({ title: 'top', assignee: 'Boss', by: 'you', project: project.id })
+    const part = board.create({ title: 'part', assignee: 'W1', parent: top.id, by: 'Boss' })
+    const deep = board.create({ title: 'deep', assignee: 'X1', parent: part.id, by: 'W1' })
+    await until(() => [top, part, deep].every(task => task.status === 'in_review'), 'the tree to hand in'); await quiet(crew)
+    board.update(deep.id, { by: 'you', status: 'cancelled' }); await quiet(crew)
+    deep.updatedAt = new Date(Date.now() - 8 * 86400000).toISOString()
+    board.collectedAt = 0; board.collect()
+    assert.equal(existsSync(deep.copy.dir), false, 'the cancelled part\'s copy was parked')
+    board.merge(part.id, 'you'); board.update(part.id, { by: 'you', status: 'done' }); await quiet(crew)
+    board.merge(top.id, 'you'); board.update(top.id, { by: 'you', status: 'done' })
+    assert.equal(existsSync(top.copy.dir), false, 'the top copy was tidied')
+    assert.equal(git('show', `${deep.copy.branch}:X1.txt`), 'by X1')
+  } finally { await made.done() }
+})
+
+await regression('F4: Stop all stops the parts under an attempt, and a part moving afterwards starts nothing', async () => {
+  const made = treeSetup(), { crew, board, project, slow } = made
+  slow('W1', 20)
+  try {
+    const start = board.create({ title: 'stop the tree', project: project.id, attempts: ['Boss', 'W2'], by: 'you' })
+    const [boss, other] = board.attemptsOf(start)
+    const part = board.create({ title: 'long part', assignee: 'W1', parent: boss.id, by: 'Boss' })
+    await until(() => working(crew, part) && !working(crew, boss) && other.status === 'in_review', 'the part to run under a waiting attempt')
+    assert.equal(board.groupState(start), 'running', 'a running part keeps the group going')
+    const runs = boss.runs.length
+    board.stopAttempts(start.id)
+    await until(() => !working(crew, part), 'the part\'s run to be stopped', 3000)
+    await pause(300)
+    assert.equal(part.status, 'blocked')
+    assert.equal(boss.runs.length, runs, 'the stopped attempt was not started again')
+    assert.equal(board.groupState(start), 'ended')
+    board.update(part.id, { by: 'W1', status: 'in_review' })
+    await pause(200)
+    assert.equal(boss.runs.length, runs, 'a part handing in after the stop does not wake the stopped attempt')
+    assert.equal(working(crew, boss), false)
+  } finally { await made.done() }
+})
+
+await regression('F4: an attempt handed in while its part still runs keeps the group going, and Keep is refused', async () => {
+  const made = treeSetup(), { crew, board, project, slow } = made
+  slow('W1', 20)
+  try {
+    const start = board.create({ title: 'keep too early', project: project.id, attempts: ['Boss', 'W2'], by: 'you' })
+    const [boss, other] = board.attemptsOf(start)
+    const part = board.create({ title: 'long part', assignee: 'W1', parent: boss.id, by: 'Boss' })
+    await until(() => working(crew, part) && !working(crew, boss) && other.status === 'in_review', 'the part to run')
+    board.update(boss.id, { by: 'Boss', status: 'in_review' })
+    assert.equal(board.groupState(start), 'running')
+    assert.equal(start.status, 'in_progress')
+    assert.throws(() => board.keepAttempt(start.id, boss.id), /still going/)
+    assert.equal(start.group.closed, undefined)
+  } finally { await made.done() }
+})
+
+await regression('F5: an attempt in an open group cannot be accepted as done by the owner', async () => {
+  const { crew, board, project } = attemptSetup({ argv: ['-c', 'if [ "$CREW_AGENT" = W1 ]; then echo "boom" >&2; exit 1; else echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report; fi', '{prompt}'] })
+  try {
+    const start = board.create({ title: 'accept refused', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [failed, fine] = board.attemptsOf(start)
+    await until(() => board.groupState(start) === 'ended', 'the group to end'); await quiet(crew)
+    for (const task of [failed, fine]) assert.throws(() => board.update(task.id, { by: 'you', status: 'done' }), /Compare attempts/)
+    for (const task of [failed, fine]) assert.match(board.summary(task).acceptWhy, /Compare attempts/)
+    assert.equal(failed.status, 'blocked'); assert.ok(failed.failed, 'the failure is still on record')
+    assert.equal(board.attemptState(failed), 'failed')
+    board.keepAttempt(start.id, fine.id)
+    assert.equal(fine.status, 'done')
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('F6: attempts of a settled group cannot be reopened or started again', async () => {
+  const made = treeSetup(), { crew, board, project } = made
+  try {
+    const start = board.create({ title: 'settled', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    await until(() => board.groupState(start) === 'ended', 'the group to end'); await quiet(crew)
+    const [kept, other] = board.attemptsOf(start)
+    board.keepAttempt(start.id, kept.id)
+    for (const task of [kept, other]) {
+      const runs = task.runs.length, status = task.status
+      assert.throws(() => board.comment(task.id, { by: 'you', text: 'one more thing' }), /already kept one or dropped them all/)
+      assert.throws(() => board.update(task.id, { by: 'you', status: 'in_progress' }), /already kept one or dropped them all/)
+      assert.throws(() => board.update(task.id, { by: task.assignee, status: 'in_review' }), /already kept one or dropped them all/)
+      assert.equal(task.runs.length, runs); assert.equal(task.status, status)
+      assert.doesNotMatch(String((() => { try { board.comment(task.id, { by: 'you', text: 'x' }) } catch (error) { return error.message } })()), GITTY)
+    }
+    for (const task of [kept, other]) { assert.match(board.summary(task).settledWhy, /already kept one or dropped them all/); assert.equal(board.summary(task).acceptWhy, undefined) }
+    assert.equal(board.needsCount(), 0)
+  } finally { await made.done() }
+})
+
+await regression('F7: an attempt whose agent is paused or has nothing to run on ends as not started, and the group reaches Needs you', async () => {
+  const made = treeSetup(), { crew, board, project } = made
+  try {
+    crew.member('W2').paused = true
+    delete crew.member('W3').cli
+    const told = []; board.needsOwner = (kind, text, id) => told.push({ kind, id })
+    const start = board.create({ title: 'two cannot start', project: project.id, attempts: ['W1', 'W2', 'W3'], by: 'you' })
+    const [fine, paused, nothing] = board.attemptsOf(start)
+    await until(() => board.groupState(start) !== 'running', 'the group to end', 4000)
+    await quiet(crew)
+    assert.equal(board.groupState(start), 'ended')
+    assert.equal(start.status, 'in_review'); assert.equal(board.needsCount(), 1)
+    assert.deepEqual(told.filter(entry => entry.id === start.id).map(entry => entry.kind), ['review'])
+    for (const [task, why] of [[paused, /paused/], [nothing, /Runs on/]]) {
+      const shown = card(board, start, task)
+      assert.equal(shown.state, 'not_started'); assert.match(shown.reason, why); assert.equal(shown.canKeep, false)
+      assert.throws(() => board.keepAttempt(start.id, task.id), /never started/)
+    }
+    assert.equal(card(board, start, fine).canKeep, true)
+  } finally { await made.done() }
+})
+
+await regression('F7: every copy is made before any run starts, and an attempt whose copy fails ends as not started', async () => {
+  const made = treeSetup(), { crew, board, project, dir } = made
+  try {
+    const order = [], realStart = crew.start.bind(crew), realCopy = board.copyFor.bind(board)
+    crew.start = (...args) => { order.push('run'); return realStart(...args) }
+    board.copyFor = task => { order.push(`copy ${task.id}`); return realCopy(task) }
+    const broken = `T-${board.counter + 3}` // the second attempt
+    execFileSync('mkdir', ['-p', join(dir, 'copies', broken, 'in-the-way')])
+    const start = board.create({ title: 'a copy fails', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [fine, failed] = board.attemptsOf(start)
+    assert.equal(failed.id, broken)
+    assert.ok(order.indexOf(`copy ${failed.id}`) < order.indexOf('run'), `every copy before the first run: ${order.join(', ')}`)
+    await until(() => board.groupState(start) !== 'running', 'the group to end', 4000)
+    assert.equal(failed.runs.length, 0); assert.equal(fine.runs.length, 1)
+    const shown = card(board, start, failed)
+    assert.equal(shown.state, 'not_started'); assert.doesNotMatch(shown.reason, GITTY); assert.match(shown.reason, /copy/)
+    assert.equal(start.status, 'in_review'); assert.equal(board.needsCount(), 1)
+  } finally { await made.done() }
+})
+
+await regression('F7: an attempt stopped by its budget part-way ends, and the group reaches Needs you', async () => {
+  const made = treeSetup(), { crew, board, project, slow } = made
+  slow('W1', 20)
+  try {
+    const start = board.create({ title: 'over budget', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [dear, fine] = board.attemptsOf(start)
+    await until(() => fine.status === 'in_review' && working(crew, dear), 'one to finish while the other runs')
+    crew.member('W1').budgetUsd = 0.01; crew.get(dear.activeRun).costUsd = 0.02; board.enforce()
+    await until(() => !working(crew, dear), 'the over-budget run to stop', 3000)
+    await until(() => board.groupState(start) !== 'running', 'the group to end', 3000)
+    const shown = card(board, start, dear)
+    assert.equal(shown.state, 'stopped'); assert.match(shown.reason, /budget/); assert.equal(shown.canKeep, false)
+    assert.equal(start.status, 'in_review'); assert.equal(board.needsCount(), 1)
+  } finally { await made.done() }
+})
+
+await regression('F7/F8: after a restart a group whose runs were cut off reaches Needs you', async () => {
+  const made = treeSetup(), { crew, board, project, slow, dir } = made
+  slow('W1', 20); slow('W2', 20)
+  let board2
+  try {
+    const start = board.create({ title: 'cut off', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    await until(() => board.attemptsOf(start).every(task => working(crew, task)), 'both to run')
+    crew.saveNow(); board.saveNow(); board.stop()
+    const crew2 = new Crew({ stateDir: dir }); board2 = new Board(crew2)
+    const told = []; board2.needsOwner = (kind, text, id) => told.push({ kind, id })
+    board2.start()
+    const again = board2.get(start.id)
+    assert.equal(board2.groupState(again), 'none_finished')
+    assert.equal(again.status, 'in_review'); assert.equal(board2.needsCount(), 1)
+    assert.deepEqual(told.map(entry => entry.id), [start.id])
+    assert.equal(board2.attemptsView(start.id).attempts.every(entry => entry.state === 'stopped' && /restarted/.test(entry.reason)), true)
+  } finally { board2?.stop(); await made.done() }
+})
+
+await regression('F8: after a restart a group whose attempts handed in during their runs reaches Needs you', async () => {
+  const made = treeSetup(), { crew, board, project, slow, dir } = made
+  slow('W1', 3); slow('W2', 3)
+  let board2
+  try {
+    const start = board.create({ title: 'handed in, then a restart', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const attempts = board.attemptsOf(start)
+    await until(() => attempts.every(task => working(crew, task)), 'both to run')
+    for (const task of attempts) board.update(task.id, { by: task.assignee, status: 'in_review' })
+    assert.equal(attempts.every(task => task.tellLater), true)
+    crew.saveNow(); board.saveNow(); board.stop()
+    const crew2 = new Crew({ stateDir: dir }); board2 = new Board(crew2)
+    const told = []; board2.needsOwner = (kind, text, id) => told.push({ kind, id })
+    board2.start()
+    const again = board2.get(start.id)
+    assert.equal(board2.groupState(again), 'ended')
+    assert.equal(again.status, 'in_review'); assert.equal(board2.needsCount(), 1)
+    assert.deepEqual(told.map(entry => [entry.kind, entry.id]), [['review', start.id]])
+  } finally { board2?.stop(); await made.done() }
+})
+
+await regression('F9: Keep and Drop write their result at once, and a Keep cut off after its merge is finished at the next start', async () => {
+  const made = treeSetup(), { crew, board, project, dir } = made
+  let board2
+  try {
+    const file = join(dir, 'board.json')
+    const start = board.create({ title: 'keep then a crash', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    await until(() => board.groupState(start) === 'ended', 'the group to end'); await quiet(crew)
+    board.saveNow()
+    let snapshot
+    const realMerge = board.merge.bind(board)
+    board.merge = (...args) => { const merged = realMerge(...args); snapshot = readFileSync(file, 'utf8'); return merged }
+    const [chosen] = board.attemptsOf(start)
+    board.keepAttempt(start.id, chosen.id)
+    const keptOnDisk = JSON.parse(readFileSync(file, 'utf8')).tasks.find(task => task.id === start.id)
+    assert.equal(keptOnDisk.group.closed, 'kept', 'the kept state is on disk straight away')
+    assert.equal(keptOnDisk.status, 'done', 'the starting task is done on disk straight away after Keep')
+    const dropped = board.create({ title: 'drop and save', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    await until(() => board.groupState(dropped) === 'ended', 'the second group to end'); await quiet(crew)
+    board.dropAttempts(dropped.id)
+    const droppedOnDisk = JSON.parse(readFileSync(file, 'utf8')).tasks.find(task => task.id === dropped.id)
+    assert.equal(droppedOnDisk.group.closed, 'dropped', 'the dropped state is on disk straight away')
+    assert.equal(droppedOnDisk.status, 'cancelled', 'the starting task is cancelled on disk straight away after Drop')
+    board.stop()
+    writeFileSync(file, snapshot) // DSH stopped right after the merge
+    board2 = new Board(new Crew({ stateDir: dir })); board2.start()
+    const again = board2.get(start.id)
+    assert.equal(board2.groupState(again), 'kept'); assert.equal(again.group.kept, chosen.id)
+    assert.equal(again.status, 'done'); assert.equal(board2.get(chosen.id).status, 'done')
+    assert.match(board2.attemptsView(start.id).words, /You kept/)
+  } finally { board2?.stop(); await made.done() }
+})
+
+await regression('F10: stop everything clears queued attempts first, so nothing starts after it (three attempts, one place)', async () => {
+  const made = treeSetup({ maxRunning: 1 }), { crew, board, project, slow } = made
+  for (const name of ['W1', 'W2', 'W3', 'Boss']) slow(name, 20)
+  try {
+    const start = board.create({ title: 'more than places', project: project.id, attempts: ['W1', 'W2', 'W3'], by: 'you' })
+    const attempts = board.attemptsOf(start)
+    const errand = board.create({ title: 'an ordinary queued task', assignee: 'Boss', by: 'you' })
+    assert.equal(crew.running().length, 1)
+    assert.equal(attempts.slice(1).every(task => task.queued), true)
+    const result = board.stopEverything('you')
+    assert.ok(result && typeof result === 'object')
+    await until(() => crew.running().length === 0, 'every run to stop', 3000)
+    await pause(400)
+    assert.equal(crew.running().length, 0, 'nothing started after the stop')
+    assert.deepEqual(attempts.map(task => task.runs.length), [1, 0, 0])
+    assert.equal(errand.runs.length, 0)
+    assert.notEqual(board.groupState(start), 'running')
+    assert.throws(() => board.stopEverything('W1'), /Only the owner/)
+  } finally { await made.done() }
+})
+
+await regression('F14: an attempt\'s cost and time count the runs of every task below it', async () => {
+  const made = treeSetup(), { crew, board, project } = made
+  try {
+    const start = board.create({ title: 'cost of a tree', project: project.id, attempts: ['Boss', 'W2'], by: 'you' })
+    const [boss] = board.attemptsOf(start)
+    const part = board.create({ title: 'part', assignee: 'W1', parent: boss.id, by: 'Boss' })
+    const deep = board.create({ title: 'deep', assignee: 'X1', parent: part.id, by: 'W1' })
+    await until(() => board.groupState(start) === 'ended', 'the group to end'); await quiet(crew)
+    assert.equal(card(board, start, boss).costUsd, null, 'no run reported a cost')
+    crew.get(boss.runs[0]).costUsd = 1; crew.get(deep.runs[0]).costUsd = 5
+    assert.equal(card(board, start, boss).costUsd, 6)
+    const ms = [boss, part, deep].flatMap(task => task.runs).map(id => crew.get(id)).reduce((total, worker) => total + Math.max(0, Date.parse(worker.endedAt) - Date.parse(worker.startedAt)), 0)
+    assert.equal(card(board, start, boss).ms, ms)
+  } finally { await made.done() }
+})
+
+await regression('F16: a copy that could not be removed is said so in plain words, once, and Keep refuses in plain words', async () => {
+  const made = treeSetup(), { crew, board, project, git } = made
+  const logs = []; crew.log = text => logs.push(String(text))
+  try {
+    for (const settle of ['keep', 'drop']) {
+      const start = board.create({ title: `left behind ${settle}`, project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+      await until(() => board.groupState(start) === 'ended', 'the group to end'); await quiet(crew)
+      const [chosen, other] = board.attemptsOf(start)
+      const aside = mkdtempSync(join(tmpdir(), 'board-aside-'))
+      git('worktree', 'add', '-q', join(aside, 'open'), '-b', other.copy.branch) // the owner opened that attempt's work in the project
+      if (settle === 'keep') {
+        const refusal = (() => { try { board.keepAttempt(start.id, other.id); return '' } catch (error) { return error.message } })()
+        assert.ok(refusal, 'keeping the attempt that is open in the project is refused'); assert.doesNotMatch(refusal, GITTY)
+        assert.equal(start.group.closed, undefined)
+        board.keepAttempt(start.id, chosen.id)
+      } else board.dropAttempts(start.id)
+      assert.equal(existsSync(other.copy.dir), true, 'the copy that could not go is kept')
+      const view = board.attemptsView(start.id), shown = view.attempts.find(entry => entry.id === other.id)
+      assert.doesNotMatch(view.words, /copies (were )?removed/); assert.match(view.words, /could not be removed/)
+      assert.ok(shown.copyLeft, 'the card says its copy is still there'); assert.doesNotMatch(shown.copyLeft, GITTY)
+      for (const text of [view.words, start.thread.at(-1).text, ...other.thread.slice(-3).map(entry => entry.text)]) assert.doesNotMatch(text, GITTY, text)
+      const before = logs.length, notes = other.thread.length
+      board.collectedAt = 0; board.collect(); board.collectedAt = 0; board.collect()
+      assert.equal(logs.length, before, 'no repeated log lines'); assert.equal(other.thread.length, notes, 'no repeated notes')
+      git('worktree', 'remove', '--force', join(aside, 'open'))
+      board.collectedAt = 0; board.collect()
+      assert.equal(existsSync(other.copy.dir), false, 'removed once it is free')
+      assert.equal(board.attemptsView(start.id).attempts.find(entry => entry.id === other.id).copyLeft, undefined)
+      assert.doesNotMatch(board.attemptsView(start.id).words, /could not be removed/)
+    }
+  } finally { await made.done() }
+})
+
+await regression('F19: every dropped attempt, and every part three levels down, keeps its work in the project', async () => {
+  const made = treeSetup(), { crew, board, project, git, repo } = made
+  try {
+    const head = git('rev-parse', 'HEAD')
+    const start = board.create({ title: 'keep every branch of a drop', project: project.id, attempts: ['Boss', 'W2'], by: 'you' })
+    const [boss, other] = board.attemptsOf(start)
+    const bossPart = board.create({ title: 'a part under Boss', assignee: 'W1', parent: boss.id, by: 'Boss' })
+    const bossDeep = board.create({ title: 'a part under W1', assignee: 'X1', parent: bossPart.id, by: 'W1' })
+    const otherPart = board.create({ title: 'a part under W2', assignee: 'W1', parent: other.id, by: 'you' })
+    const otherDeep = board.create({ title: 'a part under the other W1', assignee: 'X1', parent: otherPart.id, by: 'W1' })
+    const tree = [boss, other, bossPart, bossDeep, otherPart, otherDeep]
+    await until(() => board.groupState(start) === 'ended' && tree.every(task => task.status === 'in_review'), 'every attempt and part to hand in')
+    await quiet(crew)
+    board.dropAttempts(start.id)
+    for (const task of tree) {
+      assert.ok(task.copy?.branch, `${task.id} had its own branch`)
+      assert.equal(git('show', `${task.copy.branch}:${task.assignee}.txt`), `by ${task.assignee}`, `${task.id}'s work is still saved in the project`)
+      assert.equal(existsSync(task.copy.dir), false, `${task.id}'s copy was removed`)
+    }
+    assert.equal(git('show', `${bossDeep.copy.branch}:X1.txt`), 'by X1', 'the work three levels down is there')
+    assert.equal(git('rev-parse', 'HEAD'), head, 'the project itself was not changed')
+    assert.equal(git('status', '--porcelain'), '')
+    assert.equal(existsSync(join(repo, 'Boss.txt')), false)
+  } finally { await made.done() }
+})
+
+await regression('F19: a failed attempt keeps the raw error it printed in its thread', async () => {
+  const { crew, board, project } = attemptSetup({ argv: ['-c', 'if [ "$CREW_AGENT" = W1 ]; then echo "RAW-ERROR-MARKER: permission denied for /tmp/private" >&2; exit 1; else echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report; fi', '{prompt}'] })
+  try {
+    const start = board.create({ title: 'keep the failure evidence', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    await until(() => board.groupState(start) === 'ended', 'the group to end'); await quiet(crew)
+    const failed = board.attemptsOf(start).find(task => task.assignee === 'W1')
+    assert.equal(board.attemptState(failed), 'failed')
+    const runLine = failed.thread.filter(entry => entry.kind === 'run' && /run failed/.test(entry.text)).at(-1)
+    assert.ok(runLine, 'the failed run is on the thread')
+    assert.match(runLine.text, /RAW-ERROR-MARKER: permission denied for \/tmp\/private/, runLine.text)
+    assert.match(failed.failed?.words ?? '', /does not recognise/, 'the owner still gets plain words')
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('F19: a Keep cut off before its merge is undone at the next start, and can be done again', async () => {
+  const made = treeSetup(), { crew, board, project, dir, repo } = made
+  let board2
+  try {
+    const file = join(dir, 'board.json')
+    const start = board.create({ title: 'a keep stopped before its merge', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    await until(() => board.groupState(start) === 'ended', 'the group to end'); await quiet(crew)
+    board.saveNow()
+    const [chosen] = board.attemptsOf(start)
+    let snapshot
+    const realMerge = board.merge.bind(board)
+    board.merge = () => {
+      // DSH stops in the moment after the recovery mark is written and before the merge
+      board.saveNow()
+      snapshot = readFileSync(file, 'utf8')
+      throw new Error('simulated stop before the merge')
+    }
+    assert.throws(() => board.keepAttempt(start.id, chosen.id), /simulated stop before the merge/)
+    board.merge = realMerge
+    const marked = JSON.parse(snapshot).tasks.find(task => task.id === start.id).group
+    assert.equal(marked.keeping, chosen.id, 'the chosen attempt is written down before the merge')
+    board.stop()
+    writeFileSync(file, snapshot)
+    board2 = new Board(new Crew({ stateDir: dir })); board2.start()
+    const again = board2.get(start.id)
+    assert.equal(board2.groupState(again), 'ended', 'the interrupted keep left the comparison still open')
+    assert.equal(again.group.closed, undefined); assert.equal(again.group.keeping, undefined)
+    assert.equal(board2.get(chosen.id).status, 'in_review', 'the chosen attempt was not marked kept')
+    assert.equal(existsSync(join(repo, `${chosen.assignee}.txt`)), false, 'nothing was put into the project')
+    assert.ok(again.thread.some(entry => /before its work went into the project/.test(entry.text)), 'the owner is told plainly what happened')
+    board2.keepAttempt(start.id, chosen.id)
+    assert.equal(board2.groupState(again), 'kept')
+    assert.equal(readFileSync(join(repo, `${chosen.assignee}.txt`), 'utf8'), `by ${chosen.assignee}\n`, 'the keep can be done again')
+  } finally { board2?.stop(); await made.done() }
+})
+
+await regression('F19: a stopped or never-started attempt cannot be accepted as done either', async () => {
+  const made = treeSetup(), { crew, board, project, slow } = made
+  try {
+    slow('W1', 20)
+    const stoppedGroup = board.create({ title: 'a stopped attempt cannot be accepted', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [stopped] = board.attemptsOf(stoppedGroup)
+    await until(() => board.attemptState(stopped) === 'working' && board.attemptsOf(stoppedGroup)[1].status === 'in_review', 'one attempt to run while the other finishes')
+    board.stopAttempts(stoppedGroup.id)
+    await quiet(crew)
+    assert.equal(board.attemptState(stopped), 'stopped')
+    assert.throws(() => board.update(stopped.id, { by: 'you', status: 'done' }), /Compare attempts/)
+    crew.member('W2').paused = true
+    const neverGroup = board.create({ title: 'a never-started attempt cannot be accepted', project: project.id, attempts: ['W3', 'W2'], by: 'you' })
+    const never = board.attemptsOf(neverGroup).find(task => task.assignee === 'W2')
+    await until(() => board.attemptState(never) === 'not_started' && board.groupState(neverGroup) !== 'running', 'the attempt that cannot start to settle')
+    assert.equal(board.attemptState(never), 'not_started')
+    assert.throws(() => board.update(never.id, { by: 'you', status: 'done' }), /Compare attempts/)
+  } finally { await made.done() }
+})
+
+// ---- T-70: finding 6 finished on the board. A settled attempt, and every part under one, is unchangeable by anyone.
+await regression('T-70 F6: nobody edits or comments on a settled attempt or a part under one, and the owner\'s quiet notes still work', async () => {
+  const made = treeSetup(), { crew, board, project } = made
+  try {
+    const goal = board.saveGoal({ title: 'another goal' })
+    const other = board.saveProject({ name: 'other place', cwd: made.dir })
+    const start = board.create({ title: 'settled for good', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [unkept, kept] = board.attemptsOf(start)
+    const part = board.create({ title: 'a part under an attempt', assignee: 'X1', parent: unkept.id, by: 'W1' })
+    await until(() => board.groupState(start) === 'ended' && part.status === 'in_review', 'the group and its part to end'); await quiet(crew)
+    board.keepAttempt(start.id, kept.id)
+    await quiet(crew)
+    for (const task of [kept, unkept, part]) {
+      for (const by of ['you', task.assignee, 'W3']) {
+        const edits = [{ title: 'renamed' }, { description: 'new details' }, { goal: goal.id }, { project: other.id }, { project: '' }, { assignee: 'W3' }, { assignee: '' }]
+        for (const edit of edits) {
+          const before = JSON.stringify({ ...task, updatedAt: undefined }), status = task.status, said = task.thread.length, runs = task.runs.length
+          let words
+          assert.throws(() => board.update(task.id, { by, ...edit }), error => { words = error.message; return /already kept one or dropped them all/.test(words) }, `${by} ${JSON.stringify(edit)} on ${task.id}`)
+          assert.doesNotMatch(words, GITTY)
+          assert.equal(task.status, status); assert.equal(task.thread.length, said); assert.equal(task.runs.length, runs)
+          assert.equal(JSON.stringify({ ...task, updatedAt: undefined }), before, `${by} ${JSON.stringify(edit)} left ${task.id} as it was`)
+        }
+        const status = task.status, said = task.thread.length, runs = task.runs.length
+        assert.throws(() => board.comment(task.id, { by, text: 'one more thing' }), /already kept one or dropped them all/, `${by} comment on ${task.id}`)
+        assert.throws(() => board.update(task.id, { by, note: 'one more thing' }), /already kept one or dropped them all/, `${by} note without a status on ${task.id}`)
+        assert.equal(task.status, status); assert.equal(task.thread.length, said); assert.equal(task.runs.length, runs)
+      }
+      await pause(100)
+      assert.equal(working(crew, task), false, `${task.id} was not started`)
+      // what still works: the owner's quiet note, and a quiet note left with the status a closed task already has
+      const status = task.status, said = task.thread.length, runs = task.runs.length
+      board.comment(task.id, { by: 'you', text: 'kept for the record', quiet: true })
+      board.update(task.id, { by: 'you', status: task.status, note: 'noted on a closed task' })
+      assert.equal(task.thread.length, said + 2); assert.equal(task.status, status); assert.equal(task.runs.length, runs)
+    }
+    assert.equal(kept.status, 'done'); assert.equal(unkept.status, 'cancelled'); assert.equal(part.status, 'cancelled')
+    assert.equal(start.status, 'done', 'the internal keep still set every status')
+  } finally { await made.done() }
+})
+
+// ---- T-82: the last finding 6 gap. A quiet note on settled work is the owner's alone: no agent adds one, by any way in.
+await regression('T-82 F6: no agent adds a quiet note to a settled attempt or a part under one, by status note or quiet comment', async () => {
+  const made = treeSetup(), { crew, board, project } = made
+  try {
+    const start = board.create({ title: 'settled, owner notes only', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [unkept, kept] = board.attemptsOf(start)
+    const part = board.create({ title: 'a part under an attempt', assignee: 'X1', parent: unkept.id, by: 'W1' })
+    await until(() => board.groupState(start) === 'ended' && part.status === 'in_review', 'the group and its part to end'); await quiet(crew)
+    board.keepAttempt(start.id, kept.id)
+    await quiet(crew)
+    for (const task of [kept, unkept, part]) {
+      const words = board.settledAttemptWords(task, start)
+      for (const by of [task.assignee, 'W3']) {
+        const tries = { 'status note': () => board.update(task.id, { by, status: task.status, note: 'agent note' }), 'quiet comment': () => board.comment(task.id, { by, text: 'agent note', quiet: true }) }
+        for (const [way, attempt] of Object.entries(tries)) {
+          const status = task.status, said = task.thread.length, runs = task.runs.length
+          assert.throws(attempt, error => error.message === words, `${by} ${way} on ${task.id} is refused with the settled words`)
+          assert.equal(task.status, status); assert.equal(task.thread.length, said, `${by} ${way} on ${task.id} added nothing`); assert.equal(task.runs.length, runs)
+        }
+      }
+      await pause(100)
+      assert.equal(working(crew, task), false, `${task.id} was not started`)
+    }
+  } finally { await made.done() }
+})
+
+// ---- T-83: finding 6, closed to closed. Settled work takes no status change at all, from anyone, not even done ↔ cancelled.
+await regression('T-83 F6: no status change on a settled attempt or a part under one, closed to closed included, by anyone', async () => {
+  const made = treeSetup(), { crew, board, project } = made
+  try {
+    const start = board.create({ title: 'settled, no status changes', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [unkept, kept] = board.attemptsOf(start)
+    const part = board.create({ title: 'a part under the unkept attempt', assignee: 'X1', parent: unkept.id, by: 'W1' })
+    const keptPart = board.create({ title: 'a part under the kept attempt', assignee: 'X1', parent: kept.id, by: 'you' })
+    await until(() => board.groupState(start) === 'ended' && part.status === 'in_review' && keptPart.status === 'in_review', 'the group and its parts to end'); await quiet(crew)
+    board.merge(keptPart.id, 'you'); board.update(keptPart.id, { by: 'you', status: 'done' }); await quiet(crew) // T-94 R2: a kept attempt's parts are brought in first
+    await until(() => board.groupState(start) === 'ended', 'the group to end again'); await quiet(crew)
+    board.keepAttempt(start.id, kept.id)
+    await quiet(crew)
+    assert.equal(kept.status, 'done'); assert.equal(unkept.status, 'cancelled'); assert.equal(part.status, 'cancelled')
+    for (const task of [part, unkept, kept, keptPart]) {
+      const words = board.settledAttemptWords(task, start)
+      const targets = task.status === 'done' ? ['cancelled'] : task.status === 'cancelled' ? ['done'] : ['done', 'cancelled']
+      for (const by of ['you', task.assignee, 'W3']) {
+        for (const status of targets) {
+          const was = task.status, said = task.thread.length, runs = task.runs.length
+          assert.throws(() => board.update(task.id, { by, status }), error => error.message === words, `${by} ${was} → ${status} on ${task.id} is refused with the settled words`)
+          assert.equal(task.status, was); assert.equal(task.thread.length, said, `${by} ${was} → ${status} on ${task.id} added nothing`); assert.equal(task.runs.length, runs)
+        }
+      }
+    }
+    // the owner's quiet note with the current status still works
+    const said = part.thread.length
+    board.update(part.id, { by: 'you', status: part.status, note: 'noted on settled work' })
+    assert.equal(part.thread.length, said + 1); assert.equal(part.status, 'cancelled')
+  } finally { await made.done() }
+})
+
+// ---- T-85: finding 9 finished. A Keep or Drop cut off after it was recorded, before the statuses and copies were done.
+/** Watch the board's immediate saves and keep the first file on disk that shows this group settled as `closed`. */
+const firstSettledSave = (board, file, startId, closed) => {
+  const seen = {}, realSave = board.saveNow.bind(board)
+  board.saveNow = () => {
+    realSave()
+    if (seen.snapshot) return
+    const text = readFileSync(file, 'utf8')
+    if (JSON.parse(text).tasks.find(task => task.id === startId)?.group?.closed === closed) seen.snapshot = text
+  }
+  seen.restore = () => { board.saveNow = realSave }
+  return seen
+}
+const threadSizes = (board) => Object.fromEntries(board.list().map(task => [task.id, task.thread.length]))
+
+await regression('T-85 F9: a Keep cut off after it was recorded is finished at the next start', async () => {
+  const made = treeSetup(), { crew, board, project, dir, git, repo } = made
+  let board2, board3
+  try {
+    const file = join(dir, 'board.json')
+    const start = board.create({ title: 'keep cut off after it was recorded', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [kept, unkept] = board.attemptsOf(start)
+    const part = board.create({ title: 'a part under the unkept attempt', assignee: 'X1', parent: unkept.id, by: 'you' })
+    await until(() => board.groupState(start) === 'ended' && part.status === 'in_review', 'the group and its part to end'); await quiet(crew)
+    board.saveNow()
+    const watch = firstSettledSave(board, file, start.id, 'kept')
+    board.keepAttempt(start.id, kept.id)
+    watch.restore()
+    await quiet(crew)
+    const head = git('rev-parse', 'HEAD')
+    assert.ok(watch.snapshot, 'a save recorded the keep')
+    const cut = Object.fromEntries(JSON.parse(watch.snapshot).tasks.map(task => [task.id, task]))
+    assert.notEqual(cut[start.id].status, 'done', 'the snapshot is from before the statuses were finished')
+    board.stop()
+    writeFileSync(file, watch.snapshot) // DSH stopped right after the keep was recorded
+    board2 = new Board(new Crew({ stateDir: dir })); board2.start()
+    const again = board2.get(start.id)
+    assert.equal(board2.groupState(again), 'kept'); assert.equal(again.group.kept, kept.id)
+    assert.equal(board2.get(kept.id).status, 'done', 'the chosen attempt is done')
+    assert.equal(board2.get(unkept.id).status, 'cancelled', 'the other attempt is cancelled')
+    assert.equal(board2.get(part.id).status, 'cancelled', 'the part under the other attempt is cancelled')
+    assert.equal(again.status, 'done', 'the starting task is done')
+    assert.equal(readFileSync(join(repo, `${kept.assignee}.txt`), 'utf8'), `by ${kept.assignee}\n`, 'the kept work is still in the project')
+    assert.equal(git('rev-parse', 'HEAD'), head, 'the recovery did not change the project')
+    for (const task of [board2.get(unkept.id), board2.get(part.id)]) assert.ok(!existsSync(task.copy.dir) || task.copyLeft, `${task.id}'s copy is removed or said to be left`)
+    assert.match(board2.attemptsView(start.id).words, /You kept/)
+    assert.ok(again.thread.some(entry => entry.text === `DSH stopped while you were keeping ${kept.id}, after its work went into the project. The Collective has finished keeping that attempt.`), 'the owner is told plainly')
+    // safe to run twice: a group already finished is left exactly as it is
+    board2.saveNow(); const sizes = threadSizes(board2); board2.stop()
+    board3 = new Board(new Crew({ stateDir: dir })); board3.start()
+    assert.deepEqual(threadSizes(board3), sizes, 'nothing is added at the next start')
+    assert.equal(board3.get(start.id).status, 'done'); assert.equal(git('rev-parse', 'HEAD'), head)
+  } finally { board2?.stop(); board3?.stop(); await made.done() }
+})
+
+await regression('T-85 F9: a Drop cut off after it was recorded is finished at the next start', async () => {
+  const made = treeSetup(), { crew, board, project, dir, git } = made
+  let board2, board3
+  try {
+    const file = join(dir, 'board.json')
+    const head = git('rev-parse', 'HEAD')
+    const start = board.create({ title: 'drop cut off after it was recorded', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    await until(() => board.groupState(start) === 'ended', 'the group to end'); await quiet(crew)
+    board.saveNow()
+    const watch = firstSettledSave(board, file, start.id, 'dropped')
+    board.dropAttempts(start.id)
+    watch.restore()
+    await quiet(crew)
+    assert.ok(watch.snapshot, 'a save recorded the drop')
+    const cut = Object.fromEntries(JSON.parse(watch.snapshot).tasks.map(task => [task.id, task]))
+    assert.ok(start.group.attempts.some(id => cut[id].status !== 'cancelled'), 'the snapshot is from before the attempts were cancelled')
+    board.stop()
+    writeFileSync(file, watch.snapshot) // DSH stopped right after the drop was recorded
+    board2 = new Board(new Crew({ stateDir: dir })); board2.start()
+    const again = board2.get(start.id)
+    assert.equal(board2.groupState(again), 'dropped')
+    assert.equal(again.status, 'cancelled', 'the starting task is cancelled')
+    for (const task of board2.attemptsOf(again)) assert.equal(task.status, 'cancelled', `${task.id} is cancelled`)
+    assert.equal(git('rev-parse', 'HEAD'), head, 'the project was not changed')
+    assert.ok(again.thread.some(entry => entry.text === 'DSH stopped while you were dropping all attempts. The Collective has finished dropping them. Nothing was put into the project.'), 'the owner is told plainly')
+    board2.saveNow(); const sizes = threadSizes(board2); board2.stop()
+    board3 = new Board(new Crew({ stateDir: dir })); board3.start()
+    assert.deepEqual(threadSizes(board3), sizes, 'nothing is added at the next start')
+  } finally { board2?.stop(); board3?.stop(); await made.done() }
+})
+
+await regression('T-85 F6: no new part is made under a settled attempt or a part under one, by anyone', async () => {
+  const made = treeSetup(), { crew, board, project } = made
+  try {
+    const start = board.create({ title: 'settled, no new parts', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [unkept, kept] = board.attemptsOf(start)
+    const part = board.create({ title: 'a part under an attempt', assignee: 'X1', parent: unkept.id, by: 'W1' })
+    await until(() => board.groupState(start) === 'ended' && part.status === 'in_review', 'the group and its part to end'); await quiet(crew)
+    board.keepAttempt(start.id, kept.id)
+    await quiet(crew)
+    for (const parent of [kept, unkept, part]) {
+      for (const [by, assignee] of [['you', 'X1'], [parent.assignee, 'X1'], ['Boss', 'W3']]) {
+        const count = board.list().length, said = parent.thread.length
+        assert.throws(() => board.create({ title: 'more work', assignee, parent: parent.id, by }), error => error.message === board.settledAttemptWords(parent, start), `${by} making a part under ${parent.id} is refused with the settled words`)
+        assert.equal(board.list().length, count, 'no task was made'); assert.equal(parent.thread.length, said)
+      }
+    }
+  } finally { await made.done() }
+})
+
+await regression('Plain words: the stop-everything replies and the copies still being removed, word for word', async () => {
+  // the real methods, on small stand-ins, so each reply can be checked exactly
+  const stopWith = (running, waiting) => {
+    const tasks = Array.from({ length: waiting }, (_, i) => ({ id: `T-${i + 1}`, status: 'todo', queued: true }))
+    const fake = { list: () => tasks, groupState: () => 'idle', holdForOwner: () => true, runningNow: () => false, saveNow() {},
+      crew: { running: () => Array.from({ length: running }), stopAll() {}, log() {} } }
+    return Board.prototype.stopEverything.call(fake, 'you').words
+  }
+  const tail = 'Nothing was added to your project or removed. Comment on a task to let it carry on.'
+  assert.equal(stopWith(1, 1), `Stopped 1 run and kept 1 task from starting. ${tail}`)
+  assert.equal(stopWith(2, 3), `Stopped 2 runs and kept 3 tasks from starting. ${tail}`)
+  assert.equal(stopWith(1, 0), `Stopped 1 run. ${tail}`)
+  assert.equal(stopWith(2, 0), `Stopped 2 runs. ${tail}`)
+  assert.equal(stopWith(0, 1), `Kept 1 task from starting. ${tail}`)
+  assert.equal(stopWith(0, 2), `Kept 2 tasks from starting. ${tail}`)
+  assert.equal(stopWith(0, 0), 'Nothing was running or waiting to start.')
+  const dir = mkdtempSync(join(tmpdir(), 'board-copies-'))
+  const copiesFor = (...ids) => {
+    const attempts = [{ id: 'T-1', assignee: 'Boss', copy: { dir } }, ...ids.map(([id, assignee]) => ({ id, assignee, copy: { dir } }))]
+    return Board.prototype.copiesWords.call({ attemptsOf: () => attempts }, { group: { kept: 'T-1' } })
+  }
+  assert.equal(copiesFor(['T-2', 'W1']), ' The copy of T-2 (W1) will be removed when its run has stopped. No work is lost.')
+  assert.equal(copiesFor(['T-2', 'W1'], ['T-3', 'W2']), ' The copies of T-2 (W1) and T-3 (W2) will be removed when their runs have stopped. No work is lost.')
+})
+
+{ // ---- agents are told to run many separate checks side by side, by this computer's own size
+  const { sideBySide } = await import('../lib/board.js')
+  assert.deepEqual(sideBySide(0, 2), [], 'a small computer gets no such advice')
+  assert.match(sideBySide(0, 4)[0], /about 2 at a time/)
+  assert.match(sideBySide(0, 8)[0], /has 8 processor threads.*about 4 at a time/)
+  assert.match(sideBySide(0, 64)[0], /has 64 processor threads.*about 32 at a time/)
+  assert.match(sideBySide(0, 256)[0], /about 128 at a time/, 'a bigger computer is used more, with no upper limit')
+  assert.equal(sideBySide(0, 8).length, 1); assert.equal(sideBySide(3, 8).length, 2)
+  ok('agents are told to run separate checks side by side, sized to this computer')
+  const { CLEAN_UP } = await import('../lib/board.js')
+  const made = make(); made.crew.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', 'echo report', '{prompt}'] }); made.crew.setTeam([{ name: 'Solo', cli: 'fake' }])
+  const words = made.board.brief(made.board.create({ title: 'tidy', assignee: undefined }), made.crew.team.find(member => member.name === 'Solo'))
+  assert.ok(words.includes(CLEAN_UP) && /only after yourself/.test(CLEAN_UP) && /delete that folder and nothing else/.test(CLEAN_UP) && /never stop programs by name/.test(CLEAN_UP) && !/wherever/.test(CLEAN_UP))
+  const { scratchWords } = await import('../lib/board.js')
+  assert.match(scratchWords(true), /\$CREW_SCRATCH/); assert.match(scratchWords(false), /mktemp -d/); assert.ok(words.includes(scratchWords(false)))
+  assert.ok([scratchWords(true), scratchWords(false)].every(line => /Do not put scratch files in the project folder/.test(line)))
+  made.crew.stopAll(); made.board.stop()
+  ok('every agent is told to clean up after itself and to delete only what it made')
+  const { lowDiskWords } = await import('../lib/board.js')
+  const full = () => [{ what: 'the temporary folder', dir: '/tmp', low: true, tell: '- Warning: the temporary folder (/tmp) is nearly full. Do not write there.' }, { what: 'the disk the collective keeps its work on', dir: '/state', low: false, tell: '' }]
+  assert.deepEqual(lowDiskWords('/state', () => [{ what: 'x', dir: '/x', low: false }]), [])
+  assert.deepEqual(lowDiskWords('/state', () => { throw new Error('no') }), [], 'a disk that cannot be measured says nothing')
+  const told = lowDiskWords('/state', full)
+  assert.equal(told.length, 1); assert.match(told[0], /^- Warning: the temporary folder \(\/tmp\) is nearly full\. Do not write there\./)
+  ok('an agent is warned when a disk is nearly full, and only then')
+}
+// ---- second repair round (T-94). Each agent adds its tests directly under its own line below and nowhere else.
+// T-94 SECTION A (Feature-Scout: R1, R2, S1, keepable, Keep/Drop steps before restart)
+await regression('T-94 R1: an owner cannot move a failed attempt to in review (or any status but cancelled), and its failure stays on record', async () => {
+  const { crew, board, project } = attemptSetup({ argv: ['-c', 'if [ "$CREW_AGENT" = W1 ]; then echo "boom" >&2; exit 1; else echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report; fi', '{prompt}'] })
+  try {
+    const start = board.create({ title: 'in review refused', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [failed, fine] = board.attemptsOf(start)
+    await until(() => board.groupState(start) === 'ended', 'the group to end'); await quiet(crew)
+    const evidence = failed.failed
+    assert.ok(evidence, 'the failure is on record')
+    for (const status of ['in_review', 'todo', 'in_progress', 'done']) {
+      assert.throws(() => board.update(failed.id, { by: 'you', status }), /Compare attempts/, `owner ${status} is refused`)
+      assert.equal(failed.status, 'blocked'); assert.equal(failed.failed, evidence, `the failure stays after a refused ${status}`)
+    }
+    assert.equal(board.attemptState(failed), 'failed'); assert.equal(board.keepable(failed), false)
+    assert.throws(() => board.keepAttempt(start.id, failed.id), /did not finish its work \(it failed\)/)
+    assert.equal(start.group.closed, undefined)
+    board.update(failed.id, { by: 'you', status: 'cancelled' })
+    assert.equal(failed.status, 'cancelled', 'cancelling stays possible')
+    board.keepAttempt(start.id, fine.id)
+    assert.equal(start.group.kept, fine.id)
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('T-94 R1: after Stop all, an owner cannot move a stopped attempt to in review and keep it', async () => {
+  const { crew, board, project } = attemptSetup({ argv: ['-c', 'if [ "$CREW_AGENT" = W1 ]; then echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report; else sleep 30; echo late; fi', '{prompt}'] })
+  try {
+    const start = board.create({ title: 'stopped then in review', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [done, slow] = board.attemptsOf(start)
+    await until(() => done.status === 'in_review' && board.runningNow(slow), 'the first to finish while the second runs')
+    board.stopAttempts(start.id); await quiet(crew)
+    await until(() => board.attemptState(slow) === 'stopped', 'the second to be stopped')
+    assert.throws(() => board.update(slow.id, { by: 'you', status: 'in_review' }), /Compare attempts/)
+    assert.equal(slow.status, 'blocked'); assert.equal(board.attemptState(slow), 'stopped')
+    assert.throws(() => board.keepAttempt(start.id, slow.id), /did not finish its work \(it was stopped\)/)
+    assert.equal(start.group.closed, undefined)
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('T-94 R2: Keep is refused while a part under the chosen attempt is open and unmerged, and names it; once merged and accepted, Keep brings it in', async () => {
+  const made = treeSetup(), { crew, board, project, repo, git } = made
+  try {
+    const start = board.create({ title: 'kept side part', project: project.id, attempts: ['Boss', 'W2'], by: 'you' })
+    const [boss] = board.attemptsOf(start)
+    const part = board.create({ title: 'part', assignee: 'W1', parent: boss.id, by: 'Boss' })
+    await until(() => part.status === 'in_review' && board.groupState(start) === 'ended', 'the tree to hand in'); await quiet(crew)
+    const head = git('rev-parse', 'HEAD')
+    let words = ''
+    assert.throws(() => board.keepAttempt(start.id, boss.id), error => { words = error.message; return true })
+    assert.match(words, new RegExp(`${part.id} \\(W1, in review\\)`), `the refusal names the part: ${words}`)
+    assert.doesNotMatch(words, GITTY, `plain words: ${words}`)
+    assert.equal(start.group.closed, undefined); assert.equal(start.group.keeping, undefined)
+    assert.equal(git('rev-parse', 'HEAD'), head, 'nothing went into the project')
+    assert.equal(part.status, 'in_review'); assert.equal(boss.status, 'in_review')
+    board.merge(part.id, 'you'); board.update(part.id, { by: 'you', status: 'done' }); await quiet(crew)
+    await until(() => board.groupState(start) === 'ended', 'the group to end again'); await quiet(crew)
+    board.keepAttempt(start.id, boss.id)
+    assert.equal(start.group.kept, boss.id)
+    assert.equal(readFileSync(join(repo, 'W1.txt'), 'utf8'), 'by W1\n', 'the part\'s work is in the project')
+    assert.equal(board.needsCount(), 0)
+  } finally { await made.done() }
+})
+
+await regression('T-94 R2: Keep closes every open task under an unkept attempt, even under a done one, and nothing under a settled group is merged', async () => {
+  const made = treeSetup(), { crew, board, project } = made
+  try {
+    const start = board.create({ title: 'unkept side part', project: project.id, attempts: ['Boss', 'W2'], by: 'you' })
+    const [boss, other] = board.attemptsOf(start)
+    const part = board.create({ title: 'part', assignee: 'W1', parent: boss.id, by: 'Boss' })
+    const deep = board.create({ title: 'deep part', assignee: 'X1', parent: part.id, by: 'W1' })
+    await until(() => part.status === 'in_review' && deep.status === 'in_review' && board.groupState(start) === 'ended', 'the tree to hand in'); await quiet(crew)
+    board.update(part.id, { by: 'W1', status: 'done' }); board.update(boss.id, { by: 'Boss', status: 'done' }); await quiet(crew)
+    await until(() => board.groupState(start) === 'ended', 'the group to end'); await quiet(crew)
+    board.keepAttempt(start.id, other.id)
+    assert.equal(boss.status, 'cancelled', 'the unkept attempt is cancelled though its agent closed it')
+    assert.equal(deep.status, 'cancelled', 'the open part two levels down is closed')
+    assert.equal(part.status, 'done')
+    assert.equal(board.needsCount(), 0, 'nothing is left in Needs you')
+    for (const task of [boss, part, deep, other]) assert.throws(() => board.merge(task.id, 'you'), /already kept one or dropped them all|one of several attempts/)
+    assert.throws(() => board.merge(deep.id, 'you'), /already kept one or dropped them all/)
+  } finally { await made.done() }
+})
+
+await regression('T-94 S1: nothing under a settled group is woken: a paused part resumed, the waiting-task wake, or an answered question', async () => {
+  const made = treeSetup(), { crew, board, project } = made
+  try {
+    const start = board.create({ title: 'woken after settling', project: project.id, attempts: ['Boss', 'W2'], by: 'you' })
+    const [boss] = board.attemptsOf(start)
+    const part = board.create({ title: 'part', assignee: 'W1', parent: boss.id, by: 'Boss' })
+    await until(() => part.status === 'in_review' && board.groupState(start) === 'ended', 'the tree to hand in'); await quiet(crew)
+    board.update(part.id, { by: 'you', status: 'cancelled' }); await quiet(crew)
+    await until(() => board.groupState(start) === 'ended', 'the group to end'); await quiet(crew)
+    board.keepAttempt(start.id, boss.id)
+    assert.ok(existsSync(part.copy.dir), 'the part still has its copy, so a wake could really start it')
+    // an open part left under a settled group (as an older version could leave it), with no hold on it, its agent paused
+    crew.member('W1').paused = true
+    part.status = 'todo'; delete part.stoppedByOwner
+    part.waiting = 'W1 is paused'
+    const runs = part.runs.length
+    delete crew.member('W1').paused
+    for (const task of board.list()) if (task.assignee === 'W1' && task.waiting) board.wake(task) // what resuming an agent does
+    board.wakeOne(part)
+    const approval = board.ask({ by: 'W1', taskId: part.id, text: 'may I?' })
+    board.decide(approval.id, { approved: true })
+    await pause(300)
+    assert.equal(part.runs.length, runs, 'the part was never started again')
+    assert.equal(crew.running().length, 0)
+  } finally { await made.done() }
+})
+
+await regression('T-94: keepable() refuses an attempt whose copy is already merged, though the copy is still there', async () => {
+  const { crew, board, project } = attemptSetup()
+  try {
+    const start = board.create({ title: 'merged copy', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    await until(() => board.groupState(start) === 'ended', 'the group to end'); await quiet(crew)
+    const [first] = board.attemptsOf(start)
+    assert.equal(board.keepable(first), true)
+    first.copy.merged = first.copy.into
+    assert.ok(existsSync(first.copy.dir))
+    assert.equal(board.attemptState(first), 'finished')
+    assert.equal(board.keepable(first), false)
+    assert.equal(card(board, start, first).canKeep, false)
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('T-94: the primary Keep and Drop leave the full settled state at once, with no restart', async () => {
+  const made = treeSetup(), { crew, board, project, repo, git } = made
+  const onMain = branch => { try { git('merge-base', '--is-ancestor', branch, 'main'); return true } catch { return false } }
+  try {
+    for (const settle of ['keep', 'drop']) {
+      const start = board.create({ title: `primary ${settle}`, project: project.id, attempts: ['W1', 'W2', 'W3'], by: 'you' })
+      const [withPart, chosen, third] = board.attemptsOf(start)
+      const part = board.create({ title: 'part', assignee: 'X1', parent: withPart.id, by: 'W1' })
+      await until(() => part.status === 'in_review' && board.groupState(start) === 'ended', 'the tree to hand in'); await quiet(crew)
+      const copies = [withPart, chosen, third, part].map(task => task.copy.dir), head = git('rev-parse', 'HEAD')
+      if (settle === 'keep') board.keepAttempt(start.id, chosen.id); else board.dropAttempts(start.id)
+      // straight after the call, on this same board: no second board loaded, no recovery run
+      const kept = settle === 'keep'
+      assert.equal(start.status, kept ? 'done' : 'cancelled')
+      assert.equal(chosen.status, kept ? 'done' : 'cancelled')
+      assert.equal(withPart.status, 'cancelled'); assert.equal(third.status, 'cancelled'); assert.equal(part.status, 'cancelled')
+      assert.equal(start.group.closed, kept ? 'kept' : 'dropped')
+      assert.equal(start.group.kept, kept ? chosen.id : undefined)
+      assert.equal(start.group.keeping, undefined); assert.ok(start.group.closedAt)
+      assert.equal(board.settledUnfinished(start), false)
+      assert.equal(copies.every(dir => !existsSync(dir)), true, 'every copy is gone')
+      if (kept) assert.equal(onMain(chosen.copy.branch), true); assert.equal(onMain(withPart.copy.branch), false); assert.equal(onMain(part.copy.branch), false)
+      if (kept) { assert.ok(chosen.copy.merged); assert.equal(readFileSync(join(repo, 'W2.txt'), 'utf8'), 'by W2\n') } else assert.equal(git('rev-parse', 'HEAD'), head)
+      assert.equal(git('show', `${part.copy.branch}:X1.txt`), 'by X1', 'the part\'s work is kept on its branch')
+      assert.equal(board.needsCount(), 0)
+    }
+  } finally { await made.done() }
+})
+
+// T-94 SECTION B (First-Timer: S3, S4, hand-written damaged and old records)
+const handWrittenGroup = async (change, { ordinary = false } = {}) => {
+  const made = treeSetup(), { board, crew, project, dir } = made
+  let board2, crew2
+  try {
+    let plain
+    if (ordinary) {
+      plain = board.create({ title: 'ordinary work', assignee: 'Boss', by: 'you', project: project.id })
+      await until(() => plain.status === 'in_review', 'the ordinary task to hand in'); await quiet(crew)
+      board.merge(plain.id, 'you'); board.update(plain.id, { by: 'you', status: 'done' })
+    }
+    const start = board.create({ title: 'hand-written group record', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    await until(() => board.groupState(start) === 'ended', 'the group to end'); await quiet(crew)
+    const attemptIds = [...start.group.attempts]
+    board.saveNow(); board.stop()
+    const file = join(dir, 'board.json'), saved = JSON.parse(readFileSync(file, 'utf8'))
+    change(saved, start.id, plain?.id)
+    writeFileSync(file, JSON.stringify(saved, null, 2))
+    crew2 = new Crew({ stateDir: dir }); board2 = new Board(crew2)
+    const notices = []
+    board2.needsOwner = (kind, text, taskId) => notices.push({ kind, text, taskId })
+    board2.start()
+    return { ...made, board: board2, crew: crew2, start: board2.get(start.id), attemptIds, plain, notices,
+      done: async () => { board2.stop(); crew2.stopAll(); await made.done() } }
+  } catch (error) { board2?.stop(); crew2?.stopAll(); await made.done(); throw error }
+}
+
+await regression('S3: startup never follows a keeping or kept pointer outside the group', async () => {
+  for (const field of ['keeping', 'kept']) for (const outside of ['ordinary', 'unknown']) {
+    const made = await handWrittenGroup((saved, startId, ordinaryId) => {
+      const group = saved.tasks.find(task => task.id === startId).group
+      group[field] = outside === 'ordinary' ? ordinaryId : 'T-999'
+      if (field === 'kept') group.closed = 'kept'
+    }, { ordinary: true })
+    const { board, start, attemptIds, plain, notices } = made
+    try {
+      assert.equal(start.group.closed, undefined, `${field} ${outside}: no choice was kept`)
+      assert.equal(start.group.keeping, undefined); assert.equal(start.group.kept, undefined)
+      assert.deepEqual(attemptIds.map(id => board.get(id).status), ['in_review', 'in_review'], 'the real attempts were not cancelled')
+      assert.equal(board.get(plain.id).status, 'done', 'the ordinary task was not changed')
+      assert.equal(start.status, 'in_review')
+      assert.ok(start.thread.some(entry => /damaged or too old/.test(entry.text)), 'the damage is explained plainly')
+      assert.ok(notices.some(entry => entry.taskId === start.id && /damaged or too old/.test(entry.text)), 'the owner gets an item, not only a thread note')
+      assert.doesNotMatch(board.attemptsView(start.id).words, /kept undefined|DSH stopped while you were keeping/)
+      assert.ok(attemptIds.every(id => existsSync(board.get(id).copy.dir)), 'neither attempt copy was removed')
+    } finally { await made.done() }
+  }
+})
+
+await regression('S3: an invalid closed record reopens with plain words and working actions', async () => {
+  for (const closed of ['kept', 'unknown-word', true]) {
+    const made = await handWrittenGroup((saved, startId) => {
+      const group = saved.tasks.find(task => task.id === startId).group
+      group.closed = closed; delete group.kept
+    })
+    const { board, start, attemptIds, notices } = made
+    try {
+      assert.equal(start.group.closed, undefined, `closed stayed ${String(start.group.closed)}`)
+      assert.equal(start.group.kept, undefined)
+      assert.equal(start.status, 'in_review')
+      assert.doesNotMatch(board.attemptsView(start.id).words, /kept undefined|already dropped/)
+      assert.ok(start.thread.some(entry => /damaged or too old/.test(entry.text)))
+      assert.ok(notices.some(entry => entry.taskId === start.id && /damaged or too old/.test(entry.text)))
+      assert.doesNotThrow(() => board.keepAttempt(start.id, attemptIds[0]), `actions work after closed=${String(closed)}`)
+      assert.equal(board.groupState(start), 'kept')
+    } finally { await made.done() }
+  }
+})
+
+await regression('S3: non-array attempt records survive listing, comparison, Stop everything and Keep', async () => {
+  for (const attempts of [undefined, null, 'T-2,T-3']) {
+    const made = await handWrittenGroup((saved, startId) => {
+      const group = saved.tasks.find(task => task.id === startId).group
+      if (attempts === undefined) delete group.attempts; else group.attempts = attempts
+    })
+    const { board, start, attemptIds, notices } = made
+    try {
+      board.list().map(task => board.summary(task))
+      board.attemptsView(start.id)
+      board.stopEverything()
+      assert.equal(start.group.closed, undefined)
+      assert.deepEqual(start.group.attempts, attemptIds, 'the attempts are recovered from their own records')
+      assert.ok(notices.some(entry => entry.taskId === start.id && /damaged or too old/.test(entry.text)))
+      assert.doesNotThrow(() => board.keepAttempt(start.id, attemptIds[0]), 'Keep')
+    } finally { await made.done() }
+  }
+})
+
+await regression('S4: an old settled group with later handed-in work is reopened and preserved', async () => {
+  const made = treeSetup(), { crew, board, project, dir, git, repo } = made
+  let board2, crew2
+  try {
+    const start = board.create({ title: 'old settled group', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    await until(() => board.groupState(start) === 'ended', 'the group to end'); await quiet(crew)
+    const [kept, unkept] = board.attemptsOf(start), branches = [kept.copy.branch, unkept.copy.branch]
+    board.keepAttempt(start.id, kept.id)
+    for (const task of [kept, unkept]) {
+      board.copyFor(task)
+      writeFileSync(join(task.copy.dir, `later-${task.assignee}.txt`), `later work by ${task.assignee}\n`)
+    }
+    const head = git('rev-parse', 'HEAD')
+    board.saveNow(); board.stop()
+    const file = join(dir, 'board.json'), saved = JSON.parse(readFileSync(file, 'utf8'))
+    const oldStart = saved.tasks.find(task => task.id === start.id)
+    assert.ok(oldStart.group.closedAt, 'the old writer recorded the choice time')
+    delete oldStart.group.keeping // The old writer never wrote this newer in-progress Keep marker on a settled record.
+    for (const id of [kept.id, unkept.id]) {
+      const old = saved.tasks.find(task => task.id === id)
+      old.status = 'in_review' // The old version let the owner reopen a settled attempt for more work.
+      delete old.stoppedByOwner // The old writer never wrote this newer owner-stop hold.
+    }
+    assert.ok(saved.tasks.find(task => task.id === kept.id).copy.merged, 'the saved old record keeps the kept attempt\'s merged marker')
+    writeFileSync(file, JSON.stringify(saved, null, 2))
+    crew2 = new Crew({ stateDir: dir }); board2 = new Board(crew2)
+    const notices = []
+    board2.needsOwner = (kind, text, taskId) => notices.push({ kind, text, taskId })
+    board2.start()
+    const again = board2.get(start.id), later = [board2.get(kept.id), board2.get(unkept.id)]
+    assert.equal(again.group.closed, undefined, `the old group stayed ${String(again.group.closed)}`)
+    assert.equal(again.group.kept, undefined)
+    assert.equal(again.status, 'in_review')
+    assert.deepEqual(later.map(task => task.status), ['in_review', 'in_review'], 'neither reopened attempt was cancelled or closed')
+    assert.equal(later.every(task => board2.summary(task).settledWhy === undefined), true, 'the later work is not frozen')
+    assert.equal(git('rev-parse', 'HEAD'), head, 'the project was not changed')
+    for (const [index, task] of later.entries()) {
+      assert.equal(existsSync(join(task.copy.dir, `later-${task.assignee}.txt`)), true, 'the later work and copy are still there')
+      assert.equal(git('show', `${branches[index]}:${task.assignee}.txt`), `by ${task.assignee}`, 'the original branch is still there')
+    }
+    assert.equal(existsSync(join(repo, `later-${kept.assignee}.txt`)), false, 'nothing new was merged')
+    assert.ok(again.thread.some(entry => /older version/.test(entry.text) && /more work was handed in/.test(entry.text)))
+    assert.equal(again.thread.some(entry => /DSH stopped while you were keeping/.test(entry.text)), false, 'not misreported as an interrupted Keep')
+    assert.ok(notices.some(entry => entry.taskId === start.id && /more work was handed in/.test(entry.text)))
+  } finally { board2?.stop(); crew2?.stopAll(); await made.done() }
+})
+
+// T-94 SECTION C (Daily-User: S2, M1, M4, stop then restart)
+await regression('S2: a part added under an attempt while its group waits for the owner still runs and hands in, whether an agent or the owner adds it', async () => {
+  const made = treeSetup(), { board, project } = made
+  try {
+    const start = board.create({ title: 'ended, then more parts', project: project.id, attempts: ['Boss', 'W2'], by: 'you' })
+    const [boss, other] = board.attemptsOf(start)
+    await until(() => board.groupState(start) === 'ended' && start.status === 'in_review', 'every attempt to end')
+    assert.equal(board.waitsForOwner(boss), true)
+    const byAgent = board.create({ title: 'a part from the attempt\'s agent', assignee: 'W1', parent: boss.id, by: 'Boss' })
+    const byOwner = board.create({ title: 'a part from the owner', assignee: 'W1', parent: other.id, by: 'you' })
+    await until(() => byAgent.status === 'in_review' && byOwner.status === 'in_review', 'both new parts to run and hand in', 4000)
+    assert.equal(byAgent.runs.length, 1); assert.equal(byOwner.runs.length, 1)
+    await until(() => board.groupState(start) === 'ended' && start.status === 'in_review', 'the group to end again')
+  } finally { await made.done() }
+})
+
+await regression('S2: attempts cut off at a restart are not started again by an agent edit; the owner\'s own comment on one starts it', async () => {
+  const made = treeSetup(), { crew, board, project, slow, dir } = made
+  slow('W1', 20); slow('W2', 20)
+  let board2, crew2
+  try {
+    const start = board.create({ title: 'cut off, then an agent edit', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    await until(() => board.attemptsOf(start).every(task => working(crew, task)), 'both to run')
+    crew.saveNow(); board.saveNow(); board.stop()
+    crew2 = new Crew({ stateDir: dir }); board2 = new Board(crew2); board2.start()
+    const again = board2.get(start.id), attempts = board2.attemptsOf(again)
+    assert.equal(board2.groupState(again), 'none_finished'); assert.equal(again.status, 'in_review')
+    // what the page does after any edit of an agent (lib/index.js, the agents route)
+    for (const member of crew2.team) if (!member.paused) for (const task of board2.list()) if (task.assignee === member.name && task.waiting) board2.wake(task)
+    // and after the team is saved, for tasks that waited for "Runs on"; and a settings save
+    for (const task of board2.list()) if (task.waiting?.includes('"Runs on"')) board2.wake(task)
+    board2.setSettings({ maxRunning: 6 }); board2.drain()
+    await pause(300)
+    assert.deepEqual(attempts.map(task => task.runs.length), [1, 1], 'no attempt ran again')
+    assert.equal(crew2.running().length, 0)
+    assert.equal(board2.groupState(again), 'none_finished'); assert.equal(again.status, 'in_review'); assert.equal(board2.needsCount(), 1)
+    board2.comment(attempts[0].id, { by: 'you', text: 'Please carry on.' })
+    await until(() => attempts[0].runs.length === 2, 'the owner\'s comment to start the attempt again', 3000)
+    assert.equal(attempts[1].runs.length, 1)
+    assert.equal(board2.groupState(again), 'running'); assert.equal(again.status, 'in_progress')
+    for (const member of crew2.team) if (!member.paused) for (const task of board2.list()) if (task.assignee === member.name && task.waiting) board2.wake(task)
+    await pause(300)
+    assert.equal(attempts[0].runs.length, 2, 'the deliberately restarted attempt still has exactly one new run')
+    assert.equal(attempts[1].runs.length, 1, 'an agent edit did not start the held sibling')
+  } finally { board2?.stop(); crew2?.stopAll(); if (crew2) await quiet(crew2); await made.done() }
+})
+
+await regression('S2: an attempt stopped by the collective budget is not started again when the budget is raised; the owner\'s own comment starts it', async () => {
+  const made = treeSetup(), { crew, board, project, slow } = made
+  slow('W1', 20)
+  try {
+    const start = board.create({ title: 'budget stop, then a raised cap', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [dear, fine] = board.attemptsOf(start)
+    await until(() => fine.status === 'in_review' && working(crew, dear), 'one to finish while the other runs')
+    board.setSettings({ budgetUsd: 0.01 }); crew.get(dear.activeRun).costUsd = 0.02; board.enforce()
+    await until(() => !working(crew, dear), 'the over-budget run to stop', 3000)
+    await until(() => board.groupState(start) !== 'running', 'the group to end', 3000)
+    assert.equal(start.status, 'in_review')
+    board.setSettings({ budgetUsd: 100 })
+    await pause(300)
+    assert.equal(dear.runs.length, 1, 'raising the cap started nothing')
+    assert.equal(crew.running().length, 0)
+    assert.equal(board.groupState(start), 'ended'); assert.equal(start.status, 'in_review'); assert.equal(board.needsCount(), 1)
+    assert.match(card(board, start, dear).reason, /budget/)
+    board.comment(dear.id, { by: 'you', text: 'The budget is raised, carry on.' })
+    await until(() => dear.runs.length === 2, 'the owner\'s comment to start the attempt again', 3000)
+    assert.equal(board.groupState(start), 'running'); assert.equal(start.status, 'in_progress')
+  } finally { await made.done() }
+})
+
+await regression('M1: stop everything names exactly the tasks it held, queued attempts included, in plain words (one place, three attempts, one ordinary task)', async () => {
+  const made = treeSetup({ maxRunning: 1 }), { crew, board, project, slow } = made
+  for (const name of ['W1', 'W2', 'W3', 'Boss']) slow(name, 20)
+  try {
+    const start = board.create({ title: 'more than places', project: project.id, attempts: ['W1', 'W2', 'W3'], by: 'you' })
+    const attempts = board.attemptsOf(start)
+    const errand = board.create({ title: 'an ordinary queued task', assignee: 'Boss', by: 'you' })
+    assert.equal(working(crew, attempts[0]), true); assert.equal(errand.queued, true)
+    const result = board.stopEverything('you')
+    assert.equal(result.stopped, 1)
+    assert.deepEqual(result.held, [attempts[1].id, attempts[2].id, errand.id])
+    assert.deepEqual(result.groups, [start.id])
+    assert.equal(result.words, 'Stopped 1 run and kept 3 tasks from starting. Nothing was added to your project or removed. Comment on a task to let it carry on.')
+    await until(() => crew.running().length === 0, 'every run to stop', 3000)
+  } finally { await made.done() }
+  const solo = treeSetup(), { crew: crew2, board: board2 } = solo
+  solo.slow('Boss', 20)
+  try {
+    const busy = board2.create({ title: 'running, with a comment waiting', assignee: 'Boss', by: 'you' })
+    await until(() => working(crew2, busy), 'it to run')
+    board2.comment(busy.id, { by: 'you', text: 'one more thing' })
+    assert.equal(busy.pendingWake, true)
+    const result = board2.stopEverything('you')
+    assert.equal(result.stopped, 1); assert.deepEqual(result.held, [])
+    assert.equal(result.words, 'Stopped 1 run. Nothing was added to your project or removed. Comment on a task to let it carry on.')
+  } finally { await solo.done() }
+})
+
+await regression('M4: a Start key belongs to what was first sent with it: the same submission gets the same group, a different one is refused and makes nothing', async () => {
+  const { crew, board, project } = attemptSetup()
+  try {
+    const first = { title: 'only this', description: 'the details', project: project.id, attempts: ['W1', 'W2'], attemptKey: 'press-bound', by: 'you' }
+    const start = board.create(first)
+    const count = board.list().length
+    assert.equal(board.create({ ...first }).id, start.id)
+    assert.equal(board.list().length, count)
+    for (const change of [{ title: 'something else' }, { attempts: ['W3', 'W4'] }, { attempts: ['W1', 'W3'] }, { description: 'other details' }, { hard: true }]) {
+      assert.throws(() => board.create({ ...first, ...change }), error => /already used for "only this", with other details, so nothing new was made/.test(error.message) && !GITTY.test(error.message))
+      assert.equal(board.list().length, count, `nothing made for ${JSON.stringify(change)}`)
+    }
+    assert.deepEqual(start.group.attempts.map(id => board.get(id).assignee), ['W1', 'W2'])
+  } finally { board.stop(); await quiet(crew) }
+})
+
+await regression('stop everything, then a restart: nothing queued starts, and held and stopped tasks stay as they were', async () => {
+  const made = treeSetup({ maxRunning: 1 }), { crew, board, project, slow, dir } = made
+  for (const name of ['W1', 'W2', 'W3', 'Boss']) slow(name, 20)
+  let board2, crew2
+  try {
+    const start = board.create({ title: 'stop, then restart', project: project.id, attempts: ['W1', 'W2', 'W3'], by: 'you' })
+    const errand = board.create({ title: 'an ordinary queued task', assignee: 'Boss', by: 'you' })
+    const ids = [...start.group.attempts, errand.id]
+    board.stopEverything('you')
+    await until(() => crew.running().length === 0, 'every run to stop', 3000)
+    const shape = b => ids.map(id => { const task = b.get(id); return [id, task.status, task.runs.length, Boolean(task.stoppedByOwner), Boolean(task.queued)] })
+    const before = shape(board)
+    assert.deepEqual(before.map(row => row.slice(1)), [['blocked', 1, true, false], ['blocked', 0, true, false], ['blocked', 0, true, false], ['blocked', 0, true, false]])
+    assert.notEqual(board.groupState(start), 'running'); assert.equal(start.status, 'in_review')
+    crew.saveNow(); board.saveNow(); board.stop()
+    crew2 = new Crew({ stateDir: dir }); board2 = new Board(crew2); board2.start()
+    board2.drain(); board2.runDue(); board2.enforce()
+    await pause(400)
+    assert.equal(crew2.running().length, 0, 'nothing started after the restart')
+    assert.deepEqual(shape(board2), before)
+    const again = board2.get(start.id)
+    assert.notEqual(board2.groupState(again), 'running'); assert.equal(again.status, 'in_review')
+  } finally { board2?.stop(); crew2?.stopAll(); if (crew2) await quiet(crew2); await made.done() }
+})
+
+// ---- T-113: third-round board findings, reproduced on real Board and Crew objects.
+for (const action of ['stopAttempts', 'stopEverything']) await regression(`T-113 blocker 4: ${action} stops active runs on closed attempts and parts without reopening them`, async () => {
+  const made = treeSetup(), { crew, board, project, slow } = made
+  for (const name of ['W1', 'W2', 'W3', 'X1']) slow(name, 20)
+  try {
+    const start = board.create({ title: `closed work with live runs: ${action}`, project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [doneAttempt, cancelledAttempt] = board.attemptsOf(start)
+    const donePart = board.create({ title: 'done part still running', assignee: 'X1', parent: doneAttempt.id, by: 'you' })
+    const cancelledPart = board.create({ title: 'cancelled part still running', assignee: 'W3', parent: cancelledAttempt.id, by: 'you' })
+    const tasks = [doneAttempt, donePart, cancelledAttempt, cancelledPart]
+    await until(() => tasks.every(task => working(crew, task)), 'every attempt and part to be running')
+    board.update(doneAttempt.id, { by: doneAttempt.assignee, status: 'done' })
+    board.update(donePart.id, { by: donePart.assignee, status: 'done' })
+    board.update(cancelledPart.id, { by: cancelledPart.assignee, status: 'cancelled' })
+    board.update(cancelledAttempt.id, { by: cancelledAttempt.assignee, status: 'cancelled' })
+    assert.deepEqual(tasks.map(task => task.status), ['done', 'done', 'cancelled', 'cancelled'])
+    assert.equal(tasks.every(task => working(crew, task)), true, 'each agent closed its own task while its run was still active')
+    const statuses = tasks.map(task => task.status)
+    const result = action === 'stopAttempts' ? board.stopAttempts(start.id) : board.stopEverything('you')
+    if (action === 'stopEverything') assert.equal(result.stopped, 4, 'all four live runs were counted')
+    await until(() => tasks.every(task => !working(crew, task)), 'every closed attempt and part run to stop', 3000)
+    assert.deepEqual(tasks.map(task => task.status), statuses, 'every closed status stayed exactly as it was')
+  } finally { await made.done() }
+})
+
+await regression('T-113 Stop everything: work waiting only on a cap, a pause or Runs on is held and reported, and settings do not start it', async () => {
+  const { crew, board } = make({ seconds: 0.05 })
+  try {
+    const spent = board.create({ title: 'a run with a recorded cost', assignee: 'Boss', by: 'you' })
+    await quiet(crew)
+    crew.get(spent.runs[0]).costUsd = 2
+    board.setSettings({ budgetUsd: 1 })
+    crew.setTeam(crew.team.map(member => member.name === 'W1' ? { ...member, paused: true } : member.name === 'W2' ? { ...member, cli: '' } : member))
+    const paused = board.create({ title: 'waiting only on a pause', assignee: 'W1', by: 'you' })
+    const noRunner = board.create({ title: 'waiting only on Runs on', assignee: 'W2', by: 'you' })
+    const capped = board.create({ title: 'waiting only on the cap', assignee: 'Lone', by: 'you' })
+    const tasks = [paused, noRunner, capped]
+    assert.match(paused.waiting, /paused/); assert.match(noRunner.waiting, /Runs on/); assert.match(capped.waiting, /collective has spent/)
+    assert.deepEqual(tasks.map(task => task.runs.length), [0, 0, 0])
+    const statuses = tasks.map(task => task.status)
+    const result = board.stopEverything('you')
+    assert.equal(result.stopped, 0)
+    assert.deepEqual(result.held, tasks.map(task => task.id), 'all three kinds of waiting work were reported as held')
+    assert.equal(result.words, 'Kept 3 tasks from starting. Nothing was added to your project or removed. Comment on a task to let it carry on.')
+    for (const task of tasks) assert.equal(task.stoppedByOwner, true, `${task.id} is held for the owner`)
+    assert.deepEqual(tasks.map(task => task.status), statuses, 'holding waiting work did not change its status')
+    crew.setTeam(crew.team.map(member => member.name === 'W1' ? { ...member, paused: false } : member.name === 'W2' ? { ...member, cli: 'fake' } : member))
+    board.setSettings({ budgetUsd: 0, maxRunning: 6 })
+    for (const member of crew.team) if (!member.paused) for (const task of board.list()) if (task.assignee === member.name && task.waiting) board.wake(task)
+    board.drain()
+    await pause(300)
+    assert.deepEqual(tasks.map(task => task.runs.length), [0, 0, 0], 'the settings save and agent edits started none of the held tasks')
+    assert.equal(crew.running().length, 0)
+    for (const task of tasks) assert.equal(task.stoppedByOwner, true, `${task.id} is still held`)
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('T-113 N1: a DSH session comment on a finished attempt either starts one run or leaves it keepable', async () => {
+  const made = treeSetup(), { crew, board, project } = made
+  try {
+    const start = board.create({ title: 'a session comments while the group waits', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [attempt] = board.attemptsOf(start)
+    await until(() => board.groupState(start) === 'ended', 'the group to wait for the owner'); await quiet(crew)
+    assert.equal(attempt.status, 'in_review'); assert.equal(board.keepable(attempt), true)
+    const runs = attempt.runs.length
+    board.comment(attempt.id, { by: 'session:owner-session', text: 'Please carry on with this.' })
+    assert.equal(attempt.status === 'in_progress' && !working(crew, attempt) && !board.keepable(attempt), false, 'the comment did not strand the attempt in progress with no run and no Keep')
+    if (attempt.status === 'in_progress') {
+      assert.equal(attempt.runs.length, runs + 1, 'the session started exactly one new run')
+      assert.equal(working(crew, attempt), true)
+    } else {
+      assert.equal(attempt.status, 'in_review', 'a held wake leaves the finished status unchanged')
+      assert.equal(board.keepable(attempt), true, 'the finished attempt can still be kept')
+    }
+  } finally { await made.done() }
+})
+
+await regression('T-113 N3: after owner Stop, answering a question releases the hold and starts exactly one run', async () => {
+  const { crew, board } = make({ seconds: 20 })
+  try {
+    const task = board.create({ title: 'stopped with a question open', assignee: 'W1', by: 'you' })
+    await until(() => working(crew, task), 'the task to run')
+    const approval = board.ask({ by: 'W1', taskId: task.id, text: 'May I carry on?' })
+    board.holdForOwner(task, 'stopped by you. Comment on the task to let it carry on.')
+    await until(() => !working(crew, task), 'the owner-stopped run to end', 3000)
+    assert.equal(task.stoppedByOwner, true)
+    const runs = task.runs.length
+    board.decide(approval.id, { approved: true, note: 'Yes.' })
+    assert.equal(task.runs.length, runs + 1, 'the answer started exactly one new run')
+    assert.equal(task.stoppedByOwner, undefined, 'the answer released the owner Stop hold')
+    assert.equal(working(crew, task), true, 'the new run is really active')
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('T-113 N2: after owner Stop, reassigning releases the hold and starts exactly one run', async () => {
+  const { crew, board } = make({ seconds: 20 })
+  try {
+    const task = board.create({ title: 'stopped, then given to someone else', assignee: 'W1', by: 'you' })
+    await until(() => working(crew, task), 'the task to run')
+    board.holdForOwner(task, 'stopped by you. Comment on the task to let it carry on.')
+    await until(() => !working(crew, task), 'the owner-stopped run to end', 3000)
+    assert.equal(task.stoppedByOwner, true)
+    const runs = task.runs.length
+    board.update(task.id, { by: 'you', assignee: 'W2' })
+    assert.equal(task.runs.length, runs + 1, 'reassigning started exactly one new run')
+    assert.equal(task.stoppedByOwner, undefined, 'reassigning released the owner Stop hold')
+    assert.equal(working(crew, task), true, 'the new run is really active')
+    assert.equal(crew.get(task.activeRun).member, 'W2', 'the new assignee got the run')
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+// ---- T-144: the guards the fourth test audit found unpinned (fourth/Test-Audit.md findings 5 and 6).
+// Each check pins one guard on its own: taking that one line out of lib/board.js makes the check fail.
+
+await regression('T-144 Keep: finishKeep stops a done part still running under an unkept attempt, and its status stays done', async () => {
+  const made = treeSetup(), { crew, board, project, slow } = made
+  slow('X1', 20)
+  try {
+    const start = board.create({ title: 'keep a done part still running', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [unkept, chosen] = board.attemptsOf(start)
+    await until(() => board.groupState(start) === 'ended', 'both attempts to finish'); await quiet(crew)
+    const part = board.create({ title: 'done while still working', assignee: 'X1', parent: unkept.id, by: unkept.assignee })
+    await until(() => working(crew, part), 'the part to start')
+    board.update(part.id, { by: part.assignee, status: 'done' })
+    assert.equal(part.status, 'done')
+    assert.equal(working(crew, part), true, 'the part closed its own task while its run was still going')
+    // the second half of Keep: keepAttempt calls this once its own "every attempt has ended" wait is past
+    board.finishKeep(start, chosen)
+    assert.equal(start.group.closed, 'kept'); assert.equal(start.status, 'done')
+    assert.equal(chosen.status, 'done'); assert.equal(unkept.status, 'cancelled')
+    assert.equal(part.status, 'done', 'an already closed part keeps its status through Keep')
+    await until(() => !working(crew, part), 'the closed part\'s own run to be stopped', 3000)
+    assert.equal(part.runs.length, 1, 'the run ended; the part was not given another')
+  } finally { await made.done() }
+})
+
+await regression('T-144 Drop: finishDrop stops a cancelled part still running under an attempt, and its status stays cancelled', async () => {
+  const made = treeSetup(), { crew, board, project, slow } = made
+  slow('X1', 20)
+  try {
+    const start = board.create({ title: 'drop a cancelled part still running', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [unkept] = board.attemptsOf(start)
+    await until(() => board.groupState(start) === 'ended', 'both attempts to finish'); await quiet(crew)
+    const part = board.create({ title: 'cancelled while still working', assignee: 'X1', parent: unkept.id, by: unkept.assignee })
+    await until(() => working(crew, part), 'the part to start')
+    board.update(part.id, { by: part.assignee, status: 'cancelled' })
+    assert.equal(part.status, 'cancelled')
+    assert.equal(working(crew, part), true, 'the part closed its own task while its run was still going')
+    board.dropAttempts(start.id)
+    assert.equal(start.group.closed, 'dropped'); assert.equal(start.status, 'cancelled')
+    assert.equal(unkept.status, 'cancelled')
+    assert.equal(part.status, 'cancelled', 'an already closed part keeps its status through Drop')
+    await until(() => !working(crew, part), 'the closed part\'s own run to be stopped', 3000)
+    assert.equal(part.runs.length, 1, 'the run ended; the part was not given another')
+  } finally { await made.done() }
+})
+
+await regression('T-144 hold on load: a cut-off attempt keeps its own hold while a queued sibling keeps the group running, so an agent edit starts nothing', async () => {
+  const made = treeSetup(), { crew, board, project, slow, dir } = made
+  slow('W1', 20); slow('W2', 20); slow('W3', 20)
+  let board2, crew2
+  try {
+    board.setSettings({ maxRunning: 2 })
+    const start = board.create({ title: 'cut off while the group runs', project: project.id, attempts: ['W1', 'W2', 'W3'], by: 'you' })
+    const [first, second, third] = board.attemptsOf(start)
+    await until(() => working(crew, first) && working(crew, second) && third.queued, 'two attempts running and one queued')
+    crew.saveNow(); board.saveNow(); board.stop()
+    crew2 = new Crew({ stateDir: dir }); board2 = new Board(crew2); board2.start()
+    const again = board2.get(start.id), [cut] = board2.attemptsOf(again)
+    assert.equal(board2.groupState(again), 'running', 'the saved queued sibling keeps the group running, so the group wide hold cannot explain this')
+    assert.equal(cut.ownerHold, true, 'the cut-off attempt saved its own hold when it was loaded')
+    assert.equal(cut.stoppedByOwner, undefined)
+    const runs = cut.runs.length
+    board2.wake(cut) // what an agent edit or a sibling moving does, with no owner word
+    board2.drain()
+    await pause(300)
+    assert.equal(cut.runs.length, runs, 'no agent-side wake started the cut-off attempt')
+  } finally { board2?.stop(); crew2?.stopAll(); if (crew2) await quiet(crew2); await made.done() }
+})
+
+await regression('T-144 hold on budget: an attempt stopped by its own budget keeps its hold after the budget is raised, so an agent edit starts nothing', async () => {
+  const made = treeSetup(), { crew, board, project, slow } = made
+  slow('W1', 20); slow('W2', 20); slow('W3', 20)
+  try {
+    crew.setTeam(crew.team.map(member => member.name === 'W2' ? { ...member, budgetUsd: 0.01 } : member))
+    board.setSettings({ maxRunning: 3 })
+    const start = board.create({ title: 'stopped by its budget while the group runs', project: project.id, attempts: ['W1', 'W2', 'W3'], by: 'you' })
+    const [left, stopped, right] = board.attemptsOf(start)
+    await until(() => [left, stopped, right].every(task => working(crew, task)), 'all three attempts to run')
+    crew.get(stopped.activeRun).costUsd = 0.02
+    board.enforce()
+    await until(() => !working(crew, stopped), 'the over-budget run to stop', 3000)
+    assert.equal(stopped.ownerHold, true, 'the budget stop saved the attempt\'s own hold')
+    assert.equal(board.groupState(start), 'running', 'its working siblings keep the group running, so the group wide hold cannot explain this')
+    assert.equal(working(crew, left), true); assert.equal(working(crew, right), true)
+    // the pause lifts without a word from the owner once the budget is high enough, as a raised budget does
+    crew.setTeam(crew.team.map(member => member.name === 'W2' ? { ...member, budgetUsd: 100 } : member))
+    const runs = stopped.runs.length
+    board.wake(stopped) // what an agent edit or a sibling moving does, with no owner word
+    await pause(300)
+    assert.equal(stopped.runs.length, runs, 'no agent-side wake started the budget-stopped attempt')
+    assert.equal(working(crew, stopped), false)
+  } finally { await made.done() }
+})
+
+await regression('T-144 hold on Stop: Stop all attempts and Stop everything save each attempt\'s own hold, and one restarted sibling does not free another', async () => {
+  for (const action of ['stopAttempts', 'stopEverything']) {
+    const made = treeSetup(), { crew, board, project, slow } = made
+    slow('W1', 20); slow('W2', 20); slow('W3', 20)
+    try {
+      const start = board.create({ title: `stopped with ${action}`, project: project.id, attempts: ['W1', 'W2', 'W3'], by: 'you' })
+      const [one, other] = board.attemptsOf(start)
+      await until(() => board.attemptsOf(start).every(task => working(crew, task)), 'all three attempts to run')
+      if (action === 'stopAttempts') board.stopAttempts(start.id); else board.stopEverything('you')
+      await until(() => !crew.running().length, 'every run to stop', 3000)
+      // the owner restarts one attempt: the group is running again, so only the saved holds keep the others stopped
+      board.comment(one.id, { by: 'you', text: 'Carry on with this one.' })
+      await until(() => working(crew, one), 'the restarted attempt to run', 3000)
+      assert.equal(board.groupState(start), 'running')
+      assert.equal(other.ownerHold, true, `${action}: the stopped sibling kept its own hold`)
+      const runs = other.runs.length
+      board.wake(other) // a settings save, an agent edit or a sibling moving: no owner word
+      board.drain()
+      await pause(300)
+      assert.equal(other.runs.length, runs, `${action}: the held sibling was not started by an agent-side wake`)
+      assert.equal(working(crew, other), false)
+    } finally { await made.done() }
+  }
+})
+
+await regression('T-144 release: an agent\'s comment leaves a held attempt\'s hold, and only a person\'s word (you or a session) lifts it', async () => {
+  for (const person of ['you', 'session:owner-session']) {
+    const made = treeSetup(), { crew, board, project, slow } = made
+    slow('W1', 20); slow('W2', 20); slow('W3', 20)
+    try {
+      const start = board.create({ title: `released by ${person}`, project: project.id, attempts: ['W1', 'W2', 'W3'], by: 'you' })
+      const [one, held] = board.attemptsOf(start)
+      await until(() => board.attemptsOf(start).every(task => working(crew, task)), 'all three attempts to run')
+      board.stopAttempts(start.id)
+      await until(() => !crew.running().length, 'every run to stop', 3000)
+      board.comment(one.id, { by: 'you', text: 'Carry on with this one.' })
+      await until(() => working(crew, one), 'the restarted attempt to run', 3000)
+      assert.equal(held.ownerHold, true)
+      const runs = held.runs.length
+      board.comment(held.id, { by: 'Boss', text: 'An agent looks at this one.' }) // an agent that is not its assignee
+      await pause(300)
+      assert.equal(held.ownerHold, true, `${person}: an agent's comment leaves the hold in place`)
+      assert.equal(held.runs.length, runs, `${person}: an agent's comment starts nothing`)
+      slow('W2', 0.3)
+      board.comment(held.id, { by: person, text: 'Carry on with this one.' })
+      await until(() => held.runs.length === runs + 1 && working(crew, held), `${person}: the person's word to start it`, 3000)
+      await until(() => !working(crew, held), 'the short run to end', 5000)
+      assert.equal(held.ownerHold, undefined, `${person}: the person's word lifted the hold`)
+      const after = held.runs.length
+      board.wake(held) // a later agent-side wake must not find a hold left behind
+      await until(() => held.runs.length === after + 1 && working(crew, held), `${person}: the later agent-side wake to start it`, 3000)
+    } finally { await made.done() }
+  }
+})
+
+
+// ---- T-148: regressions for the six repairs in lib/board.js (fourth/REPORT.md lines 34-39).
+// Each check drives the same board calls the routes make, counts runs before and after, and fails if its repair is removed.
+
+await regression('T-148 1: a part a person adds under a held attempt wakes that attempt once, and an agent\'s part leaves the hold', async () => {
+  const made = treeSetup(), { crew, board, project } = made
+  try {
+    const start = board.create({ title: 'a part beneath a held attempt', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [held, other] = board.attemptsOf(start)
+    await until(() => board.groupState(start) === 'ended', 'the group to wait for the owner'); await quiet(crew)
+    assert.deepEqual([held.runs.length, other.runs.length], [1, 1])
+    assert.equal(held.ownerHold, true); assert.equal(other.ownerHold, true)
+    const part = board.create({ title: 'more work the owner wants checked', assignee: 'X1', parent: held.id, by: 'you' })
+    assert.equal(held.ownerHold, undefined, 'the owner\'s part lifts that attempt\'s hold')
+    assert.equal(other.ownerHold, true, 'the other attempt is still held')
+    await until(() => part.status === 'in_review', 'the owner\'s part to run and hand in')
+    await until(() => held.runs.length === 2, 'the attempt to be woken to check the part')
+    await quiet(crew)
+    assert.equal(part.runs.length, 1)
+    assert.equal(held.runs.length, 2, 'exactly one waking run')
+    assert.equal(other.runs.length, 1, 'the other attempt was not started')
+    assert.equal(other.ownerHold, true)
+    // the same kind of part, added by an agent: no hold is lifted and no run is started
+    await until(() => board.groupState(start) === 'ended', 'the group to wait again')
+    assert.equal(held.ownerHold, true)
+    const runs = held.runs.length
+    const agentPart = board.create({ title: 'an agent adds a part', assignee: 'X1', parent: held.id, by: 'W1' })
+    assert.equal(held.ownerHold, true, 'an agent\'s part does not lift the hold')
+    await until(() => agentPart.status === 'in_review', 'the agent\'s part to run and hand in')
+    await quiet(crew)
+    assert.equal(held.runs.length, runs, 'the agent\'s part did not wake the held attempt')
+    assert.equal(agentPart.runs.length, 1)
+  } finally { await made.done() }
+})
+
+await regression('T-148 2: a session comment on a finished attempt that cannot start leaves it keepable and says so, then a person\'s comment starts one run', async () => {
+  for (const state of ['paused', 'nothing under Runs on', 'monthly limit reached']) {
+    const made = treeSetup(), { crew, board, project } = made
+    try {
+      const start = board.create({ title: `a finished attempt while ${state}`, project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+      const [attempt] = board.attemptsOf(start)
+      await until(() => board.groupState(start) === 'ended', 'the group to wait'); await quiet(crew)
+      const runs = attempt.runs.length
+      assert.equal(runs, 1); assert.equal(attempt.status, 'in_review'); assert.equal(board.keepable(attempt), true)
+      if (state === 'paused') crew.setTeam(crew.team.map(member => member.name === 'W1' ? { ...member, paused: true } : member))
+      else if (state === 'nothing under Runs on') crew.setTeam(crew.team.map(member => member.name === 'W1' ? { ...member, cli: '' } : member))
+      else crew.setTeam(crew.team.map(member => member.name === 'W1' ? { ...member, maxRunsMonth: 1 } : member))
+      board.comment(attempt.id, { by: 'session:owner-session', text: 'Please carry on with this.' })
+      assert.equal(attempt.status, 'in_review', `${state}: the comment did not move it before a run`)
+      assert.equal(attempt.runs.length, runs, `${state}: no run started`)
+      assert.equal(board.keepable(attempt), true, `${state}: it can still be kept`)
+      assert.equal(board.groupState(start), 'ended', `${state}: the group stays waiting for the owner`)
+      assert.equal(crew.running().length, 0)
+      const note = attempt.thread.findLast(entry => entry.kind === 'event' && /has not started on this yet/.test(entry.text))
+      assert.ok(note, `${state}: the wait is explained`)
+      assert.match(note.text, /has not started on this yet/)
+      assert.match(note.text, /can still be kept/)
+      // its agent can start again: a person's word moves it on and starts exactly one run
+      if (state === 'paused') crew.setTeam(crew.team.map(member => member.name === 'W1' ? { ...member, paused: false } : member))
+      else if (state === 'nothing under Runs on') crew.setTeam(crew.team.map(member => member.name === 'W1' ? { ...member, cli: 'fake' } : member))
+      else crew.setTeam(crew.team.map(member => member.name === 'W1' ? { ...member, maxRunsMonth: 0 } : member))
+      made.slow('W1', 3)
+      board.comment(attempt.id, { by: 'you', text: 'Carry on now.' })
+      assert.equal(attempt.status, 'in_progress', `${state}: the person's comment moved it to in progress`)
+      assert.equal(attempt.runs.length, runs + 1, `${state}: exactly one run started`)
+      await until(() => working(crew, attempt), `${state}: the new run to be active`)
+      assert.equal(attempt.runs.length, runs + 1, `${state}: no further run`)
+    } finally { await made.done() }
+  }
+})
+
+await regression('T-148 3: a person\'s answer or reassignment after the owner\'s Stop starts one run, moves the blocked task on and tells its boss', async () => {
+  for (const action of ['answer', 'reassign']) {
+    const made = treeSetup(), { crew, board, project } = made
+    made.slow('W1', 20)
+    try {
+      const top = board.create({ title: 'the boss checks the part', assignee: 'Boss', project: project.id, by: 'you' })
+      await until(() => top.status === 'in_review', 'the boss to hand in'); await quiet(crew)
+      const part = board.create({ title: 'the part the owner stops', assignee: 'W1', parent: top.id, by: 'Boss' })
+      await until(() => working(crew, part), 'the part to run')
+      const approval = action === 'answer' ? board.ask({ by: 'W1', taskId: part.id, text: 'May I carry on?' }) : undefined
+      board.holdForOwner(part, 'stopped by you. Comment on the task to let it carry on.')
+      await until(() => !working(crew, part) && part.status === 'blocked', 'the stopped part to be blocked')
+      assert.equal(part.stoppedByOwner, true)
+      const runs = part.runs.length, bossRuns = top.runs.length
+      made.slow('W1', 0.05)
+      if (action === 'answer') board.decide(approval.id, { approved: true, note: 'Yes.' })
+      else board.update(part.id, { by: 'you', assignee: 'W2' })
+      assert.equal(part.status, 'in_progress', `${action}: the blocked task moved to in progress`)
+      assert.equal(part.stoppedByOwner, undefined)
+      assert.equal(part.runs.length, runs + 1, `${action}: exactly one run started`)
+      assert.equal(working(crew, part), true)
+      await until(() => !working(crew, part) && part.status !== 'blocked', 'the new run to end and move the task on')
+      await quiet(crew)
+      assert.equal(part.status, 'in_review', `${action}: its result moved it on`)
+      assert.equal(part.runs.length, runs + 1, `${action}: no further run`)
+      assert.ok(top.thread.some(entry => entry.kind === 'event' && entry.text.includes(`Subtask ${part.id}`) && /is now in review/.test(entry.text)), `${action}: its boss is told`)
+      assert.equal(top.runs.length, bossRuns + 1, `${action}: the boss was woken once`)
+    } finally { await made.done() }
+  }
+})
+
+await regression('T-148 4: an agent\'s comment, reassignment or status change leaves the owner\'s Stop set, the task blocked and starts no run', async () => {
+  for (const touch of ['comment', 'reassign', 'status change to todo']) {
+    const made = treeSetup(), { crew, board, project } = made
+    made.slow('W1', 5)
+    try {
+      const task = board.create({ title: `stopped then touched by an agent: ${touch}`, assignee: 'W1', by: 'you', project: project.id })
+      await until(() => working(crew, task), 'the task to run')
+      board.holdForOwner(task, 'stopped by you. Comment on the task to let it carry on.')
+      await until(() => !working(crew, task) && task.status === 'blocked', 'the stopped task to be blocked')
+      const runs = task.runs.length
+      if (touch === 'comment') board.comment(task.id, { by: 'Boss', text: 'An agent comments.' })
+      else if (touch === 'reassign') board.update(task.id, { by: 'Boss', assignee: 'W2' })
+      else board.update(task.id, { by: 'Boss', status: 'todo' })
+      await pause(300)
+      assert.equal(task.stoppedByOwner, true, `${touch}: the owner's stop stays`)
+      assert.equal(task.runs.length, runs, `${touch}: no run starts`)
+      assert.equal(working(crew, task), false)
+      assert.equal(task.status, 'blocked', `${touch}: the task stays blocked`)
+    } finally { await made.done() }
+  }
+})
+
+await regression('T-148 5: a stopped run under a closed part tells its boss but starts no new run, for a done and a cancelled part', async () => {
+  for (const status of ['done', 'cancelled']) {
+    const made = treeSetup(), { crew, board, project } = made
+    made.slow('W1', 20)
+    try {
+      const top = board.create({ title: 'the boss of a closed part', assignee: 'Boss', project: project.id, by: 'you' })
+      await until(() => top.status === 'in_review', 'the boss to hand in'); await quiet(crew)
+      const part = board.create({ title: `a part that closes itself ${status}`, assignee: 'W1', parent: top.id, by: 'Boss' })
+      await until(() => working(crew, part), 'the part to run')
+      board.update(part.id, { by: 'W1', status })
+      assert.equal(part.status, status)
+      assert.equal(working(crew, part), true, 'it closed its own task while its run was still going')
+      const bossRuns = top.runs.length
+      board.stopEverything('you')
+      await until(() => !working(crew, part), 'the closed part\'s run to stop', 3000)
+      await quiet(crew)
+      assert.equal(part.status, status, 'its closed status is unchanged')
+      assert.equal(top.runs.length, bossRuns, 'the boss was not started by the stopped run')
+      assert.ok(top.thread.some(entry => entry.kind === 'event' && entry.text.includes(`Subtask ${part.id}`) && entry.text.includes('is now')), 'the boss still gets the note')
+    } finally { await made.done() }
+  }
+})
+
+await regression('T-148 6: an old unkept attempt whose copy is gone is rebuilt from its saved branch, keeps without a run, and the group names the attempts that finished', async () => {
+  const made = treeSetup(), { crew, board, project, git, dir } = made
+  let board2, crew2
+  try {
+    const start = board.create({ title: 'an old group whose copy went', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const [oldAttempt] = board.attemptsOf(start)
+    await until(() => board.groupState(start) === 'ended', 'the group to wait'); await quiet(crew)
+    const runs = oldAttempt.runs.length
+    board.tidyCopy(oldAttempt) // what an older version did after the attempt had finished
+    assert.equal(existsSync(oldAttempt.copy.dir), false, 'its copy is gone')
+    board.saveNow(); board.stop()
+    crew2 = new Crew({ stateDir: dir }); board2 = new Board(crew2); board2.start()
+    const again = board2.get(start.id), rebuilt = board2.get(oldAttempt.id)
+    assert.equal(existsSync(rebuilt.copy.dir), true, 'its copy is made again')
+    assert.ok(rebuilt.thread.some(entry => entry.kind === 'event' && entry.text.includes('Nothing was run and nothing was added to your project.')), 'the note says nothing was run or added')
+    board2.keepAttempt(again.id, rebuilt.id)
+    assert.equal(again.group.closed, 'kept'); assert.equal(rebuilt.status, 'done')
+    assert.equal(rebuilt.runs.length, runs, 'Keep started no run')
+    assert.equal(git('show', `main:${rebuilt.assignee}.txt`), `by ${rebuilt.assignee}`, 'the project got its work')
+    // a group where nothing can be kept still says which attempts finished, and does not say none did
+    const gone = board2.create({ title: 'no copy is keepable', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    await until(() => board2.groupState(gone) === 'ended', 'the second group to wait'); await quiet(crew2)
+    for (const task of board2.attemptsOf(gone)) board2.tidyCopy(task)
+    assert.equal(board2.groupState(gone), 'none_finished')
+    const words = board2.attemptsView(gone.id).words
+    const ids = board2.attemptsOf(gone).map(task => task.id)
+    for (const id of ids) assert.ok(words.includes(id), `the wording names ${id}`)
+    assert.match(words, /finished, but there is nothing more to keep/)
+    assert.doesNotMatch(words, /none (of the attempts )?finished|none finished/i)
+  } finally { board2?.stop(); crew2?.stopAll(); if (crew2) await quiet(crew2); await made.done() }
+})
+
+await regression('an agent moved to another tool starts clean there: old flags and old sessions are dropped', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-check-'))
+  const crew = new Crew({ stateDir: dir }), board = new Board(crew)
+  try {
+    crew.setTeam([{ name: 'Mover', cli: 'claude', extraArgs: ['--only-the-old-tool-knows-this'] }, { name: 'Stayer', cli: 'claude', extraArgs: ['--kept'] }])
+    const task = board.create({ title: 'work', by: 'owner' })
+    task.sessions = { Mover: 'old-session', Stayer: 'stays' }
+    const team = crew.setTeam([{ name: 'Mover', cli: 'kimi', extraArgs: ['--only-the-old-tool-knows-this'] }, { name: 'Stayer', cli: 'claude', model: 'another', extraArgs: ['--kept'] }])
+    assert.deepEqual(crew.switched, ['Mover'])
+    assert.ok(!team.find(member => member.name === 'Mover').extraArgs?.length, 'flags left as they were are dropped with the old tool')
+    assert.deepEqual(team.find(member => member.name === 'Stayer').extraArgs, ['--kept'], 'a model change alone keeps the flags')
+    board.forgetSessions(crew.switched)
+    assert.deepEqual(task.sessions, { Stayer: 'stays' })
+    const again = crew.setTeam([{ name: 'Mover', cli: 'dsh', extraArgs: ['--chosen-for-the-new-tool'] }, { name: 'Stayer', cli: 'claude', extraArgs: ['--kept'] }])
+    assert.deepEqual(again.find(member => member.name === 'Mover').extraArgs, ['--chosen-for-the-new-tool'], 'flags changed in the same save are kept')
+  } finally { board.stop(); crew.stopAll() }
+})
+
+await regression('T-156 2a: a refused unrelated-history merge leaves the saved branch tip intact', async () => {
+  const { repo, git } = makeRepo()
+  const home = mkdtempSync(join(tmpdir(), 'board-saved-merge-'))
+  const copyDir = join(home, 'copies', 'T-1')
+  const branch = 'collective/check/T-1'
+  const { makeCopy, saveCopy, parkCopy, mergeCopy } = await import('../lib/workspace.js')
+  const copy = makeCopy({ repo, dir: copyDir, branch })
+  copy.into = repo // where its branch is saved, as the board's own copies record it
+  writeFileSync(join(copyDir, 'saved.txt'), 'saved work\n')
+  saveCopy(copyDir, 'saved work')
+  parkCopy({ copy, message: 'saved work' })
+  const savedTip = git('rev-parse', `refs/heads/${branch}`)
+  // The copy's history is now unrelated to the project: it has no common parent at all.
+  const copyGit = (...args) => execFileSync('git', ['-C', copyDir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' })
+  copyGit('checkout', '-q', '--orphan', 'fresh')
+  writeFileSync(join(copyDir, 'unrelated.txt'), 'unrelated\n')
+  copyGit('add', '-A')
+  copyGit('commit', '-q', '-m', 'unrelated work')
+  let refused = false
+  try { mergeCopy({ copy, into: repo, message: 'merge the saved work' }) } catch { refused = true }
+  assert.ok(refused, 'the unrelated-history merge was refused')
+  assert.equal(git('rev-parse', `refs/heads/${branch}`), savedTip, 'the saved branch still points at the saved work')
+})
+
+await regression('T-156 2b: deleting and recreating a collective under the same name does not overwrite the old T-1 branch', async () => {
+  const { repo, git } = makeRepo()
+  const state = join(mkdtempSync(join(tmpdir(), 'board-same-name-')), 'acme')
+  let crew, board
+  const setup = () => {
+    crew.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', 'date +%N >> "$CREW_AGENT.txt"; echo report', '{prompt}'] })
+    crew.setTeam([{ name: 'Boss', cli: 'fake' }, { name: 'W1', cli: 'fake', reportsTo: 'Boss' }])
+    return board.saveProject({ name: 'app', cwd: repo, isolate: true })
+  }
+  try {
+    crew = new Crew({ stateDir: state }); board = new Board(crew)
+    const project = setup()
+    const first = board.create({ title: 'the old work', assignee: 'W1', by: 'you', project: project.id })
+    await until(() => first.status === 'in_review', 'the old work to hand in'); await quiet(crew)
+    board.merge(first.id, 'you')
+    const oldTip = git('rev-parse', 'refs/heads/collective/acme/T-1')
+    board.stop(); crew.stopAll(); await quiet(crew)
+    await pause(350) // let any last save finish before the collective is deleted
+    rmSync(state, { recursive: true, force: true })
+    // a new collective created under the same name: its first task is T-1 again
+    crew = new Crew({ stateDir: state }); board = new Board(crew)
+    const project2 = setup()
+    const second = board.create({ title: 'the new work', assignee: 'W1', by: 'you', project: project2.id })
+    await until(() => second.status === 'in_review' || second.status === 'blocked', 'the new work to finish or be refused')
+    await quiet(crew)
+    if (second.status === 'in_review') {
+      try { board.merge(second.id, 'you') } catch { /* a fix may refuse the colliding name rather than give the new one another name */ }
+    }
+    assert.equal(git('rev-parse', 'refs/heads/collective/acme/T-1'), oldTip, 'the old T-1 branch still points at the old work')
+  } finally { board?.stop(); crew?.stopAll(); if (crew) await quiet(crew) }
+})
+
+await regression('T-156 4: an answer after Stop, through the real wait route, starts exactly one new run', async () => {
+  const { crew, board } = make({ seconds: 20 })
+  const task = board.create({ title: 'a task that asks, then is stopped', assignee: 'W1', by: 'you' })
+  try {
+    await until(() => working(crew, task), 'the run to start')
+    const approval = board.ask({ by: 'W1', taskId: task.id, text: 'May I carry on?' })
+    const waiting = board.waitApproval(approval.id, 5000)
+    await pause(50)
+    board.stopEverything('you')
+    await until(() => !working(crew, task) && task.status === 'blocked', 'the stopped task to be blocked', 6000)
+    assert.equal(task.runs.length, 1, 'the run was stopped before the answer')
+    board.decide(approval.id, { approved: true })
+    await waiting
+    await until(() => task.runs.length === 2, 'exactly one new run after the answer', 4000)
+    await pause(300)
+    assert.equal(task.runs.length, 2, 'the answer started exactly one new run, not none and not several')
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('T-156 5: a saved tellLater beneath a closed part starts no boss run after a restart', async () => {
+  const made = treeSetup(), { crew, board, project, dir, slow } = made
+  let crew2, board2
+  try {
+    slow('W1', 20)
+    const top = board.create({ title: 'the boss above a closed part', assignee: 'Boss', project: project.id, by: 'you' })
+    await until(() => top.status === 'in_review', 'the boss to hand in'); await quiet(crew)
+    const part = board.create({ title: 'a part that closes itself', assignee: 'W1', parent: top.id, by: 'Boss' })
+    await until(() => working(crew, part), 'the part to run')
+    board.update(part.id, { by: 'W1', status: 'done' })
+    assert.equal(part.status, 'done'); assert.equal(part.tellLater, true, 'the hand-in is saved to pass on later')
+    board.saveNow(); crew.saveNow()
+    const saved = JSON.parse(readFileSync(join(dir, 'board.json'), 'utf8')).tasks.find(entry => entry.id === part.id)
+    assert.equal(saved.status, 'done'); assert.equal(saved.tellLater, true, 'tellLater is on disk beneath the closed part')
+    const bossRuns = top.runs.length
+    // DSH stops without running its end-of-run hooks: the next start finds the run lost and the hand-in still waiting
+    crew.finishHooks.length = 0; crew.onFinish = undefined
+    board.stop()
+    crew2 = new Crew({ stateDir: dir }); board2 = new Board(crew2)
+    board2.start()
+    await pause(400)
+    assert.equal(board2.get(top.id).runs.length, bossRuns, 'no new boss run was bought by the replay')
+    assert.equal(board2.get(part.id).status, 'done', 'the closed part stays closed')
+    assert.equal(crew2.running().length, 0, 'nothing started after the restart')
+  } finally { board2?.stop(); crew2?.stopAll(); if (crew2) await quiet(crew2); await made.done() }
+})
+
+await regression('T-156 7: with no usable scratch folder the run is told mktemp -d and the task carries a plain note', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-no-scratch-'))
+  const { crew, board } = make({ script: 'printf "%s" "$0" > prompt.txt; printf "\\nCREW_SCRATCH=[%s]\\n" "$CREW_SCRATCH" >> prompt.txt; echo report' })
+  try {
+    board.setSettings({ ownScratch: true })
+    writeFileSync(join(crew.stateDir, 'scratch'), 'not a folder') // the collective cannot make its own scratch root
+    const task = board.create({ title: 'a run with no scratch folder of its own', assignee: 'W1', by: 'you', cwd: dir })
+    await until(() => task.status === 'in_review', 'the run to finish'); await quiet(crew)
+    const prompt = readFileSync(join(dir, 'prompt.txt'), 'utf8')
+    assert.match(prompt, /mktemp -d/, 'the run is told to make its own temporary folder')
+    assert.doesNotMatch(prompt, /\$CREW_SCRATCH/, 'the run is not told about a folder that was never made')
+    const note = task.thread.find(entry => /(temporary|scratch) (folder|files|space|area|storage|place|directory)/i.test(String(entry.text)) && /(could not|couldn't|cannot|can't|not made|not created|unavailable|not available|usual|computer|instead|fallback|no room|no own|separate|own)/i.test(String(entry.text)))
+    assert.ok(note, 'the task carries a plain note about the fallback')
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('T-246 R1: stop everything marks running, queued, pendingWake and limited holds as emergency', async () => {
+  const { crew, board, dir } = make({ maxRunning: 1, seconds: 20 })
+  try {
+    const running = board.create({ title: 'running work', assignee: 'W1', by: 'you', cwd: dir })
+    await until(() => working(crew, running), 'the running task to start')
+    board.comment(running.id, { by: 'you', text: 'one more thing while it runs' })
+    assert.equal(running.pendingWake, true, 'a comment during the run is waiting for it')
+    const queued = board.create({ title: 'queued work', assignee: 'W2', by: 'you', cwd: dir })
+    assert.equal(queued.queued, true)
+    crew.setTeam(crew.team.map(member => member.name === 'Lone' ? { ...member, paused: true, pausedWhy: 'by you' } : member))
+    const limited = board.create({ title: 'waiting on a pause', assignee: 'Lone', by: 'you', cwd: dir })
+    assert.match(limited.waiting, /paused/)
+
+    const result = board.stopEverything('you')
+    assert.equal(result.stopped, 1)
+    assert.deepEqual(new Set(result.held), new Set([queued.id, limited.id]))
+    for (const task of [running, queued, limited]) {
+      assert.equal(task.stoppedByOwner, true, `${task.id} is held`)
+      assert.equal(task.emergency, true, `${task.id} is marked for confirmed resume`)
+    }
+    await quiet(crew)
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('T-246 R2: stop everything marks every group attempt and part it holds as emergency', async () => {
+  const made = treeSetup({ maxRunning: 1 }), { crew, board, project, slow } = made
+  slow('W1', 20); slow('W2', 20); slow('X1', 20)
+  try {
+    const start = board.create({ title: 'a group to stop', project: project.id, attempts: ['W1', 'W2'], by: 'you' })
+    const attempts = board.attemptsOf(start)
+    await until(() => working(crew, attempts[0]), 'the first attempt to run')
+    assert.equal(attempts[1].queued, true)
+    const part = board.create({ title: 'a part waiting under it', assignee: 'X1', parent: attempts[0].id, by: 'you' })
+    assert.equal(part.queued, true, 'the part waits for a place')
+
+    const result = board.stopEverything('you')
+    assert.deepEqual(result.groups, [start.id])
+    await until(() => crew.running().length === 0, 'every run to stop', 3000)
+    for (const task of [...attempts, part]) {
+      assert.equal(task.stoppedByOwner, true, `${task.id} is held`)
+      assert.equal(task.emergency, true, `${task.id} is marked for confirmed resume`)
+    }
+  } finally { await made.done() }
+})
+
+await regression('T-246 R3: a single-task Stop and Stop all attempts do not mark emergency holds', async () => {
+  const made = treeSetup({ maxRunning: 2 }), { crew, board, project, slow, dir } = made
+  slow('W1', 20); slow('W2', 20); slow('Boss', 20)
+  try {
+    const single = board.create({ title: 'stopped on its own', assignee: 'W1', by: 'you', cwd: dir })
+    await until(() => working(crew, single), 'the single task to run')
+    board.holdForOwner(single, 'stopped by you. Comment on the task to let it carry on.')
+    assert.equal(single.stoppedByOwner, true)
+    assert.equal(single.emergency, undefined, 'a single-task Stop is not an emergency hold')
+    await quiet(crew)
+
+    const start = board.create({ title: 'stopped with all attempts', project: project.id, attempts: ['W2', 'Boss'], by: 'you' })
+    const attempts = board.attemptsOf(start)
+    await until(() => attempts.every(task => working(crew, task)), 'both attempts to run')
+    board.stopAttempts(start.id, 'you')
+    for (const task of attempts) {
+      assert.equal(task.stoppedByOwner, true, `${task.id} is stopped`)
+      assert.equal(task.emergency, undefined, `${task.id} is not an emergency hold`)
+    }
+    await quiet(crew)
+  } finally { await made.done() }
+})
+
+await regression('T-246 R4: resumeCount counts emergency and owner-paused work and nothing else', async () => {
+  const { crew, board, dir } = make({ maxRunning: 1, seconds: 20 })
+  crew.addRunner({ id: 'quick', bin: 'sh', argv: ['-c', 'echo report', '{prompt}'] })
+  crew.setTeam([...crew.team, { name: 'Budget', cli: 'quick', maxRunsMonth: 1 }])
+  try {
+    const running = board.create({ title: 'emergency running', assignee: 'W1', by: 'you', cwd: dir })
+    await until(() => working(crew, running), 'the emergency task to run')
+    const queued = board.create({ title: 'emergency queued', assignee: 'W2', by: 'you', cwd: dir })
+    assert.equal(queued.queued, true)
+    board.stopEverything('you')
+    await quiet(crew)
+    assert.equal(running.emergency, true); assert.equal(queued.emergency, true)
+
+    const single = board.create({ title: 'single stop', assignee: 'W1', by: 'you', cwd: dir })
+    await until(() => working(crew, single), 'the single-stop task to run')
+    board.holdForOwner(single, 'stopped by you. Comment on the task to let it carry on.')
+    await quiet(crew)
+
+    crew.setTeam(crew.team.map(member => member.name === 'Lone' ? { ...member, paused: true, pausedWhy: 'by you' } : member))
+    const owner = board.create({ title: 'owner pause', assignee: 'Lone', by: 'you', cwd: dir })
+    assert.match(owner.waiting, /paused/)
+
+    // The same paused agent can also hold a task another way: those are not pause-waiting work.
+    const alsoStopped = board.create({ title: 'pause plus a stop', assignee: 'Lone', by: 'you', cwd: dir })
+    assert.match(alsoStopped.waiting, /paused/)
+    board.holdForOwner(alsoStopped, 'stopped by you. Comment on the task to let it carry on.')
+    assert.equal(alsoStopped.stoppedByOwner, true)
+    const alsoHeld = board.create({ title: 'pause plus an attempt hold', assignee: 'Lone', by: 'you', cwd: dir })
+    assert.match(alsoHeld.waiting, /paused/)
+    alsoHeld.ownerHold = true
+
+    const first = board.create({ title: 'budget first', assignee: 'Budget', by: 'you', cwd: dir })
+    await until(() => first.status === 'in_review', 'the budget agent first run to finish')
+    await quiet(crew)
+    const budget = board.create({ title: 'budget held', assignee: 'Budget', by: 'you', cwd: dir })
+    await until(() => /reached its budget/.test(budget.waiting ?? ''), 'the budget pause to wait')
+
+    const count = board.resumeCount()
+    assert.equal(count.held, 2, 'the two emergency holds are counted')
+    assert.equal(count.paused, 1, 'only the plain pause-waiting task is counted')
+    assert.equal(count.eligible, 3)
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('T-246 R5: resumeEverything unpauses only owner pauses, releases only emergency holds and respects the run limit', async () => {
+  const made = treeSetup({ maxRunning: 2 }), { crew, board, project, slow, dir } = made
+  for (const name of ['W1', 'W2', 'Boss']) slow(name, 20)
+  crew.addRunner({ id: 'quick', bin: 'sh', argv: ['-c', 'echo report', '{prompt}'] })
+  try {
+    const emergency = [
+      board.create({ title: 'emergency one', assignee: 'W1', by: 'you', cwd: dir }),
+      board.create({ title: 'emergency two', assignee: 'W1', by: 'you', cwd: dir }),
+      board.create({ title: 'emergency three', assignee: 'W1', by: 'you', cwd: dir }),
+    ]
+    await until(() => working(crew, emergency[0]) && working(crew, emergency[1]), 'two emergency tasks to run')
+    assert.equal(emergency[2].queued, true)
+    board.stopEverything('you')
+    await quiet(crew)
+    assert.equal(emergency.every(task => task.emergency === true), true)
+
+    const single = board.create({ title: 'single stop', assignee: 'W2', by: 'you', cwd: dir })
+    await until(() => working(crew, single), 'the single-stop task to run')
+    board.holdForOwner(single, 'stopped by you. Comment on the task to let it carry on.')
+    await quiet(crew)
+    const singleRuns = single.runs.length
+
+    crew.setTeam(crew.team.map(member => member.name === 'X1' ? { ...member, paused: true, pausedWhy: 'by you' }
+      : member.name === 'W3' ? { ...member, cli: 'quick', maxRunsMonth: 1 } : member))
+    const owner = board.create({ title: 'owner pause', assignee: 'X1', by: 'you', cwd: dir })
+    assert.match(owner.waiting, /paused/)
+    const first = board.create({ title: 'budget first', assignee: 'W3', by: 'you', cwd: dir })
+    await until(() => first.status === 'in_review', 'the budget run to finish')
+    await quiet(crew)
+    const budget = board.create({ title: 'budget held', assignee: 'W3', by: 'you', cwd: dir })
+    await until(() => /reached its budget/.test(budget.waiting ?? ''), 'the budget pause to wait')
+
+    const group = board.create({ title: 'attempts stopped on their own', project: project.id, attempts: ['Boss', 'W2'], by: 'you' })
+    const attempts = board.attemptsOf(group)
+    await until(() => attempts.every(task => working(crew, task)), 'both attempts to run')
+    board.stopAttempts(group.id, 'you')
+    await quiet(crew)
+    const attemptRuns = attempts.map(task => task.runs.length)
+
+    const count = board.resumeCount()
+    assert.deepEqual({ held: count.held, paused: count.paused, eligible: count.eligible }, { held: 3, paused: 1, eligible: 4 })
+
+    // A task the emergency stop held can also carry an unrelated hold made earlier; release must leave that one alone.
+    emergency[2].ownerHold = true
+    const result = board.resumeEverything('you')
+    assert.equal(result.released, 3)
+    assert.equal(result.unpaused, 1)
+    assert.equal(result.words, 'Released 3 held tasks and unpaused 1 agent.')
+    assert.equal(emergency[2].ownerHold, true, 'an unrelated ownerHold survives the release')
+    assert.equal(emergency[2].emergency, undefined, 'only the emergency mark is cleared')
+    assert.equal(emergency[2].stoppedByOwner, undefined, 'only the owner stop is cleared')
+
+    await until(() => crew.running().length === 2, 'two released tasks to fill the places')
+    await pause(150)
+    assert.equal(crew.running().length, 2, 'the run limit is respected')
+    assert.equal(emergency.filter(task => working(crew, task)).length, 2, 'two emergency tasks run')
+    assert.equal(emergency.every(task => task.emergency === undefined), true, 'every emergency hold was released')
+    assert.equal(single.stoppedByOwner, true, 'the single-task Stop stays held')
+    assert.equal(single.runs.length, singleRuns, 'the single-task Stop starts no run')
+    assert.match(budget.waiting, /paused/)
+    assert.equal(budget.runs.length, 0, 'the budget-held task starts no run')
+    assert.equal(crew.member('W3').pausedWhy, 'budget', 'a budget pause is not lifted')
+    assert.equal(crew.member('X1').paused, undefined, 'the owner pause is lifted')
+    assert.match(owner.waiting ?? '', /free place/, 'the released owner-paused work waits for a place')
+    assert.equal(attempts.every(task => task.stoppedByOwner === true), true, 'stopped attempts stay held')
+    assert.equal(attempts.every(task => task.emergency === undefined), true)
+    assert.deepEqual(attempts.map(task => task.runs.length), attemptRuns, 'stopped attempts start no run')
+  } finally { await made.done() }
+})
+
+console.log(`\n${passed} checks passed${failures.length ? `, ${failures.length} failed: ${failures.join('; ')}` : ''}`)
+process.exit(failures.length ? 1 : 0)

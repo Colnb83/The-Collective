@@ -1,5 +1,6 @@
 // The speaking voice: refuses politely when it is not set up, and (when it is) turns text into a real WAV file
 // that the listening model can understand again.
+import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'

@@ -1,5 +1,6 @@
 // Checks the runner table without DSH, a model, or a signed-in CLI: only the argv arithmetic.
 // Run with: node test/runners.test.mjs
+import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { PRESETS, buildArgv, commandFor, normalizeRunner, presetIds, readModels, runnerFor, runnerIds } from '../lib/runners.js'
 

@@ -1,6 +1,7 @@
 // Drives the real Crew class against a throwaway state dir to prove the runner wiring: load, list, add,
 // persist, resolve, refuse. No agent is started and the live state is never touched.
 // Run with: node test/crew.test.mjs
+import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -205,6 +206,101 @@ console.log('ok   a run that is not on the team cannot propose one')
     assert.ok(saved.some(worker => worker.id === run.id && worker.pid), 'the pid is on disk before the run can be lost')
   } finally { c.close() }
   console.log('ok   a started run is on disk at once, with its pid')
+}
+
+// ---- a thought is marked as thinking at the source, and ordinary messages still come through
+{
+  // Claude says a thought in a "thinking" part, and a newer build calls the same part "reasoning".
+  const hmm = readLine('claude', '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hmm"}]}}')
+  assert.deepEqual(hmm.events, [{ kind: 'thinking', text: 'hmm' }], 'claude marks its thinking, and does not show it as a message')
+  const why = readLine('claude', '{"type":"assistant","message":{"content":[{"type":"reasoning","text":"why"}]}}')
+  assert.deepEqual(why.events, [{ kind: 'thinking', text: 'why' }], 'claude calls the same thing reasoning too')
+
+  // Kimi puts a thought in a "think" part.
+  const check = readLine('kimi', '{"role":"assistant","content":[{"type":"think","think":"let me check"}]}')
+  assert.deepEqual(check.events, [{ kind: 'thinking', text: 'let me check' }], 'kimi marks its thinking')
+
+  // Codex used to show a reasoning item as plain information; it is a thought.
+  const pondering = readLine('codex', '{"type":"item.completed","item":{"type":"reasoning","text":"pondering"}}')
+  assert.ok(pondering.events.some(event => event.kind === 'thinking' && event.text === 'pondering'), 'codex marks its thinking')
+  assert.ok(!pondering.events.some(event => event.kind === 'info'), 'a codex thought is not shown as plain information')
+
+  // DSH sends a thinking line of its own.
+  const working = readLine('dsh', '{"type":"thinking","text":"working it out"}')
+  assert.deepEqual(working.events, [{ kind: 'thinking', text: 'working it out' }], 'dsh marks its thinking')
+
+  // Plain output has no fields to read, so a line is always a message: nothing is guessed.
+  assert.deepEqual(readLine('plain', 'just some words').events, [{ kind: 'say', text: 'just some words' }], 'plain text is never guessed at')
+
+  // The change must not swallow ordinary messages from any parser.
+  for (const [format, line] of [
+    ['claude', '{"type":"assistant","message":{"content":[{"type":"text","text":"all done"}]}}'],
+    ['kimi', '{"role":"assistant","content":[{"type":"text","text":"all done"}]}'],
+    ['codex', '{"type":"item.completed","item":{"type":"agent_message","text":"all done"}}'],
+    ['dsh', '{"type":"text","text":"all done"}'],
+    ['plain', 'all done'],
+  ]) {
+    const said = readLine(format, line)
+    assert.ok(said.events.some(event => event.kind === 'say' && event.text === 'all done'), `${format} still shows an ordinary message as a message`)
+  }
+  console.log('ok   a thought is marked as thinking by every parser, and ordinary messages still come through')
+}
+
+// ---- a Kimi message can be one string, or a mix of text and thoughts in the order it came
+{
+  // A bare string is still one ordinary message, not a thought.
+  const bare = readLine('kimi', '{"role":"assistant","content":"plain answer"}')
+  assert.deepEqual(bare.events, [{ kind: 'say', text: 'plain answer' }], 'kimi content can be one string')
+  assert.equal(bare.final, 'plain answer', 'the string is the final answer')
+
+  // A thought that comes first stays first, before the answer it led to.
+  const thoughtFirst = readLine('kimi', '{"role":"assistant","content":[{"type":"think","think":"first thought"},{"type":"text","text":"the answer"}]}')
+  assert.deepEqual(thoughtFirst.events, [
+    { kind: 'thinking', text: 'first thought' },
+    { kind: 'say', text: 'the answer' },
+  ], 'a thought that came first stays before the answer')
+  assert.equal(thoughtFirst.final, 'the answer', 'the thought is not in the final answer')
+
+  // A thought between two pieces of text keeps its place, and the two pieces still make the answer.
+  const mixed = readLine('kimi', '{"role":"assistant","content":[{"type":"text","text":"all done"},{"type":"reasoning","text":"a hidden thought"},{"type":"text","text":" now"}]}')
+  assert.equal(mixed.final, 'all done now', 'the reasoning text is not in the final answer')
+  assert.deepEqual(mixed.events, [
+    { kind: 'say', text: 'all done' },
+    { kind: 'thinking', text: 'a hidden thought' },
+    { kind: 'say', text: ' now' },
+  ], 'the text and thought parts keep their order')
+  const seen = [...mixed.events.map(event => event.text), mixed.final].join('\n')
+  assert.equal(seen.split('a hidden thought').length - 1, 1, 'the reasoning text appears once in total, only as thinking')
+  console.log('ok   a kimi message keeps its text and thoughts in order, and a bare string is still one message')
+}
+
+// ---- empty and non-text parts make no events, and an empty thought is not shown
+{
+  const emptyKimi = readLine('kimi', '{"role":"assistant","content":[{"type":"image_url","url":"x"},{"type":"text","text":""},{"type":"think","think":""}]}')
+  assert.deepEqual(emptyKimi.events, [], 'an image and empty text or thought make no events')
+  assert.equal(emptyKimi.final, undefined, 'no final answer is invented from empty parts')
+
+  const emptyDsh = readLine('dsh', '{"type":"thinking","text":""}')
+  assert.deepEqual(emptyDsh.events, [], 'an empty dsh thought is not shown')
+  const noTextDsh = readLine('dsh', '{"type":"thinking"}')
+  assert.deepEqual(noTextDsh.events, [], 'a dsh thought with no text is not shown')
+  console.log('ok   empty and non-text parts make no events, and an empty thought is not shown')
+}
+
+// ---- a thought stays out of the live last-action line, but stays in the record
+{
+  const c = new Crew({ stateDir: mkdtempSync(join(tmpdir(), 'crew-thinking-')) })
+  try {
+    const run = c.start({ command: 'sleep 30' }, { kind: 'session', id: 's' })
+    c.add(run, { kind: 'say', text: 'ran the tests' })
+    const phase = run.phase
+    c.add(run, { kind: 'thinking', text: 'a private thought' })
+    assert.equal(run.lastLine, 'ran the tests', 'a thought does not replace the last said or done line')
+    assert.equal(run.phase, phase, 'a thought does not change what the run is in the middle of')
+    const events = c.eventsOf(run.id)
+    assert.ok(events.some(event => event.kind === 'thinking' && event.text === 'a private thought'), 'the thought is still in the recorded activity')
+  } finally { c.close() }
+  console.log('ok   a thinking event does not replace the live last-action line, and it is still recorded')
 }
 
 console.log('\ncrew wiring ok')

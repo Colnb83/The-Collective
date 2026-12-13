@@ -1,4 +1,5 @@
 // Search over a collective's past work: finds the right task, says where, and is not fooled by filler words.
+import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { hitText, rank, searchBoard, snippet, words } from '../lib/search.js'
 

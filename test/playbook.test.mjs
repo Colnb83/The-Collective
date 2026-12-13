@@ -1,4 +1,5 @@
 // The rule loop, without DSH, a model, or a CLI. Run with: node test/playbook.test.mjs
+import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'

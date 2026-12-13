@@ -8,6 +8,7 @@
 // On a task from the board (CREW_TASK_ID is set):
 //   crew comment "text" [--task T-3]
 //   crew status done|in_review|blocked [--note "why"] [--task T-3]
+//   crew outcome cannot-do|failed [--task T-3]
 //   crew task new --to AGENT "title" [--body "details"]     a subtask of the current task
 //       add --hard for a part that needs the agent's strongest model from the start
 //   crew task show T-3        crew tasks
@@ -21,7 +22,7 @@ const { CREW_URL: url, CREW_TICKET: token, CREW_WORKER_ID: parent, CREW_TASK_ID:
 const fail = message => { console.error(`crew: ${message}`); process.exit(2) }
 const [verb, ...rest] = process.argv.slice(2)
 if (!verb || verb === '-h' || verb === '--help') {
-  console.log('crew run <cli> [--name N] [--role R] [--model M] [--as MEMBER] [--cwd DIR] [--no-wait] "<task>" [-- extra flags]\ncrew sh [--name N] [--role R] "<shell command>"\ncrew wait <id>\ncrew stop <id>\ncrew comment "text" [--task T-3]\ncrew status done|in_review|blocked [--note "why"] [--task T-3]\ncrew task new --to AGENT "title" [--body "details"]\ncrew task show T-3\ncrew tasks\ncrew search "words"\ncrew merge T-3\ncrew ask "question for the owner"\ncrew goals\ncrew rule status\ncrew rule propose --summary "what you got wrong" --id short-name --text "the rule"')
+  console.log('crew run <cli> [--name N] [--role R] [--model M] [--as MEMBER] [--cwd DIR] [--no-wait] "<task>" [-- extra flags]\ncrew sh [--name N] [--role R] "<shell command>"\ncrew wait <id>\ncrew stop <id>\ncrew comment "text" [--task T-3]\ncrew status done|in_review|blocked [--note "why"] [--task T-3]\ncrew outcome cannot-do|failed [--task T-3]\ncrew task new --to AGENT "title" [--body "details"]\ncrew task show T-3\ncrew tasks\ncrew search "words"\ncrew merge T-3\ncrew ask "question for the owner"\ncrew goals\ncrew rule status\ncrew rule propose --summary "what you got wrong" --id short-name --text "the rule"')
   process.exit(0)
 }
 if (!url || !token || !parent) fail('this command only works inside a worker started by the DSH crew add-on')
@@ -71,7 +72,7 @@ else if (verb === 'run' || verb === 'sh') {
   const query = rest.join(' ').trim() || fail('say what to look for: crew search "words"')
   const { text } = await call(`search?q=${encodeURIComponent(query)}`)
   console.log(text.length ? text.join('\n') : `Nothing found for "${query}". Try fewer or different words.`)
-} else if (['comment', 'status', 'task', 'tasks', 'ask', 'goals'].includes(verb)) {
+} else if (['comment', 'status', 'outcome', 'task', 'tasks', 'ask', 'goals'].includes(verb)) {
   const options = {}, words = []
   for (let i = 0; i < rest.length; i++) {
     if (['--task', '--note', '--to', '--body'].includes(rest[i])) options[rest[i].slice(2)] = rest[++i]
@@ -87,6 +88,12 @@ else if (verb === 'run' || verb === 'sh') {
   } else if (verb === 'tasks') { for (const card of (await call('tasks')).tasks) if (!['done', 'cancelled'].includes(card.status)) show(card) }
   else if (verb === 'comment') { await call(`tasks/${task || fail('which task? use --task T-n')}/comments`, 'POST', { text: words.join(' ') || fail('give the comment in quotes') }); console.log('posted') }
   else if (verb === 'status') { show(await call(`tasks/${task || fail('which task? use --task T-n')}`, 'PATCH', { status: words[0] || fail('give a status: done, in_review or blocked'), note: options.note })) }
+  else if (verb === 'outcome') {
+    const kind = words[0]
+    if (kind !== 'cannot-do' && kind !== 'failed' || words.length !== 1) fail('usage: crew outcome cannot-do|failed [--task T-n]')
+    const result = await call('outcome', 'POST', { kind, taskId: task || undefined })
+    console.log(result.words)
+  }
   else if (verb === 'task' && words[0] === 'new') {
     const made = await call('tasks', 'POST', { title: words.slice(1).join(' ').replace(/^--subtask\s+/, '') || fail('give the title in quotes'), description: options.body, assignee: options.to || fail('say who gets it: --to AGENT'), parent: options.task, hard: options.hard, subtask: true })
     show(made); console.log('You will be woken when it is finished, in review or blocked.')

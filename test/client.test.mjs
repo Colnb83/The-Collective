@@ -1,4 +1,5 @@
 // The command line: what a typed or spoken order is taken to mean. Runs the page's own code without a browser.
+import './tidy.mjs'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
@@ -74,7 +75,7 @@ check('the chosen agent gets it', interpret('do the thing', state, 'Tester')?.as
 // no agents yet: point at the builder instead of making a task nobody can take
 check('no agents → builder', interpret('do the thing', { ...state, agents: [] })?.nav?.tab === 'builder')
 // nothing running
-check('nothing to stop', interpret('stop everything', { ...state, workers: [] })?.kind === 'none')
+check('stop everything still reaches the server when no run is visible', interpret('stop everything', { ...state, workers: [] })?.kind === 'stopall')
 // the simple view calls the screens by their plain names
 setPrefs({ mode: 'simple' }); check('simple name', interpret('open inbox', state)?.say === 'Open Needs you')
 setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.say === 'Open Inbox')
@@ -782,6 +783,344 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
   check('T-42 a reason without Try again stays word for word unchanged', withoutRetry.words.endsWith(waiting) && !withoutRetry.steps.includes('retry'), JSON.stringify(withoutRetry))
 }
 
+// ==== T-56: several attempts, keep one — what the owner sees on the page. ====
+{
+  let page, active, effects = []
+  const calls = []
+  const ok = (value = {}) => ({ ok: true, json: async () => value })
+  const fail = message => ({ ok: false, json: async () => ({ error: message }) })
+  let reply = async () => ok()
+  globalThis.fetch = async (url, options) => { calls.push({ url, options }); return reply(url, options) }
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = { current: start }; return hooks[at] },
+    useEffect: fn => { effects.push(fn) },
+    useMemo: make => make() })) } }
+  new Function(readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8'))()
+  const { attemptChoice, attemptCostWords, attemptStateWords, attemptMs, keepQuestionWords, NewTask, CompareAttempts, TaskDetail, reviewCard, inboxOf, Inbox } = page
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const buttons = tree => all(tree).filter(node => node.type === 'button')
+  const inputs = tree => all(tree).filter(node => node.type === 'input')
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+  const settle = () => new Promise(resolve => setTimeout(resolve, 10))
+  const expand = node => {
+    if (!node || typeof node !== 'object') return node
+    if (typeof node.type === 'function') return expand(node.type({ ...node.props, children: node.children }))
+    return { ...node, children: (node.children ?? []).map(expand) }
+  }
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; effects = []; return expand(Component(props)) } }
+  const runEffects = () => { const waiting = effects; effects = []; return waiting.map(fn => fn()).filter(cleanup => typeof cleanup === 'function') }
+  const buttonBy = (tree, words) => buttons(tree).find(node => text(node) === words)
+  const labelBy = (tree, words) => all(tree).find(node => node.type === 'label' && text(node).replace(/\s+/g, ' ').trim() === words)
+  const agentBox = (tree, name) => all(tree).find(node => node.type === 'label' && all(node).some(child => child?.type === 'input' && child.props.type === 'checkbox') && text(node).includes(name))?.children.find(child => child?.type === 'input' && child.props.type === 'checkbox')
+  const attemptCards = tree => all(tree).filter(node => node.type === 'div' && node.props.role === 'group' && /'s attempt$/.test(String(node.props['aria-label'] ?? '')))
+  const at = minute => `2026-12-07T12:${String(minute).padStart(2, '0')}:00.000Z`
+  const now = at(0)
+
+  // ---- the words that protect the owner: cost, copies, the existing limits
+  const costWords = count => `This uses ${count} runs, one for each agent, so it may cost about ${count} times as much as giving it to one agent. It can be more if an agent gives work to its own team.`
+  check('T-56 cost words are exact with N filled in', attemptCostWords(2) === costWords(2) && attemptCostWords(3) === costWords(3) && attemptCostWords(4) === costWords(4), JSON.stringify([attemptCostWords(2), attemptCostWords(3), attemptCostWords(4)]))
+  check('T-56 cost words invent no money estimate', !/\$|price|dollar|pound|euro/i.test(attemptCostWords(3)), attemptCostWords(3))
+
+  const stateWords = { waiting: 'waiting to start', working: 'still working', finished: 'finished', failed: 'failed', stopped: 'stopped', cancelled: 'cancelled' }
+  check('T-56 every attempt state has plain words', Object.entries(stateWords).every(([state, words]) => attemptStateWords({ state }) === words), JSON.stringify(Object.fromEntries(Object.keys(stateWords).map(state => [state, attemptStateWords({ state })]))))
+  check('T-56 a settled attempt reads kept or not kept, and an unknown state waits', attemptStateWords({ state: 'finished', kept: true }) === 'kept' && attemptStateWords({ state: 'cancelled', kept: false }) === 'not kept' && attemptStateWords({}) === 'waiting to start', JSON.stringify([attemptStateWords({ state: 'finished', kept: true }), attemptStateWords({ state: 'cancelled', kept: false }), attemptStateWords({})]))
+
+  check('T-56 running time adds the live part only while working',
+    attemptMs({ state: 'working', ms: 61000, startedAt: at(0) }, at(1)) === 121000 &&
+    attemptMs({ state: 'finished', ms: 61000, startedAt: at(0) }, at(1)) === 61000 &&
+    attemptMs({ state: 'working', ms: 1500 }, at(1)) === 1500 &&
+    attemptMs({ state: 'working', ms: 1500, startedAt: at(1) }, at(0)) === 1500 &&
+    attemptMs({}) === 0,
+    JSON.stringify([attemptMs({ state: 'working', ms: 61000, startedAt: at(0) }, at(1)), attemptMs({ state: 'finished', ms: 61000, startedAt: at(0) }, at(1)), attemptMs({})]))
+
+  check('T-56 keep question counts changed files and says what happens to the others', keepQuestionWords({ agent: 'Gamma', files: ['a.js', 'b.js'] }) === 'Its 2 changed files go into your project. All other attempts are cancelled. Their work is saved separately and is not added to your project.', keepQuestionWords({ agent: 'Gamma', files: ['a.js', 'b.js'] }))
+  check('T-57 keep question uses goes for one changed file', keepQuestionWords({ agent: 'Gamma', files: ['a.js'] }) === 'Its 1 changed file goes into your project. All other attempts are cancelled. Their work is saved separately and is not added to your project.', keepQuestionWords({ agent: 'Gamma', files: ['a.js'] }))
+  check('T-56 keep question handles no files and unknown files', keepQuestionWords({ agent: 'Gamma', files: [] }) === "Gamma's attempt changed no files, so nothing is added to your project. All other attempts are cancelled. Their work is saved separately and is not added to your project." && keepQuestionWords({ agent: 'Gamma' }) === 'Its changed files go into your project. All other attempts are cancelled. Their work is saved separately and is not added to your project.', JSON.stringify([keepQuestionWords({ agent: 'Gamma', files: [] }), keepQuestionWords({ agent: 'Gamma' })]))
+
+  // ---- Try with several agents is offered only where attempts can be kept apart
+  const projects = [
+    { id: 'P-own', name: 'Own copy project', cwd: '/home/user/own-copy', isolate: true },
+    { id: 'P-shared', name: 'Shared project', cwd: '/home/user/shared', isolate: false },
+    { id: 'P-nofolder', name: 'No folder project', isolate: true },
+    { id: 'P-old', name: 'Old project', cwd: '/home/user/old', isolate: true, archived: true },
+  ]
+  const team = ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon'].map(name => ({ name, role: `${name} work`, cli: 'dsh' }))
+  const pageState = { company: 'main', companies: [{ id: 'main', name: 'Main' }], agents: team, team, tasks: [], approvals: [], workers: [], projects, goals: [], statuses: [], now, runners: [], dsh: { models: [] }, cli: ['dsh'], modelBook: { models: [], uses: [] } }
+  const allowed = attemptChoice(pageState, 'P-own'), shared = attemptChoice(pageState, 'P-shared'), noFolder = attemptChoice(pageState, 'P-nofolder'), missing = attemptChoice(pageState, 'P-nope'), archived = attemptChoice(pageState, 'P-old')
+  check('T-56 several agents are allowed only for an own-copy project with a folder', allowed.allowed === true && allowed.why === '' && allowed.project === projects[0], JSON.stringify(allowed))
+  check('T-56 a shared folder is refused in plain words', shared.allowed === false && /own copy/i.test(shared.why) && !/isolate|P-shared|undefined|null|_/.test(shared.why), shared.why)
+  check('T-56 a project without a folder is refused in plain words', noFolder.allowed === false && /project folder/i.test(noFolder.why) && !/cwd|undefined|null|_/.test(noFolder.why), noFolder.why)
+  check('T-56 a missing or archived project is refused in plain words', missing.allowed === false && /Choose a project/i.test(missing.why) && archived.allowed === false && /Choose a project/i.test(archived.why), JSON.stringify([missing.why, archived.why]))
+  check('T-56 the several-agents reasons name no particular tool, model or price', !/claude|gpt|codex|gemini|openai|anthropic|\$|price/i.test([shared.why, noFolder.why, missing.why].join(' ')))
+
+  // ---- New task: one agent stays the default, ticks are bounded, Start sends once
+  const newTask = mount(NewTask)
+  const newProps = { state: pageState, go: () => {}, presetFor: 'P-own' }
+  let tree = newTask(newProps)
+  const radios = inputs(tree).filter(node => node.props.type === 'radio')
+  check('T-56 one agent is still the default on New task', radios.length === 2 && radios[0].props.checked === true && radios[1].props.checked === false && buttonBy(tree, 'Create task') && !buttonBy(tree, 'Try with several agents'), JSON.stringify(radios.map(radio => radio.props)))
+  check('T-56 several agents are offered for an own-copy project with a folder', radios[1].props.disabled === false && !all(tree).some(node => node.type === 'small'), text(tree))
+
+  for (const [project, words] of [['P-shared', /own copy/i], ['P-nofolder', /project folder/i], ['', /Choose a project/i]]) {
+    const one = mount(NewTask)({ ...newProps, presetFor: project })
+    const several = inputs(one).filter(node => node.props.type === 'radio')[1]
+    check(`T-56 several agents is disabled with a plain reason for ${project || 'no project'}`, several.props.disabled === true && words.test(text(one)), `${JSON.stringify(several.props)} ${text(one)}`)
+  }
+
+  all(tree).find(node => node.type === 'input' && node.props['aria-label'] === 'Title').props.onChange({ target: { value: 'Try it three ways' } })
+  tree = newTask(newProps)
+  labelBy(tree, 'Try with several agents').children.find(child => child?.type === 'input').props.onChange()
+  tree = newTask(newProps)
+  check('T-56 the New task ticks say two to four and show the exact cost and copy words', text(tree).includes('Each extra attempt adds its own run and its own cost. Work an agent hands to its own team adds more cost.') && text(tree).includes('Each attempt gets its own separate copy of your project. Your project stays unchanged until you keep one.'), text(tree))
+  check('T-56 the New task ticks say the existing limits apply to every attempt and extra ones wait', text(tree).includes('Your existing budgets, the limit on agents working at once, run time limits and the going-round-in-circles stop apply separately to every attempt. Extra attempts wait their turn.'), text(tree))
+  check('T-56 with no ticks Start is disabled and asks for two agents', buttonBy(tree, 'Start attempts')?.props.disabled === true && text(tree).includes('Tick at least two agents.'), text(tree))
+
+  const tick = name => { agentBox(tree, name).props.onChange({ target: { checked: true } }); tree = newTask(newProps) }
+  tick('Alpha')
+  check('T-56 one tick still cannot start', buttonBy(tree, 'Start attempts')?.props.disabled === true && text(tree).includes('Tick at least two agents.'), text(tree))
+  tick('Beta')
+  check('T-56 two ticks can start and the cost words use N = 2', buttonBy(tree, 'Start 2 attempts') && buttonBy(tree, 'Start 2 attempts').props.disabled === false && text(tree).includes(costWords(2)), text(tree))
+  tick('Gamma'); tick('Delta')
+  check('T-56 four ticks start and say four is the most', buttonBy(tree, 'Start 4 attempts')?.props.disabled === false && text(tree).includes('Four at most, so they fit side by side and your computer keeps up.'), text(tree))
+  check('T-56 a fifth agent cannot be ticked', agentBox(tree, 'Epsilon').props.disabled === true && agentBox(tree, 'Epsilon').props.checked === false, JSON.stringify(agentBox(tree, 'Epsilon')?.props))
+  agentBox(tree, 'Epsilon').props.onChange({ target: { checked: true } })
+  tree = newTask(newProps)
+  check('T-56 ticking a fifth agent leaves four ticks and no fifth', inputs(tree).filter(node => node.props.type === 'checkbox' && node.props.checked).length === 4 && buttonBy(tree, 'Start 4 attempts') && !agentBox(tree, 'Epsilon').props.checked, JSON.stringify(inputs(tree).filter(node => node.props.type === 'checkbox').map(node => node.props.checked)))
+
+  // Choose agents for me fills two ticks and starts nothing
+  const choose = mount(NewTask)
+  const chooseProps = { ...newProps, go: to => { throw new Error(`choosing went to ${JSON.stringify(to)}`) } }
+  let chooseTree = choose(chooseProps)
+  all(chooseTree).find(node => node.type === 'input' && node.props['aria-label'] === 'Title').props.onChange({ target: { value: 'Try it three ways' } })
+  chooseTree = choose(chooseProps)
+  labelBy(chooseTree, 'Try with several agents').children.find(child => child?.type === 'input').props.onChange()
+  chooseTree = choose(chooseProps)
+  calls.length = 0
+  reply = async url => /attempt-agents/.test(url) ? ok({ agents: ['Beta', 'Gamma'] }) : ok()
+  buttonBy(chooseTree, 'Choose agents for me').props.onClick()
+  await settle()
+  chooseTree = choose(chooseProps)
+  check('T-56 Choose agents for me fills two ticks from the server reply', agentBox(chooseTree, 'Beta')?.props.checked === true && agentBox(chooseTree, 'Gamma')?.props.checked === true && /Ticked Beta and Gamma\. You can change the ticks before starting\./.test(text(chooseTree)), text(chooseTree))
+  check('T-56 Choose agents for me sends only its one GET and no task-creating request', calls.length === 1 && calls[0].options.method === 'GET' && /\/crew\/api\/attempt-agents\?/.test(calls[0].url) && !calls.some(call => call.options?.method === 'POST'), JSON.stringify(calls))
+
+  calls.length = 0
+  const noChoice = mount(NewTask)
+  const noChoiceProps = { ...newProps, go: () => {} }
+  let noChoiceTree = noChoice(noChoiceProps)
+  labelBy(noChoiceTree, 'Try with several agents').children.find(child => child?.type === 'input').props.onChange()
+  noChoiceTree = noChoice(noChoiceProps)
+  reply = async url => /attempt-agents/.test(url) ? ok({ agents: [], note: 'Two agents that are ready to work could not be found. Only Alpha is ready now. Tick the agents yourself, or try again later.' }) : ok()
+  buttonBy(noChoiceTree, 'Choose agents for me').props.onClick()
+  await settle()
+  noChoiceTree = noChoice(noChoiceProps)
+  check('T-56 Choose agents for me shows the server note when none are ready', text(noChoiceTree).includes('Two agents that are ready to work could not be found. Only Alpha is ready now. Tick the agents yourself, or try again later.') && inputs(noChoiceTree).filter(node => node.props.type === 'checkbox' && node.props.checked).length === 0, text(noChoiceTree))
+  check('T-56 Choose agents for me with no reply starts no task', !calls.some(call => call.options?.method === 'POST'), JSON.stringify(calls))
+
+  // Start: exactly one POST, with attempts and an attemptKey, disabled while it is on its way
+  const start = mount(NewTask)
+  let startTree = start(newProps)
+  all(startTree).find(node => node.type === 'input' && node.props['aria-label'] === 'Title').props.onChange({ target: { value: 'Try it three ways' } })
+  startTree = start(newProps)
+  labelBy(startTree, 'Try with several agents').children.find(child => child?.type === 'input').props.onChange()
+  startTree = start(newProps)
+  agentBox(startTree, 'Alpha').props.onChange({ target: { checked: true } })
+  startTree = start(newProps)
+  agentBox(startTree, 'Beta').props.onChange({ target: { checked: true } })
+  startTree = start(newProps)
+  calls.length = 0
+  let finishStart
+  reply = (url, options) => /\/crew\/api\/tasks\?/.test(url) && options.method === 'POST' ? new Promise(resolve => { finishStart = () => resolve(ok({ id: 'T-100', status: 'in_progress', thread: [] })) }) : ok()
+  const started = []
+  const startButton = () => buttons(startTree).find(node => text(node) === 'Start 2 attempts')
+  startButton().props.onClick(); startButton().props.onClick()
+  check('T-56 Start sends exactly one POST with the two attempts and an attemptKey', calls.length === 1 && /\/crew\/api\/tasks\?/.test(calls[0].url) && calls[0].options.method === 'POST' && same(JSON.parse(calls[0].options.body).attempts, ['Alpha', 'Beta']) && typeof JSON.parse(calls[0].options.body).attemptKey === 'string' && JSON.parse(calls[0].options.body).attemptKey.length > 0 && JSON.parse(calls[0].options.body).project === 'P-own' && JSON.parse(calls[0].options.body).assignee === undefined, JSON.stringify(calls))
+  startTree = start(newProps)
+  check('T-56 Start is disabled and says Starting… while the request runs', buttonBy(startTree, 'Starting…')?.props.disabled === true, JSON.stringify(buttons(startTree).map(node => [text(node), node.props.disabled])))
+  finishStart()
+  await settle()
+
+  // ---- comparing: fixed order, every plain state, words, time, cost, files, never a merge button
+  const attempt = (id, agent, state, more = {}) => ({ id, agent, state, reason: '', says: undefined, startedAt: undefined, ms: 0, costUsd: null, files: null, filesNote: 'Its own copy has not been made yet, so there are no changed files to show.', canKeep: false, ...more })
+  const waiting = attempt('T-101', 'Alpha', 'waiting', { reason: 'Waiting to start.' })
+  const working = attempt('T-102', 'Beta', 'working', { says: { text: 'Half way there.', at: at(5) }, startedAt: at(0), ms: 61000, costUsd: 0.0123, files: ['src/a.js'] })
+  const finished = attempt('T-103', 'Gamma', 'finished', { says: { text: 'It is done.', at: at(1) }, ms: 125000, costUsd: 0.5, files: ['a.js', 'b.js'], canKeep: true })
+  const failed = attempt('T-104', 'Delta', 'failed', { reason: 'The tool could not sign in.', ms: 500, files: [] })
+  const stopped = attempt('T-105', 'Epsilon', 'stopped', { reason: 'Stopped by you.', ms: 2000, costUsd: 0, filesNote: 'Its changed files cannot be shown right now.' })
+  const cancelled = attempt('T-106', 'Zeta', 'cancelled', { reason: 'Not kept: another attempt was kept instead.', ms: 100, files: ['c.js'] })
+  const attempts = [waiting, working, finished, failed, stopped, cancelled]
+  const startTask = { id: 'T-100', title: 'Try it three ways', status: 'in_review', updatedAt: now, group: { attempts: attempts.map(entry => entry.id), state: 'ended' } }
+  const attemptTasks = attempts.map(entry => ({ id: entry.id, title: 'Try it three ways', status: 'in_review', assignee: entry.agent, updatedAt: now, copy: { branch: `collective/${entry.id}`, merged: false } }))
+  const compareState = { ...pageState, tasks: [startTask, ...attemptTasks] }
+  const endedData = { id: 'T-100', title: 'Try it three ways', state: 'ended', words: 'Every attempt has ended. Compare them and keep the one you want; the project stays unchanged until you do.', attempts }
+  const compareProps = data => ({ id: 'T-100', state: compareState, go: () => {}, changed: () => {}, initial: data })
+  let compare = mount(CompareAttempts)
+  let compareTree = compare(compareProps(endedData))
+  calls.length = 0
+  let cards = attemptCards(compareTree)
+  check('T-56 compare shows one card per attempt in the order they were ticked', same(cards.map(card => card.props['aria-label']), ["Alpha's attempt", "Beta's attempt", "Gamma's attempt", "Delta's attempt", "Epsilon's attempt", "Zeta's attempt"]), JSON.stringify(cards.map(card => card.props['aria-label'])))
+  check('T-56 every card names its agent and its plain state', same(cards.map(card => text(all(card).find(node => node.props?.className === 'crew-chip'))), ['waiting to start', 'still working', 'finished', 'failed', 'stopped', 'cancelled']), JSON.stringify(cards.map(card => text(all(card).find(node => node.props?.className === 'crew-chip')))))
+  check('T-56 every card shows its reason where there is one', text(cards[0]).includes('Waiting to start.') && text(cards[3]).includes('The tool could not sign in.') && text(cards[4]).includes('Stopped by you.') && text(cards[5]).includes('Not kept: another attempt was kept instead.'), attempts.map(entry => text(cards[attempts.indexOf(entry)])).join(' '))
+  check('T-56 each card shows the latest words, or says there are none yet', text(cards[1]).includes('Beta says') && text(cards[1]).includes('Half way there.') && text(cards[2]).includes('Gamma says') && text(cards[2]).includes('It is done.') && text(cards[0]).includes('No words yet.'), text(cards[1]) + text(cards[0]))
+  check('T-56 the group explains where it stands', text(compareTree).includes(endedData.words), text(compareTree))
+  check('T-56 each card shows its whole-tree running time', cards.every(card => /Running time, including work it gave its team: [0-9]/.test(text(card))) && text(cards[2]).includes('Running time, including work it gave its team: 2m 05s') && text(cards[0]).includes('Running time, including work it gave its team: 0s') && !/Running time.*(NaN|undefined|null)/.test(text(compareTree)), text(cards[2]))
+  check('T-56 each card shows the whole-tree cost so far or exactly not reported', all(cards[2]).some(node => node.type === 'p' && text(node) === 'Cost so far, including work it gave its team: $0.500') && all(cards[0]).some(node => node.type === 'p' && text(node) === 'Cost so far, including work it gave its team: not reported') && all(cards[3]).some(node => node.type === 'p' && text(node) === 'Cost so far, including work it gave its team: not reported'), text(cards[2]))
+  check('T-56 each card shows how many files changed and their names', text(cards[2]).includes('2 files changed') && text(cards[2]).includes('a.js') && text(cards[2]).includes('b.js') && text(cards[1]).includes('1 file changed') && text(cards[1]).includes('src/a.js'), text(cards[2]))
+  check('T-56 each card shows the files note when the names are not known', text(cards[0]).includes('Its own copy has not been made yet, so there are no changed files to show.') && text(cards[4]).includes('Its changed files cannot be shown right now.') && text(cards[3]).includes('No files were changed.'), text(cards[0]))
+  check('T-56 compare shows no merge button anywhere', !buttons(compareTree).some(node => /merge/i.test(text(node))), JSON.stringify(buttons(compareTree).map(text)))
+  check('T-56 each card has Open this attempt and What changed', cards.every(card => buttons(card).some(node => text(node) === 'Open this attempt') && buttons(card).some(node => text(node) === 'What changed')), JSON.stringify(cards.map(card => buttons(card).map(text))))
+  const went = []
+  compareTree = compare({ ...compareProps(endedData), go: to => went.push(to) })
+  cards = attemptCards(compareTree)
+  buttons(cards[2]).find(node => text(node) === 'Open this attempt').props.onClick()
+  check('T-56 Open this attempt opens that attempt and sends nothing', same(went, [{ tab: 'tasks', task: 'T-103' }]) && calls.length === 0, JSON.stringify({ went, calls }))
+  calls.length = 0
+  reply = async url => /\/tasks\/T-103\/changes\?/.test(url) ? ok({ files: [], note: '', diff: '' }) : ok()
+  buttons(cards[2]).find(node => text(node) === 'What changed').props.onClick()
+  await settle()
+  check('T-56 What changed loads only that attempt\'s changes, never a merge', calls.length === 1 && calls[0].options.method === 'GET' && /\/crew\/api\/tasks\/T-103\/changes\?/.test(calls[0].url) && !/merge/i.test(calls[0].url), JSON.stringify(calls))
+  check('T-56 compare uses plain words, never an internal state or a named tool', !/todo|in_progress|in_review|blocked|_|undefined|null|claude|gpt|codex|gemini|openai|anthropic|price/i.test(text(compareTree)), text(compareTree))
+
+  const none = { ...endedData, state: 'none_finished', words: 'Every attempt has ended, but none finished its work, so there is nothing to keep. Nothing was put into the project.', attempts: [failed, stopped, cancelled] }
+  const noneTree = mount(CompareAttempts)(compareProps(none))
+  check('T-56 none finished says nothing was put into the project', text(noneTree).includes('Nothing was put into the project.') && !buttons(noneTree).some(node => text(node) === 'Keep this one'), text(noneTree))
+  const endedCard = reviewCard({ ...startTask, group: { attempts: startTask.group.attempts, state: 'none_finished' } }, at(10))
+  check('T-56 the ended-group review card says nothing was put into the project', endedCard?.label === '6 attempts to compare' && /Nothing was put into your project\./.test(endedCard.text) && same(endedCard.actions.map(action => action.label), ['Open']), JSON.stringify(endedCard))
+
+  // ---- Stop all and Drop all ask first, and send nothing until the owner confirms
+  const runningData = { ...endedData, state: 'running', words: '2 of 2 attempts are still going. You can keep one once every attempt has ended.', attempts: [waiting, working] }
+  const stop = mount(CompareAttempts)
+  let stopTree = stop(compareProps(runningData))
+  calls.length = 0
+  check('T-56 Stop all attempts is shown while the group is running', buttonBy(stopTree, 'Stop all attempts') && buttonBy(stopTree, 'Drop all attempts') && text(stopTree).includes(runningData.words), JSON.stringify(buttons(stopTree).map(text)))
+  buttonBy(stopTree, 'Stop all attempts').props.onClick()
+  stopTree = stop(compareProps(runningData))
+  check('T-56 Stop all asks first and sends nothing', calls.length === 0 && text(stopTree).includes('Stop all 2 attempts? Any attempt still working is stopped. What they have done so far is kept so you can still look at it.'), text(stopTree))
+  buttonBy(stopTree, 'No, let them work').props.onClick()
+  stopTree = stop(compareProps(runningData))
+  check('T-56 No, let them work sends nothing and closes the question', calls.length === 0 && !text(stopTree).includes('Stop all 2 attempts?') && buttonBy(stopTree, 'Stop all attempts'), text(stopTree))
+  buttonBy(stopTree, 'Drop all attempts').props.onClick()
+  stopTree = stop(compareProps(runningData))
+  check('T-56 Drop all asks first and sends nothing', calls.length === 0 && text(stopTree).includes("Drop all 2 attempts? Anything still working will stop. Your project stays as it is. The attempts' work is saved separately but is not added to it."), text(stopTree))
+  buttonBy(stopTree, 'No, go back').props.onClick()
+  stopTree = stop(compareProps(runningData))
+  check('T-56 No, go back sends nothing and closes the drop question', calls.length === 0 && !text(stopTree).includes('Drop all 2 attempts?') && buttonBy(stopTree, 'Drop all attempts'), text(stopTree))
+
+  reply = async () => ok({ ...runningData, state: 'ended', words: 'Every attempt has ended. Compare them and keep the one you want; the project stays unchanged until you do.' })
+  buttonBy(stopTree, 'Stop all attempts').props.onClick()
+  stopTree = stop(compareProps(runningData))
+  calls.length = 0
+  buttonBy(stopTree, 'Yes, stop them').props.onClick()
+  await settle()
+  check('T-56 confirming Stop all sends one stop request', calls.length === 1 && calls[0].options.method === 'POST' && /\/crew\/api\/tasks\/T-100\/attempts\/stop\?/.test(calls[0].url), JSON.stringify(calls))
+
+  const drop = mount(CompareAttempts)
+  let dropTree = drop(compareProps(runningData))
+  reply = async () => ok({ ...runningData, state: 'dropped', words: 'You dropped all attempts. Nothing was put into the project, and their work is kept unmerged on their own branches.' })
+  buttonBy(dropTree, 'Drop all attempts').props.onClick()
+  dropTree = drop(compareProps(runningData))
+  calls.length = 0
+  buttonBy(dropTree, 'Yes, drop them all').props.onClick()
+  await settle()
+  check('T-56 confirming Drop all sends one drop request', calls.length === 1 && calls[0].options.method === 'POST' && /\/crew\/api\/tasks\/T-100\/attempts\/drop\?/.test(calls[0].url), JSON.stringify(calls))
+  dropTree = drop(compareProps(runningData))
+  check('T-56 Stop all is not shown once every attempt has ended', !buttons(mount(CompareAttempts)(compareProps(endedData))).some(node => text(node) === 'Stop all attempts'), JSON.stringify(buttons(mount(CompareAttempts)(compareProps(endedData))).map(text)))
+
+  // ---- Keep this one: only where it can be kept, confirmed, refused safely, and settled afterwards
+  const keep = mount(CompareAttempts)
+  let keepTree = keep(compareProps(endedData))
+  calls.length = 0
+  check('T-56 Keep this one is shown only where canKeep is true', buttons(keepTree).filter(node => text(node) === 'Keep this one').length === 1 && buttons(attemptCards(keepTree)[2]).some(node => text(node) === 'Keep this one') && buttons(attemptCards(keepTree)[1]).every(node => text(node) !== 'Keep this one'), JSON.stringify(attemptCards(keepTree).map(card => buttons(card).map(text))))
+  buttons(attemptCards(keepTree)[2]).find(node => text(node) === 'Keep this one').props.onClick()
+  keepTree = keep(compareProps(endedData))
+  check('T-56 Keep this one asks first, names the agent and says it cannot be undone', text(keepTree).includes("Keep Gamma's work?") && text(keepTree).includes('Its 2 changed files go into your project. All other attempts are cancelled. Their work is saved separately and is not added to your project.') && text(keepTree).includes('This cannot be undone from this page.') && buttonBy(keepTree, 'No, go back') && buttonBy(keepTree, 'Yes, keep this one'), text(keepTree))
+  check('T-56 opening the keep question sends nothing', calls.length === 0, JSON.stringify(calls))
+  buttonBy(keepTree, 'No, go back').props.onClick()
+  keepTree = keep(compareProps(endedData))
+  check('T-56 No, go back sends nothing and closes the question', calls.length === 0 && !text(keepTree).includes("Keep Gamma's work?") && buttonBy(attemptCards(keepTree)[2], 'Keep this one'), text(keepTree))
+
+  const keptData = { ...endedData, state: 'kept', kept: 'T-103', words: 'You kept T-103 (Gamma). Its work is in the project; the other attempts were cancelled and their copies removed, and their work is kept unmerged on their own branches.', attempts: endedData.attempts.map(entry => ({ ...entry, kept: entry.id === 'T-103', canKeep: false })) }
+  calls.length = 0
+  let finishKeep
+  reply = (url, options) => /\/crew\/api\/tasks\/T-100\/attempts\/keep\?/.test(url) ? new Promise(resolve => { finishKeep = () => resolve(ok(keptData)) }) : ok()
+  buttons(attemptCards(keepTree)[2]).find(node => text(node) === 'Keep this one').props.onClick()
+  keepTree = keep(compareProps(endedData))
+  buttonBy(keepTree, 'Yes, keep this one').props.onClick()
+  check('T-56 Yes, keep this one sends exactly one keep request with that attempt', calls.length === 1 && calls[0].options.method === 'POST' && /\/crew\/api\/tasks\/T-100\/attempts\/keep\?/.test(calls[0].url) && same(JSON.parse(calls[0].options.body), { attempt: 'T-103' }), JSON.stringify(calls))
+  keepTree = keep(compareProps(endedData))
+  check('T-56 the keep buttons are disabled while the keep request runs', buttonBy(keepTree, 'Keeping…')?.props.disabled === true && buttonBy(keepTree, 'No, go back')?.props.disabled === true, JSON.stringify(buttons(keepTree).map(node => [text(node), node.props.disabled])))
+  buttonBy(keepTree, 'Keeping…').props.onClick()
+  check('T-56 a double press on Yes, keep this one sends one request', calls.length === 1, JSON.stringify(calls))
+  finishKeep()
+  await settle()
+  keepTree = keep(compareProps(endedData))
+  cards = attemptCards(keepTree)
+  check('T-56 after keep the cards read kept and not kept', text(all(cards[2]).find(node => node.props?.className === 'crew-chip')) === 'kept' && cards.filter((card, index) => index !== 2).every(card => text(all(card).find(node => node.props?.className === 'crew-chip')) === 'not kept'), JSON.stringify(cards.map(card => text(all(card).find(node => node.props?.className === 'crew-chip')))))
+  check('T-56 after keep no keep, stop or drop buttons remain', !buttons(keepTree).some(node => ['Keep this one', 'Stop all attempts', 'Drop all attempts'].includes(text(node))), JSON.stringify(buttons(keepTree).map(text)))
+
+  const refused = 'T-103 (Gamma) did not finish its work, so it cannot be kept. Choose an attempt that finished.'
+  const refusal = mount(CompareAttempts)
+  let refusalTree = refusal(compareProps(endedData))
+  reply = async url => /\/attempts\/keep\?/.test(url) ? fail(refused) : ok()
+  buttons(attemptCards(refusalTree)[2]).find(node => text(node) === 'Keep this one').props.onClick()
+  refusalTree = refusal(compareProps(endedData))
+  calls.length = 0
+  buttonBy(refusalTree, 'Yes, keep this one').props.onClick()
+  await settle()
+  refusalTree = refusal(compareProps(endedData))
+  check('T-56 a server refusal is shown and the cards stay', text(refusalTree).includes(refused) && attemptCards(refusalTree).length === 6, text(refusalTree))
+
+  // Loading the compare view only reads: one GET, no merge, no keep
+  calls.length = 0
+  reply = async url => /\/crew\/api\/tasks\/T-100\/attempts\?/.test(url) ? ok(endedData) : ok()
+  const loading = mount(CompareAttempts)
+  const loadingTree = loading({ id: 'T-100', state: compareState, go: () => {}, changed: () => {} })
+  const cleanups = runEffects()
+  check('T-56 loading the compare view sends only GET requests, never a merge or a keep', calls.length === 1 && calls.every(call => call.options.method === 'GET' && /\/crew\/api\/tasks\/T-100\/attempts\?/.test(call.url) && !/merge|keep/.test(call.url)), JSON.stringify(calls))
+  await settle()
+  cleanups.forEach(cleanup => cleanup())
+  const loadedTree = loading({ id: 'T-100', state: compareState, go: () => {}, changed: () => {} })
+  check('T-56 the loaded compare view draws its cards', attemptCards(loadedTree).length === 6, String(attemptCards(loadedTree).length))
+
+  // An attempt's own task page links back, and offers no merge of its own
+  const attemptPage = { ...attemptTasks[0], status: 'in_review', createdBy: 'you', createdAt: now, thread: [], subtasks: [], attemptOf: 'T-100', project: 'P-own', description: '' }
+  const detailState = { ...compareState, tasks: [{ ...startTask, group: { attempts: ['T-101', 'T-102'], state: 'ended' } }, ...attemptTasks] }
+  calls.length = 0
+  reply = async url => /\/crew\/api\/tasks\/T-101\?/.test(url) ? ok(attemptPage) : ok()
+  const detail = mount(TaskDetail)
+  const detailTree = detail({ id: 'T-101', state: detailState, go: to => went.push(to), whole: false })
+  const detailCleanups = runEffects()
+  await settle()
+  detailCleanups.forEach(cleanup => cleanup())
+  went.length = 0
+  const loadedDetail = detail({ id: 'T-101', state: detailState, go: to => went.push(to), whole: false })
+  check('T-56 an attempt page links back to its starting task', text(loadedDetail).includes('One of 2 attempts at T-100.') && buttonBy(loadedDetail, 'Compare attempts'), text(loadedDetail))
+  buttonBy(loadedDetail, 'Compare attempts').props.onClick()
+  check('T-56 the attempt page link opens the starting task', same(went, [{ tab: 'tasks', task: 'T-100' }]), JSON.stringify(went))
+  check('T-56 an attempt page has no merge button', !buttons(loadedDetail).some(node => /merge/i.test(text(node))), JSON.stringify(buttons(loadedDetail).map(text)))
+
+  // The Inbox needs the owner once, for the starting task, never once per attempt
+  const groupStart = { id: 'T-100', title: 'Try it three ways', status: 'in_review', updatedAt: now, group: { attempts: ['T-101', 'T-102'], state: 'ended' } }
+  const groupAttempts = [
+    { id: 'T-101', title: 'Try it three ways', status: 'in_review', assignee: 'Alpha', attemptOf: 'T-100', updatedAt: now },
+    { id: 'T-102', title: 'Try it three ways', status: 'blocked', assignee: 'Beta', attemptOf: 'T-100', updatedAt: now },
+  ]
+  const inboxState = { ...pageState, tasks: [groupStart, ...groupAttempts], approvals: [], agents: [], workers: [] }
+  const box = inboxOf(inboxState)
+  check('T-56 the inbox counts an ended group once, as its starting task', box.review.length === 1 && box.review[0] === groupStart && box.blocked.length === 0 && box.needs === 1, JSON.stringify({ review: box.review.map(task => task.id), blocked: box.blocked.map(task => task.id), needs: box.needs }))
+  check('T-56 the inbox never lists an attempt as separate review work', !box.review.some(task => task.attemptOf) && !box.blocked.some(task => task.attemptOf), JSON.stringify({ review: box.review.map(task => task.id), blocked: box.blocked.map(task => task.id) }))
+  const inboxTree = expand(Inbox({ state: inboxState, go: to => went.push(to) }))
+  check('T-56 the inbox draws one card for the starting task', all(inboxTree).filter(node => node.type === 'div' && node.props.role === 'group' && node.props['aria-label'] === 'T-100 Try it three ways').length === 1 && text(inboxTree).includes('2 attempts to compare') && text(inboxTree).includes('Compare the attempts on the starting task, then keep one or drop them all.'), text(inboxTree))
+  check('T-56 the inbox does not show the attempts as separate items', !text(inboxTree).includes('T-101') && !text(inboxTree).includes('T-102'), text(inboxTree))
+  went.length = 0
+  buttonBy(inboxTree, 'Open').props.onClick()
+  check('T-56 the group card opens the starting task', same(went, [{ tab: 'tasks', task: 'T-100' }]), JSON.stringify(went))
+  const endedCardText = reviewCard(groupStart, at(10))
+  check('T-56 an ended group card asks for the comparison, not several separate reviews', endedCardText?.label === '2 attempts to compare' && endedCardText.text === 'Compare the attempts on the starting task, then keep one or drop them all.' && same(endedCardText.actions.map(action => action.label), ['Open']), JSON.stringify(endedCardText))
+}
+
 // ==== T-105 (T-108): what the buttons do — destructive steps ask first, failed replies keep the words, saving keeps spending limits, Give and Accept do the right thing, and the What now strip is announced and focused. From test-audit/Page-Audit.md. ====
 {
   let page, active
@@ -883,6 +1222,3308 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
   button(picker, 'Delete collective')?.props.onClick(); await settle(); picker = expand(renderPicker({ state: pickState, change: () => {} }))
   check('T-105 Delete collective only asks; nothing is deleted until Yes, delete', calls.length === 0 && Boolean(button(picker, 'Yes, delete')), JSON.stringify(calls))
   globalThis.setTimeout = realTimeout
+}
+
+// ==== T-65: page-side repairs for the several-attempts audit. ====
+{
+  let page, active, effects = []
+  const calls = []
+  const ok = (value = {}) => ({ ok: true, json: async () => value })
+  let reply = async () => ok()
+  globalThis.fetch = async (url, options) => { calls.push({ url, options }); return reply(url, options) }
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const hooks = active.hooks, at = active.at++; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = active.at++; if (!(at in active.hooks)) active.hooks[at] = { current: start }; return active.hooks[at] },
+    useEffect: (fn, deps) => { fn.deps = deps; effects.push(fn) }, useMemo: make => make() })) } }
+  new Function(readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8'))()
+  const { TaskDetail, interpret, hearSpoken, asked, setPrefs: setPagePrefs } = page
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const buttons = tree => all(tree).filter(node => node.type === 'button')
+  const buttonBy = (tree, words) => buttons(tree).find(node => text(node) === words)
+  const kept = new Map()
+  const expand = (node, path = 'r') => {
+    if (!node || typeof node !== 'object') return node
+    if (typeof node.type === 'function') { const key = `${path}/${node.type.name}`; if (!kept.has(key)) kept.set(key, []); const outer = active; active = { hooks: kept.get(key), at: 0 }; const out = node.type({ ...node.props, children: node.children }); active = outer; return expand(out, key) }
+    return { ...node, children: (node.children ?? []).map((child, at) => expand(child, `${path}.${at}`)) }
+  }
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; effects = []; return expand(Component(props)) } }
+  const settle = () => new Promise(resolve => setTimeout(resolve, 10))
+  const runEffects = () => { const waiting = effects; effects = []; return waiting.map(fn => fn()).filter(cleanup => typeof cleanup === 'function') }
+  setPagePrefs({ mode: 'full' })
+
+  // Finding 5: an open group's attempt is settled only from Compare attempts.
+  const acceptWhy = 'T-2 is one of several attempts at T-1, so it is not accepted on its own. Open T-1 and use Compare attempts to keep the one you want.'
+  const openAttempt = { id: 'T-2', title: 'Try two ways', status: 'in_review', assignee: 'Alpha', attemptOf: 'T-1', acceptWhy, createdBy: 'you', createdAt: '2026-12-07T12:00:00.000Z', thread: [], subtasks: [] }
+  const openStart = { id: 'T-1', title: 'Try two ways', status: 'in_review', group: { attempts: ['T-2', 'T-3'], state: 'ended' } }
+  const commandState = { ...state, tasks: [openStart, openAttempt], approvals: [], team: [{ name: 'Alpha', cli: 'dsh' }] }
+  const accepted = interpret('accept T-2', commandState)
+  check('T-65 finding 5: typed Accept on an open attempt gives the server direction instead', accepted?.kind === 'none' && accepted.say === acceptWhy, JSON.stringify(accepted))
+  asked(null)
+  const spokenRuns = []
+  const spokenAccept = await hearSpoken('accept T-2', commandState, { answer: async () => {}, run: async meaning => { spokenRuns.push(meaning.kind) }, off: () => {} })
+  check('T-65 finding 5: spoken Accept gives the same direction and runs nothing', spokenAccept === acceptWhy && spokenRuns.length === 0, JSON.stringify({ spokenAccept, spokenRuns }))
+  calls.length = 0
+  reply = async url => /\/crew\/api\/tasks\/T-2\?/.test(url) ? ok(openAttempt) : ok()
+  kept.clear()
+  const openDetail = mount(TaskDetail)
+  const openProps = { id: 'T-2', state: { ...commandState, approvals: [], statuses: ['todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'] }, go: () => {}, whole: false }
+  openDetail(openProps)
+  const openCleanups = runEffects()
+  await settle()
+  openCleanups.forEach(cleanup => cleanup())
+  const openTree = openDetail(openProps)
+  check('T-65 finding 5: an open attempt page shows acceptWhy and no Accept button', text(openTree).includes(acceptWhy) && !buttons(openTree).some(node => /^Accept/.test(text(node))) && Boolean(buttonBy(openTree, 'Compare attempts')), text(openTree))
+
+  // Finding 6: a settled attempt, and a part under one, can take a note but cannot be started again.
+  const settledAttemptWhy = 'T-2 is one of the attempts at T-1. You have already kept one or dropped them all, so it cannot be reopened or started again. Create a new task to do more work.'
+  const settledAttempt = { ...openAttempt, acceptWhy: undefined, settledWhy: settledAttemptWhy, status: 'done' }
+  const settledWhy = 'T-4 is part of one of the attempts at T-1. You have already kept one or dropped them all, so it cannot be reopened or started again. Create a new task to do more work.'
+  const settledPart = { ...openAttempt, id: 'T-4', parent: 'T-2', attemptOf: undefined, acceptWhy: undefined, settledWhy, status: 'done', assignee: 'Beta' }
+  calls.length = 0
+  reply = async url => /\/crew\/api\/tasks\/T-2\?/.test(url) ? ok(settledAttempt) : /\/crew\/api\/tasks\/T-4\?/.test(url) ? ok(settledPart) : ok()
+  kept.clear()
+  const settledDetail = mount(TaskDetail)
+  const settledProps = { id: 'T-4', state: { ...commandState, tasks: [openStart, settledAttempt, settledPart], approvals: [], statuses: ['todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'] }, go: () => {}, whole: false }
+  const settledAttemptProps = { ...settledProps, id: 'T-2' }
+  settledDetail(settledAttemptProps)
+  const settledAttemptCleanups = runEffects()
+  await settle()
+  settledAttemptCleanups.forEach(cleanup => cleanup())
+  const settledAttemptTree = settledDetail(settledAttemptProps)
+  settledDetail(settledProps)
+  const settledCleanups = runEffects()
+  await settle()
+  settledCleanups.forEach(cleanup => cleanup())
+  const settledTree = settledDetail(settledProps)
+  check('T-65 finding 6: settled work explains itself and has no reopen, Send-back, status or agent control', [[settledAttemptTree, settledAttemptWhy, 'Alpha'], [settledTree, settledWhy, 'Beta']].every(([tree, why, agent]) => text(tree).includes(why) && !buttonBy(tree, 'Not finished after all') && !buttonBy(tree, `Send to ${agent}`) && !all(tree).some(node => node.type === 'select' && ['Status', 'Assigned to'].includes(node.props['aria-label'])) && text(tree).includes(`given to ${agent}`) && Boolean(buttonBy(tree, 'Add a note'))), `${text(settledAttemptTree)}\n${text(settledTree)}`)
+  let settledReply = all(settledTree).find(node => node.type === 'textarea' && node.props['aria-label'] === 'Reply')
+  settledReply.props.onChange({ target: { value: 'A quiet note.' } })
+  const settledNoteTree = settledDetail(settledProps)
+  settledReply = all(settledNoteTree).find(node => node.type === 'textarea' && node.props['aria-label'] === 'Reply')
+  calls.length = 0
+  settledReply.props.onKeyDown({ key: 'Enter', ctrlKey: true })
+  await settle()
+  check('T-65 finding 6: the settled reply box offers only a note and Ctrl+Enter wakes nobody', settledReply.props.placeholder === 'Add a note. This choice is final, so nobody is woken.' && calls.length === 1 && JSON.parse(calls[0].options.body).quiet === true, JSON.stringify({ placeholder: settledReply.props.placeholder, calls }))
+
+  // Finding 10: the one server operation decides what stopped; the page repeats only its answer.
+  globalThis.window.addEventListener = () => {}
+  globalThis.window.removeEventListener = () => {}
+  globalThis.document = { hidden: false }
+  const stopState = {
+    company: 'main', companies: [{ id: 'main', name: 'Main' }], agents: [{ name: 'Manager', cli: 'dsh', running: [] }], team: [{ name: 'Manager', cli: 'dsh' }],
+    tasks: [], approvals: [], workers: [{ id: 'w1', status: 'running' }], projects: [], goals: [], routines: [], statuses: ['todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'],
+    runners: [], rules: [], dsh: { models: [] }, modelBook: { models: [], uses: [] }, settings: {}, now: '2026-12-07T12:00:00.000Z', voice: { installed: false },
+  }
+  calls.length = 0
+  reply = async url => /\/crew\/api\/state\?/.test(url) ? ok(stopState) : ok()
+  const pageHooks = []
+  const renderPage = props => { active = { hooks: pageHooks, at: 0 }; effects = []; return page.Page(props) }
+  renderPage({})
+  const pageCleanups = runEffects()
+  await settle()
+  pageCleanups.forEach(cleanup => cleanup())
+  const pageTree = renderPage({})
+  const homeNode = all(pageTree).find(node => node.type === page.Home)
+  const stopWords = 'Stopped 1 run and kept 2 tasks from starting. Nothing was added to your project or removed. Comment on a task to let it carry on.'
+  calls.length = 0
+  reply = async url => /\/crew\/api\/stop-everything\?/.test(url) ? ok({ stopped: 1, held: 2, groups: ['T-1'], words: stopWords }) : ok()
+  kept.clear()
+  const stopCommand = mount(page.CommandBar)
+  const stopProps = { state: stopState, actions: homeNode.props.actions, big: true, focusRef: { current: null }, micRef: { current: null } }
+  let stopTree = stopCommand(stopProps)
+  all(stopTree).find(node => node.type === 'textarea' && node.props['aria-label'] === 'Say or type what you want').props.onChange({ target: { value: 'stop everything' } })
+  stopTree = stopCommand(stopProps)
+  buttonBy(stopTree, 'Send').props.onClick()
+  await settle()
+  stopTree = stopCommand(stopProps)
+  check('T-65 finding 10: typed stop everything calls stop-everything once and shows the server words', calls.length === 1 && /\/crew\/api\/stop-everything\?/.test(calls[0].url) && calls[0].options.method === 'POST' && !calls[0].options.body && text(stopTree).includes(stopWords), JSON.stringify({ calls, words: text(stopTree) }))
+  calls.length = 0
+  asked(null)
+  const spokenStop = await hearSpoken('stop everything', stopState, { answer: async () => {}, run: homeNode.props.actions.run, off: () => {} })
+  check('T-65 finding 10: spoken stop everything calls the server once and says exactly its words', spokenStop === stopWords && calls.length === 1 && /\/crew\/api\/stop-everything\?/.test(calls[0].url), JSON.stringify({ spokenStop, calls }))
+  calls.length = 0
+  reply = async () => ({ ok: false, status: 500, json: async () => ({ error: 'The stop could not be completed.' }) })
+  let stopFailure = ''
+  try { await hearSpoken('stop everything', stopState, { answer: async () => {}, run: homeNode.props.actions.run, off: () => {} }) } catch (error) { stopFailure = String(error.message ?? error) }
+  check('T-65 finding 10: a failed stop never reports success', stopFailure === 'The stop could not be completed.' && calls.length === 1, JSON.stringify({ stopFailure, calls }))
+
+  // Finding 11: a lost reply is retried with the same key; edits and success start a fresh submission.
+  const startState = { ...stopState, workers: [], agents: [{ name: 'Alpha', cli: 'dsh', running: [] }, { name: 'Beta', cli: 'dsh', running: [] }], team: [{ name: 'Alpha', cli: 'dsh' }, { name: 'Beta', cli: 'dsh' }], projects: [{ id: 'P-own', name: 'Own copies', cwd: '/project', isolate: true }] }
+  const startTask = mount(page.NewTask)
+  const startProps = { state: startState, go: () => {}, presetFor: 'P-own' }
+  let startTree = startTask(startProps)
+  const titleInput = tree => all(tree).find(node => node.type === 'input' && node.props['aria-label'] === 'Title')
+  const agentTick = (tree, name) => all(tree).find(node => node.type === 'label' && text(node).includes(name))?.children.find(child => child?.type === 'input' && child.props.type === 'checkbox')
+  titleInput(startTree).props.onChange({ target: { value: 'Try this safely' } })
+  startTree = startTask(startProps)
+  all(startTree).find(node => node.type === 'input' && node.props.type === 'radio' && !node.props.checked).props.onChange()
+  startTree = startTask(startProps)
+  agentTick(startTree, 'Alpha').props.onChange({ target: { checked: true } })
+  startTree = startTask(startProps)
+  agentTick(startTree, 'Beta').props.onChange({ target: { checked: true } })
+  startTree = startTask(startProps)
+  const startKeys = []
+  reply = async (url, options) => {
+    if (!/\/crew\/api\/tasks\?/.test(url)) return ok()
+    startKeys.push(JSON.parse(options.body).attemptKey)
+    if (startKeys.length <= 3) throw new Error('The reply was lost.')
+    return ok({ id: `T-${100 + startKeys.length}`, status: 'in_progress', thread: [] })
+  }
+  const pressStart = async () => { buttonBy(startTree, 'Start 2 attempts').props.onClick(); await settle(); startTree = startTask(startProps) }
+  await pressStart()
+  await pressStart()
+  check('T-65 finding 11: Start again after a lost reply reuses the same attempt key', startKeys.length === 2 && startKeys[0] === startKeys[1], JSON.stringify(startKeys))
+  titleInput(startTree).props.onChange({ target: { value: 'Try this changed submission' } })
+  startTree = startTask(startProps)
+  await pressStart()
+  check('T-65 finding 11: changing the submission renews the attempt key', startKeys.length === 3 && startKeys[2] !== startKeys[1], JSON.stringify(startKeys))
+  await pressStart()
+  check('T-65 finding 11: the unchanged submission still reuses its key on the successful retry', startKeys.length === 4 && startKeys[3] === startKeys[2], JSON.stringify(startKeys))
+  titleInput(startTree).props.onChange({ target: { value: 'A fresh submission' } })
+  startTree = startTask(startProps)
+  await pressStart()
+  check('T-65 finding 11: a success clears the old key before the next submission', startKeys.length === 5 && startKeys[4] !== startKeys[3], JSON.stringify(startKeys))
+
+  // Finding 12 (narrow order): only the exact short order about attempts is refused on the page; anything longer is ordinary work,
+  // one task, with a warning first where it could be mistaken for a choice between attempts. Real Enter and real hearSpoken, requests counted.
+  const attemptDirection = 'Open T-1 and use Compare attempts to keep, stop or drop them.'
+  {
+    const savedReply = reply
+    reply = async (url, options) => /\/crew\/api\/tasks\?/.test(url) && options?.method === 'POST' ? ok({ id: 'T-500', status: 'in_progress', thread: [] }) : ok()
+    const taskSends = () => calls.filter(call => call.options?.method === 'POST' && /\/crew\/api\/tasks\?/.test(call.url))
+    const stopEverythingSends = () => calls.filter(call => /\/crew\/api\/stop-everything/.test(call.url))
+    const tasks12 = { ...commandState, team: [...commandState.team, { name: 'Manager', cli: 'dsh' }] }
+    const enterWords = async words => {
+      kept.clear()
+      const bar = mount(page.CommandBar), props = { state: tasks12, actions: homeNode.props.actions, big: true, focusRef: { current: null }, micRef: { current: null } }
+      let tree = bar(props)
+      const box = () => all(tree).find(node => node.type === 'textarea' && node.props['aria-label'] === 'Say or type what you want')
+      box().props.onChange({ target: { value: words } })
+      tree = bar(props)
+      const preview = text(tree), before = taskSends().length
+      box().props.onKeyDown({ key: 'Enter', preventDefault() {}, target: { blur() {} } })
+      await settle()
+      return { preview, before, after: taskSends().length, shown: text(bar(props)) }
+    }
+    const speak = words => hearSpoken(words, tasks12, { answer: async () => {}, run: homeNode.props.actions.run, off: () => {} })
+    // the exact narrow shape: verb, one target, allowed tails only; polite words or an agent name may come first
+    for (const words of ['stop all attempts', 'keep T-2', 'drop all attempts', 'keep attempt T-2', 'drop attempt T-2', 'stop attempt 2', 'keep both attempts', 'pick task number 2 please', 'Manager, cancel T-2 now', 'please choose number 2 for me', 'merge attempt number 2 as done']) {
+      const meaning = interpret(words, tasks12)
+      check(`T-65 finding 12: "${words}" points to Compare attempts instead of making a task`, meaning?.kind === 'none' && meaning.say === attemptDirection, JSON.stringify(meaning))
+      calls.length = 0
+      const typed = await enterWords(words)
+      check(`T-65 finding 12: typed "${words}" with Enter sends no task and shows the direction`, typed.after === 0 && typed.shown.includes(attemptDirection), JSON.stringify({ calls: calls.map(call => `${call.options?.method} ${call.url}`), typed }))
+      calls.length = 0
+      asked(null)
+      const answer = await speak(words)
+      check(`T-65 finding 12: spoken "${words}" sends no task and gives the same direction`, answer === attemptDirection && taskSends().length === 0, JSON.stringify({ answer, calls: calls.map(call => `${call.options?.method} ${call.url}`) }))
+    }
+    // longer or different words that meet the safety net: one task, warned first; spoken waits for yes
+    for (const words of ['drop the attempt T-2', 'keep this attempt', 'drop attempts for T-1', 'keep all the attempts', 'keep T-2 right now', 'keep T-2 thanks', 'go with T-2 and drop T-3']) {
+      const meaning = interpret(words, tasks12)
+      check(`T-65 finding 12: "${words}" is ordinary work with the attempts warning`, meaning?.kind === 'task' && meaning.assignee === 'Manager' && meaning.words === words && /^No attempts will be kept, dropped or stopped\./.test(meaning.caution ?? ''), JSON.stringify(meaning))
+      calls.length = 0
+      const typed = await enterWords(words)
+      check(`T-65 finding 12: typed "${words}" shows the warning with no task, then Enter sends exactly one`, typed.before === 0 && typed.preview.includes(meaning?.caution) && typed.after === 1 && JSON.parse(taskSends()[0].options.body).assignee === 'Manager', JSON.stringify({ calls: calls.map(call => `${call.options?.method} ${call.url}`), typed }))
+      calls.length = 0
+      asked(null)
+      const warning = await speak(words)
+      const waited = taskSends().length
+      const confirmed = await speak('yes')
+      check(`T-65 finding 12: spoken "${words}" warns and sends nothing until yes, then exactly one task`, waited === 0 && warning.includes(meaning?.caution) && /Say yes/.test(warning) && taskSends().length === 1 && JSON.parse(taskSends()[0].options.body).assignee === 'Manager', JSON.stringify({ warning, waited, confirmed, calls: calls.map(call => `${call.options?.method} ${call.url}`) }))
+    }
+    // different words without any of the order words: one task, no warning; never the attempts direction or stop everything
+    for (const words of ['compare attempts', 'compare the attempts', 'compare the attempts and write a short summary', 'halt that attempt', 'abort that attempt', 'kill that attempt']) {
+      const meaning = interpret(words, tasks12)
+      check(`T-65 finding 12: "${words}" is ordinary work without a warning`, meaning?.kind === 'task' && meaning.kind !== 'stopall' && meaning.assignee === 'Manager' && meaning.words === words && !meaning.caution && stopEverythingSends().length === 0, JSON.stringify(meaning))
+      calls.length = 0
+      const typed = await enterWords(words)
+      check(`T-65 finding 12: typed "${words}" with Enter sends exactly one task`, typed.before === 0 && typed.after === 1 && !typed.preview.includes('No attempts will be') && stopEverythingSends().length === 0, JSON.stringify({ calls: calls.map(call => `${call.options?.method} ${call.url}`), typed }))
+    }
+    // spoken: four words or more is one task at once; under four words is too short to be an order and is asked again, never refused as an attempt order
+    calls.length = 0
+    asked(null)
+    const spokenLong = await speak('compare the attempts and write a short summary')
+    check('T-65 finding 12: spoken "compare the attempts and write a short summary" sends exactly one task with no warning', taskSends().length === 1 && !/No attempts will be/.test(spokenLong), JSON.stringify({ spokenLong, calls: calls.map(call => `${call.options?.method} ${call.url}`) }))
+    for (const words of ['compare attempts', 'compare the attempts']) {
+      calls.length = 0
+      asked(null)
+      const answer = await speak(words)
+      check(`T-65 finding 12: spoken "${words}" is too short to send and is not the attempts direction`, taskSends().length === 0 && answer !== attemptDirection && /did not catch who/.test(answer), JSON.stringify({ answer, calls: calls.map(call => `${call.options?.method} ${call.url}`) }))
+    }
+    for (const words of ['halt that attempt', 'abort that attempt', 'kill that attempt']) {
+      calls.length = 0
+      asked(null)
+      const answer = await speak(words)
+      check(`T-65 finding 12: spoken "${words}" opens no task, gives no attempts warning and never runs stop everything`, taskSends().length === 0 && stopEverythingSends().length === 0 && answer !== attemptDirection && !/No attempts will be/.test(answer) && /did not catch what to stop/.test(answer), JSON.stringify({ answer, calls: calls.map(call => `${call.options?.method} ${call.url}`) }))
+    }
+    calls.length = 0
+    reply = savedReply
+  }
+  const workWithAttempt = interpret('tell Tester to attempt the upload again', commandState)
+  check('T-65 finding 12: work for an agent containing attempt still becomes a task', workWithAttempt?.kind === 'task' && workWithAttempt.assignee === 'Tester' && workWithAttempt.words === 'Attempt the upload again', JSON.stringify(workWithAttempt))
+
+  // Finding 13: the starting task has no actions the server refuses, and a comparison never offers a stale choice.
+  calls.length = 0
+  const startDetail = { ...openStart, createdBy: 'you', createdAt: '2026-12-07T12:00:00.000Z', thread: [], subtasks: [] }
+  reply = async url => /\/crew\/api\/tasks\/T-1\?/.test(url) ? ok(startDetail) : ok()
+  kept.clear()
+  const startingDetail = mount(TaskDetail)
+  const startingProps = { id: 'T-1', state: { ...commandState, approvals: [], statuses: ['todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'] }, go: () => {}, whole: false }
+  startingDetail(startingProps)
+  const startingCleanups = runEffects()
+  await settle()
+  startingCleanups.forEach(cleanup => cleanup())
+  const startingTree = startingDetail(startingProps)
+  check('T-65 finding 13: a starting task shows status and agent as read-only text and no Accept', !buttonBy(startingTree, 'Accept as done') && !all(startingTree).some(node => node.type === 'select' && ['Status', 'Assigned to'].includes(node.props['aria-label'])) && text(startingTree).includes('given to nobody yet'), text(startingTree))
+
+  const cardAttempts = [
+    { id: 'T-2', agent: 'Alpha', state: 'finished', reason: '', ms: 1000, costUsd: 1, files: ['a.js'], canKeep: true },
+    { id: 'T-3', agent: 'Beta', state: 'finished', reason: '', ms: 2000, costUsd: 2, files: ['b.js'], canKeep: true },
+  ]
+  const endedComparison = { id: 'T-1', title: 'Try two ways', state: 'ended', words: 'Every attempt has ended. Compare them and keep one.', attempts: cardAttempts }
+  const comparisonState = { ...commandState, tasks: [openStart, { ...openAttempt, acceptWhy: undefined }, { ...openAttempt, id: 'T-3', assignee: 'Beta' }] }
+  const comparisonProps = { id: 'T-1', state: comparisonState, go: () => {}, changed: () => {}, initial: endedComparison }
+  const cards = tree => all(tree).filter(node => node.type === 'div' && node.props.role === 'group' && /'s attempt$/.test(String(node.props['aria-label'] ?? '')))
+  const realTimeout = globalThis.setTimeout
+  const delays = []
+  globalThis.setTimeout = (fn, ms, ...rest) => { delays.push(ms); return realTimeout(fn, 100000, ...rest) }
+  calls.length = 0
+  reply = async url => /\/crew\/api\/tasks\/T-1\/attempts\?/.test(url) ? ok(endedComparison) : ok()
+  kept.clear()
+  const polling = mount(page.CompareAttempts)
+  polling(comparisonProps)
+  const pollingCleanups = runEffects()
+  await new Promise(resolve => realTimeout(resolve, 10))
+  pollingCleanups.forEach(cleanup => cleanup())
+  globalThis.setTimeout = realTimeout
+  check('T-65 finding 13: an ended comparison keeps refreshing while it waits to be settled', delays.includes(5000), JSON.stringify(delays))
+
+  kept.clear()
+  const oneQuestion = mount(page.CompareAttempts)
+  let questionTree = oneQuestion(comparisonProps)
+  buttonBy(cards(questionTree)[0], 'Keep this one').props.onClick()
+  questionTree = oneQuestion(comparisonProps)
+  buttonBy(cards(questionTree)[1], 'Keep this one').props.onClick()
+  questionTree = oneQuestion(comparisonProps)
+  check('T-65 finding 13: only one Keep question is open at a time', buttons(questionTree).filter(node => text(node) === 'Yes, keep this one').length === 1 && text(questionTree).includes("Keep Beta's work?") && !text(questionTree).includes("Keep Alpha's work?"), text(questionTree))
+  calls.length = 0
+  reply = async (url, options) => /\/attempts\/keep\?/.test(url) ? { ok: false, json: async () => ({ error: 'You already kept T-2 (Alpha).' }) } : /\/attempts\?/.test(url) ? ok({ ...endedComparison, state: 'kept', kept: 'T-2', words: 'You kept T-2 (Alpha).', attempts: cardAttempts.map(attempt => ({ ...attempt, canKeep: false, kept: attempt.id === 'T-2' })) }) : ok()
+  buttonBy(questionTree, 'Yes, keep this one').props.onClick()
+  await settle()
+  questionTree = oneQuestion(comparisonProps)
+  const refusalCleanups = runEffects()
+  await settle()
+  refusalCleanups.forEach(cleanup => cleanup())
+  questionTree = oneQuestion(comparisonProps)
+  check('T-65 finding 13: a refused Keep refreshes and replaced data closes the old question', calls.some(call => call.options.method === 'GET' && /\/crew\/api\/tasks\/T-1\/attempts\?/.test(call.url)) && !buttonBy(questionTree, 'Yes, keep this one') && !buttonBy(questionTree, 'Keep this one') && text(questionTree).includes('You kept T-2 (Alpha).'), JSON.stringify({ calls, words: text(questionTree) }))
+
+  kept.clear()
+  const stableQuestion = mount(page.CompareAttempts)
+  let stableTree = stableQuestion(comparisonProps)
+  buttonBy(cards(stableTree)[0], 'Keep this one').props.onClick()
+  stableTree = stableQuestion(comparisonProps)
+  const refreshComparison = async next => {
+    const load = effects[0], before = effects[1].deps[0]
+    reply = async url => /\/crew\/api\/tasks\/T-1\/attempts\?/.test(url) ? ok(next) : ok()
+    const cleanup = load()
+    await settle()
+    cleanup?.()
+    stableTree = stableQuestion(comparisonProps)
+    const after = effects[1].deps[0]
+    if (after !== before) effects[1]() // the stand-in runs this effect only when its data dependency changed
+    stableTree = stableQuestion(comparisonProps)
+  }
+  await refreshComparison(JSON.parse(JSON.stringify(endedComparison)))
+  check('T-65 finding 13: an unchanged refresh keeps the open Keep question', Boolean(buttonBy(stableTree, 'Yes, keep this one')) && text(stableTree).includes("Keep Alpha's work?"), text(stableTree))
+  if (!buttonBy(stableTree, 'Yes, keep this one')) { buttonBy(cards(stableTree)[0], 'Keep this one').props.onClick(); stableTree = stableQuestion(comparisonProps) }
+  await refreshComparison({ ...endedComparison, state: 'kept', kept: 'T-2', words: 'You kept T-2 (Alpha).', attempts: cardAttempts.map(attempt => ({ ...attempt, canKeep: false, kept: attempt.id === 'T-2' })) })
+  check('T-65 finding 13: a genuinely changed refresh closes the open Keep question', !buttonBy(stableTree, 'Yes, keep this one') && !buttonBy(stableTree, 'Keep this one') && text(stableTree).includes('You kept T-2 (Alpha).'), text(stableTree))
+
+  const sharedComparison = { ...endedComparison, state: 'running', words: '2 of 2 attempts are still going.' }
+  const sharedProps = { ...comparisonProps, initial: sharedComparison }
+  const openConfirmations = tree => buttons(tree).filter(node => ['Yes, keep this one', 'Yes, stop them', 'Yes, drop them all'].includes(text(node))).map(text)
+  kept.clear()
+  const sharedQuestion = mount(page.CompareAttempts)
+  let sharedTree = sharedQuestion(sharedProps)
+  buttonBy(cards(sharedTree)[0], 'Keep this one').props.onClick()
+  sharedTree = sharedQuestion(sharedProps)
+  buttonBy(sharedTree, 'Drop all attempts').props.onClick()
+  sharedTree = sharedQuestion(sharedProps)
+  check('T-65 finding 13: Drop all closes an open Keep question and is the only question', JSON.stringify(openConfirmations(sharedTree)) === JSON.stringify(['Yes, drop them all']) && !text(sharedTree).includes("Keep Alpha's work?"), text(sharedTree))
+  buttonBy(cards(sharedTree)[1], 'Keep this one').props.onClick()
+  sharedTree = sharedQuestion(sharedProps)
+  check('T-65 finding 13: Keep closes an open Drop question and is the only question', JSON.stringify(openConfirmations(sharedTree)) === JSON.stringify(['Yes, keep this one']) && text(sharedTree).includes("Keep Beta's work?") && !text(sharedTree).includes('Drop all 2 attempts?'), text(sharedTree))
+  buttonBy(sharedTree, 'Stop all attempts').props.onClick()
+  sharedTree = sharedQuestion(sharedProps)
+  check('T-65 finding 13: Stop all closes an open Keep question and is the only question', JSON.stringify(openConfirmations(sharedTree)) === JSON.stringify(['Yes, stop them']) && !text(sharedTree).includes("Keep Beta's work?"), text(sharedTree))
+  buttonBy(cards(sharedTree)[0], 'Keep this one').props.onClick()
+  sharedTree = sharedQuestion(sharedProps)
+  check('T-65 finding 13: Keep closes an open Stop question and is the only question', JSON.stringify(openConfirmations(sharedTree)) === JSON.stringify(['Yes, keep this one']) && text(sharedTree).includes("Keep Alpha's work?") && !text(sharedTree).includes('Stop all 2 attempts?'), text(sharedTree))
+
+  // Finding 14: the server's whole-tree figures say so, and not_started has plain words and its reason.
+  const notStarted = { id: 'T-4', agent: 'Gamma', state: 'not_started', reason: 'This attempt did not start. Gamma is paused.', ms: 0, costUsd: null, files: null, filesNote: 'Its own copy has not been made yet.', canKeep: false }
+  const treeCost = { id: 'T-5', agent: 'Delta', state: 'finished', reason: '', ms: 2000, costUsd: 3.5, files: [], canKeep: false }
+  kept.clear()
+  const costTree = mount(page.CompareAttempts)({ ...comparisonProps, initial: { ...endedComparison, attempts: [notStarted, treeCost] } })
+  const notStartedCard = cards(costTree)[0], treeCostCard = cards(costTree)[1]
+  check('T-65 finding 14: not_started is plain and its reason is shown', text(all(notStartedCard).find(node => node.props?.className === 'crew-chip')) === 'did not start' && text(notStartedCard).includes('This attempt did not start. Gamma is paused.') && !text(notStartedCard).includes('not_started'), text(notStartedCard))
+  check('T-65 finding 14: cost and time are labelled as including work the attempt gave its team', text(notStartedCard).includes('Running time, including work it gave its team: 0s') && text(notStartedCard).includes('Cost so far, including work it gave its team: not reported') && text(treeCostCard).includes('Running time, including work it gave its team: 2s') && text(treeCostCard).includes('Cost so far, including work it gave its team: $3.50'), text(costTree))
+
+  // Finding 16: a copy left behind is explained in the server's words, never claimed removed by the page.
+  const copyLeft = "This attempt's work is still being used in another folder, so its copy was kept. Once that folder stops using it, the copy will be removed automatically."
+  const copyWords = 'You kept T-2 (Alpha). Its work is in the project. The copy of T-3 (Beta) could not be removed. No work is lost.'
+  const copyData = { ...endedComparison, state: 'kept', kept: 'T-2', words: copyWords, attempts: [{ ...cardAttempts[0], canKeep: false, kept: true }, { ...cardAttempts[1], canKeep: false, kept: false, copyLeft }] }
+  kept.clear()
+  const copyTree = mount(page.CompareAttempts)({ ...comparisonProps, initial: copyData })
+  check('T-65 finding 16: copyLeft is shown and the settled words come from the server', text(copyTree).includes(copyLeft) && text(copyTree).includes(copyWords) && !text(copyTree).includes('Their copies were removed.'), text(copyTree))
+
+  // Finding 17: cost, plurals and the questions at the decision all tell the truth.
+  const addedCost = 'Each extra attempt adds its own run and its own cost. Work an agent hands to its own team adds more cost.'
+  check('T-65 finding 17: below two ticks the cost wording is general, never zero runs or zero times', page.attemptCostWords(0) === addedCost && page.attemptCostWords(1) === addedCost && !/0 runs|0 times/.test(page.attemptCostWords(0) + page.attemptCostWords(1)), JSON.stringify([page.attemptCostWords(0), page.attemptCostWords(1)]))
+  const keepWords = 'Its 2 changed files go into your project. All other attempts are cancelled. Their work is saved separately and is not added to your project.'
+  check('T-65 finding 17: Keep says work not kept is saved separately and not added to the project', page.keepQuestionWords({ agent: 'Alpha', files: ['a.js', 'b.js'] }) === keepWords, page.keepQuestionWords({ agent: 'Alpha', files: ['a.js', 'b.js'] }))
+  kept.clear()
+  const wordingTask = mount(page.NewTask)
+  const wordingProps = { state: startState, go: () => {}, presetFor: 'P-own' }
+  let wordingTree = wordingTask(wordingProps)
+  all(wordingTree).find(node => node.type === 'input' && node.props.type === 'radio' && !node.props.checked).props.onChange()
+  wordingTree = wordingTask(wordingProps)
+  const startAttempts = buttonBy(wordingTree, 'Start attempts')
+  agentTick(wordingTree, 'Alpha').props.onChange({ target: { checked: true } })
+  wordingTree = wordingTask(wordingProps)
+  check('T-65 finding 17: below two ticks Start has no zero or singular attempt count', startAttempts?.props.disabled === true && buttonBy(wordingTree, 'Start attempts')?.props.disabled === true && !buttons(wordingTree).some(node => /Start [01] attempts/.test(text(node))), buttons(wordingTree).map(text).join(' | '))
+
+  const runningComparison = { ...endedComparison, state: 'running', words: '2 of 2 attempts are still going.', attempts: cardAttempts.map(attempt => ({ ...attempt, state: 'working', canKeep: false })) }
+  const runningProps = { ...comparisonProps, initial: runningComparison }
+  kept.clear()
+  const confirmations = mount(page.CompareAttempts)
+  let confirmationTree = confirmations(runningProps)
+  buttonBy(confirmationTree, 'Stop all attempts').props.onClick()
+  confirmationTree = confirmations(runningProps)
+  const stopQuestion = 'Stop all 2 attempts? Any attempt still working is stopped. What they have done so far is kept so you can still look at it.'
+  check('T-65 finding 17: Stop says attempts still working are stopped', text(confirmationTree).includes(stopQuestion), text(confirmationTree))
+  buttonBy(confirmationTree, 'No, let them work').props.onClick()
+  confirmationTree = confirmations(runningProps)
+  buttonBy(confirmationTree, 'Drop all attempts').props.onClick()
+  confirmationTree = confirmations(runningProps)
+  const dropQuestion = "Drop all 2 attempts? Anything still working will stop. Your project stays as it is. The attempts' work is saved separately but is not added to it."
+  check('T-65 finding 17: Drop says what stops and that work not kept is not deleted', text(confirmationTree).includes(dropQuestion), text(confirmationTree))
+
+  // ==== T-97: the second audit's page and voice findings (attempts-check/REPORT.md). ====
+  const fullStatuses = ['todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled']
+  const selects = tree => all(tree).filter(node => node.type === 'select' && ['Status', 'Assigned to'].includes(node.props['aria-label']))
+  const detailOf = async (task, tasks = [openStart, task]) => {
+    calls.length = 0
+    reply = async url => new RegExp(`/crew/api/tasks/${task.id}\\?`).test(url) ? ok(task) : ok()
+    kept.clear()
+    const render = mount(TaskDetail), props = { id: task.id, state: { ...commandState, tasks, approvals: [], statuses: fullStatuses }, go: () => {}, whole: false }
+    render(props)
+    const cleanups = runEffects()
+    await settle()
+    cleanups.forEach(cleanup => cleanup())
+    return render(props)
+  }
+  const failedAttempt = { ...openAttempt, status: 'blocked', failed: { words: 'alpha could not sign in to its tool. Comment on the task to let it try again.' }, note: { text: "Alpha's run failed: alpha could not sign in to its tool." } }
+  const stuckAttempt = { ...openAttempt, status: 'blocked' }
+  const runningAttempt = { ...openAttempt, status: 'in_progress', running: 'w9' }
+  const failedTree = await detailOf(failedAttempt), stuckTree = await detailOf(stuckAttempt), runningTree = await detailOf(runningAttempt), handedTree = await detailOf(openAttempt)
+
+  // R1: on an open attempt the status and the agent are words, never a control that can make failed work keepable.
+  check('T-97 R1: an open attempt shows status and agent as plain text in the full view, whatever its state', [[failedTree, 'stuck'], [stuckTree, 'stuck'], [runningTree, 'being worked on'], [handedTree, 'ready for you to check']].every(([tree, words]) => selects(tree).length === 0 && text(tree).includes('given to Alpha') && all(tree).some(node => node.props?.className === 'crew-chip' && text(node) === words)), [failedTree, stuckTree, runningTree, handedTree].map(tree => selects(tree).length).join(','))
+  const ordinaryTree = await detailOf({ ...openAttempt, id: 'T-9', attemptOf: undefined, acceptWhy: undefined }, [openStart, openAttempt])
+  check('T-97 R1: an ordinary task keeps its Status and Assigned to controls in the full view', selects(ordinaryTree).length === 2 && Boolean(buttonBy(ordinaryTree, 'Accept as done')), String(selects(ordinaryTree).length))
+
+  // S5: an open attempt says what failed, that it is stuck or running, and offers Try again; Accept and giving it away are left out.
+  const noAcceptOrGive = tree => !buttons(tree).some(node => /^Accept|^Give it to|^Start it again|^Not finished/.test(text(node)))
+  check('T-97 S5: a failed open attempt says what failed and offers Try again', text(failedTree).includes("Alpha's run failed: alpha could not sign in to its tool. Then press Try again.") && Boolean(buttonBy(failedTree, 'Try again')) && Boolean(buttonBy(failedTree, 'Reply to Alpha')) && Boolean(buttonBy(failedTree, 'Cancel this task')) && noAcceptOrGive(failedTree), text(failedTree))
+  check('T-97 S5: a stuck open attempt says it needs a word from you', text(stuckTree).includes('Alpha is stuck and needs a word from you.') && Boolean(buttonBy(stuckTree, 'Reply to Alpha')) && noAcceptOrGive(stuckTree), text(stuckTree))
+  check('T-97 S5: a running open attempt says so and offers Stop the work', text(runningTree).includes('Alpha is working on this now. You do not need to do anything.') && Boolean(buttonBy(runningTree, 'Stop the work')) && noAcceptOrGive(runningTree), text(runningTree))
+  check('T-97 S5: acceptWhy is shown only for handed-in work', text(handedTree).includes(acceptWhy) && !buttonBy(handedTree, 'Accept as done') && [failedTree, stuckTree, runningTree].every(tree => !text(tree).includes(acceptWhy)), [failedTree, stuckTree, runningTree].map(tree => text(tree).includes(acceptWhy)).join(','))
+  check('T-97 S5: the steps of an open attempt never include accept, give or reopen', [failedAttempt, stuckAttempt, runningAttempt, openAttempt, { ...openAttempt, status: 'cancelled' }, { ...openAttempt, status: 'todo' }].every(task => !page.taskNext(task).steps.some(step => ['accept', 'give', 'reopen'].includes(step))) && page.taskNext({ ...failedAttempt, acceptWhy: undefined }).steps.includes('give') && page.taskNext({ ...openAttempt, acceptWhy: undefined }).steps.includes('accept'), JSON.stringify(page.taskNext(failedAttempt)))
+
+  // R5: why a Keep, Stop or Drop was refused stays on screen through the repair refresh and the 5-second polling, until the next action.
+  const copyRefusal = "T-2's work cannot be brought into the project right now because another folder is still using it. Stop using this attempt's work there, then press Keep this one again. Nothing was changed."
+  let keepWorks = false
+  calls.length = 0
+  reply = async url => /\/attempts\/keep\?/.test(url) ? (keepWorks ? ok({ ...endedComparison, state: 'kept', kept: 'T-2', words: 'You kept T-2 (Alpha).', attempts: cardAttempts.map(attempt => ({ ...attempt, canKeep: false, kept: attempt.id === 'T-2' })) }) : { ok: false, json: async () => ({ error: copyRefusal }) }) : /\/attempts\?/.test(url) ? ok(JSON.parse(JSON.stringify(endedComparison))) : ok()
+  kept.clear()
+  const refusedKeep = mount(page.CompareAttempts)
+  let refusedTree = refusedKeep(comparisonProps)
+  const pressKeep = async () => { buttonBy(cards(refusedTree)[0], 'Keep this one').props.onClick(); refusedTree = refusedKeep(comparisonProps); buttonBy(refusedTree, 'Yes, keep this one').props.onClick(); await settle(); refusedTree = refusedKeep(comparisonProps) }
+  const pollOnce = async () => { const cleanup = effects[0](); await settle(); cleanup?.(); refusedTree = refusedKeep(comparisonProps) }
+  await pressKeep()
+  check('T-97 R5: a refused Keep shows the server reason', text(refusedTree).includes(copyRefusal), text(refusedTree))
+  await pollOnce()
+  check('T-97 R5: the refusal survives the refresh the refused action starts', calls.some(call => call.options.method === 'GET' && /\/attempts\?/.test(call.url)) && text(refusedTree).includes(copyRefusal), text(refusedTree))
+  await pollOnce()
+  await pollOnce()
+  check('T-97 R5: the refusal survives the 5-second polling', text(refusedTree).includes(copyRefusal) && Boolean(buttonBy(cards(refusedTree)[0], 'Keep this one')), text(refusedTree))
+  let pollFails = true
+  const refusalReply = reply
+  reply = async (url, options) => pollFails && /\/attempts\?/.test(url) ? { ok: false, json: async () => ({ error: 'The page lost touch.' }) } : refusalReply(url, options)
+  await pollOnce()
+  check('T-97 R5: a polling error is shown beside the refusal, not in its place', text(refusedTree).includes(copyRefusal) && text(refusedTree).includes('The page lost touch.'), text(refusedTree))
+  pollFails = false
+  await pollOnce()
+  check('T-97 R5: a polling success clears only the polling error', text(refusedTree).includes(copyRefusal) && !text(refusedTree).includes('The page lost touch.'), text(refusedTree))
+  keepWorks = true
+  await pressKeep()
+  check('T-97 R5: the next action clears the old refusal', !text(refusedTree).includes(copyRefusal) && text(refusedTree).includes('You kept T-2 (Alpha).'), text(refusedTree))
+
+  // R4: only the exact narrow order is refused; longer ordinary work warns before typed Enter and waits for spoken yes when it meets the safety net.
+  const taskPosts = () => calls.filter(call => call.options?.method === 'POST' && /\/crew\/api\/tasks\?/.test(call.url))
+  const voiceState = { ...stopState, workers: [], agents: [{ name: 'Boss', cli: 'dsh', running: [] }, { name: 'W2', reportsTo: 'Boss', cli: 'dsh', running: [] }], team: [{ name: 'Boss', cli: 'dsh' }, { name: 'W2', reportsTo: 'Boss', cli: 'dsh' }],
+    tasks: [openStart, openAttempt, { ...openAttempt, id: 'T-3', assignee: 'W2', acceptWhy: acceptWhy.replace('T-2', 'T-3') }, { id: 'T-4', title: 'A part', status: 'in_progress', assignee: 'W2', parent: 'T-2' }, { id: 'T-99', title: 'An ordinary errand', status: 'todo', assignee: 'Boss' }] }
+  const typeOrder = async (words, preview = false, inState = voiceState) => {
+    kept.clear()
+    const bar = mount(page.CommandBar), props = { state: inState, actions: homeNode.props.actions, big: true, focusRef: { current: null }, micRef: { current: null } }
+    let tree = bar(props)
+    const box = () => all(tree).find(node => node.type === 'textarea' && node.props['aria-label'] === 'Say or type what you want')
+    const enter = () => box().props.onKeyDown({ key: 'Enter', preventDefault() {}, target: { blur() {} } })
+    box().props.onChange({ target: { value: words } })
+    tree = bar(props)
+    if (preview) {
+      const shown = text(tree), still = box()?.props.value, before = taskPosts().length
+      enter()
+      await settle()
+      return { shown, still, before, after: text(bar(props)) }
+    }
+    enter()
+    await settle()
+    return text(bar(props))
+  }
+  const sayOrder = async (words, inState = voiceState) => { asked(null); return hearSpoken(words, inState, { answer: async () => {}, run: homeNode.props.actions.run, off: () => {} }) }
+  reply = async url => /\/crew\/api\/tasks\?/.test(url) ? ok({ id: 'T-500', status: 'in_progress', thread: [] }) : /\/crew\/api\/stop-everything\?/.test(url) ? ok({ words: 'Stopped.' }) : ok()
+  const narrowOrders = ['keep T-2 now', 'stop all attempts now', 'keep both attempts', 'keep the attempts', 'keep T-2 for me', 'keep attempt T-2 now', 'drop T-2 for me', 'cancel all attempts', 'merge T-2', 'keep task T-2', 'keep task T-2 please', 'Stop all attempts please', 'please keep T-2 now', 'choose T-2', 'pick T-2 for me', 'okay, keep T-2 for me please', 'I want to keep T-2', 'tell Boss to keep T-2 now', 'tell W2 to keep T-2 now', 'Boss, drop all attempts', 'keep 2', 'keep number 2', 'keep task 2', 'keep task number 2', 'keep attempt 2', 'keep attempt number 2']
+  for (const words of narrowOrders) {
+    const meaning = interpret(words, voiceState)
+    check(`T-97 R4: "${words}" is a narrow refusal and is not a task`, meaning?.kind === 'none' && meaning.say === attemptDirection, JSON.stringify(meaning))
+    calls.length = 0
+    const shown = await typeOrder(words)
+    check(`T-97 R4: typed "${words}" with Enter sends no request at all`, calls.length === 0 && shown.includes(attemptDirection), JSON.stringify({ calls: calls.map(call => call.url), shown }))
+    calls.length = 0
+    const answer = await sayOrder(words)
+    check(`T-97 R4: spoken "${words}" sends no request and gives the direction`, calls.length === 0 && answer === attemptDirection, JSON.stringify({ calls: calls.map(call => call.url), answer }))
+  }
+  const openCaution = 'No attempts will be kept, dropped or stopped. To do that yourself, open T-1 and use Compare attempts.'
+  const checkOrdinaryWithCaution = async (label, words, assignee, inState = voiceState, caution = openCaution) => {
+    const meaning = interpret(words, inState)
+    check(`${label}: "${words}" is ordinary work with a warning`, meaning?.kind === 'task' && meaning.assignee === assignee && meaning.caution === caution && page.attemptOrder(words, inState) === null, JSON.stringify(meaning))
+    calls.length = 0
+    const typed = await typeOrder(words, true, inState)
+    check(`${label}: typed "${words}" preview warns and sends no task before Enter`, typed.before === 0 && typed.shown.includes(caution) && typed.still === words, JSON.stringify({ before: typed.before, shown: typed.shown, still: typed.still }))
+    check(`${label}: typed "${words}" with Enter sends exactly one task`, taskPosts().length === 1 && JSON.parse(taskPosts()[0].options.body).assignee === assignee, JSON.stringify({ posts: taskPosts().map(call => call.options.body), after: typed.after }))
+    calls.length = 0
+    const warning = await sayOrder(words, inState)
+    const before = taskPosts().length
+    const confirmed = await sayOrder('yes', inState)
+    check(`${label}: spoken "${words}" warns and sends no task before spoken yes`, before === 0 && warning.includes(caution), JSON.stringify({ before, warning }))
+    check(`${label}: spoken "${words}" then yes sends exactly one task`, taskPosts().length === 1 && JSON.parse(taskPosts()[0].options.body).assignee === assignee && confirmed === `Given to ${assignee}.`, JSON.stringify({ posts: taskPosts().map(call => call.options.body), confirmed }))
+  }
+  for (const [words, assignee] of [['drop the failed attempt', 'Boss'], ['stop attempts on T-1', 'Boss'], ['keep the second attempt', 'Boss'], ['keep the attempt by Alpha', 'Boss'], ['keep T-2 right now', 'Boss'], ['keep T-2 thanks', 'Boss']]) await checkOrdinaryWithCaution('T-97 R4', words, assignee)
+  for (const [words, assignee] of [['drop them all', 'Boss'], ['keep this one', 'Boss'], ['use T-2', 'Boss'], ['go with T-2', 'Boss'], ['throw away all attempts', 'Boss'], ['discard T-2', 'Boss'], ['keep the first one', 'Boss']]) {
+    const meaning = interpret(words, voiceState)
+    check(`T-97 R4: "${words}" is a plain task with no warning`, meaning?.kind === 'task' && meaning.assignee === assignee && !meaning.caution && page.attemptOrder(words, voiceState) === null, JSON.stringify(meaning))
+    calls.length = 0
+    const shown = await typeOrder(words)
+    check(`T-97 R4: typed "${words}" sends exactly one task with no warning`, taskPosts().length === 1 && JSON.parse(taskPosts()[0].options.body).assignee === assignee && shown.includes(`Given to ${assignee}`), JSON.stringify({ calls: calls.map(call => call.url), shown }))
+  }
+  for (const words of ['drop them all', 'keep this one', 'use T-2', 'go with T-2', 'discard T-2']) {
+    calls.length = 0
+    const bare = await sayOrder(words)
+    check(`T-97 R4: short spoken "${words}" sends no task and is not the comparison direction`, taskPosts().length === 0 && bare.includes('I did not catch who that is for') && bare !== attemptDirection, JSON.stringify({ calls: calls.map(call => call.url), bare }))
+    calls.length = 0
+    const answer = await sayOrder(`tell Boss to ${words}`)
+    check(`T-97 R4: spoken "tell Boss to ${words}" sends exactly one task with no warning`, taskPosts().length === 1 && JSON.parse(taskPosts()[0].options.body).assignee === 'Boss' && answer === 'Given to Boss.', JSON.stringify({ calls: calls.map(call => call.url), answer }))
+  }
+  for (const words of ['throw away all attempts', 'keep the first one']) {
+    calls.length = 0
+    const answer = await sayOrder(words)
+    check(`T-97 R4: spoken "${words}" sends exactly one task with no warning`, taskPosts().length === 1 && JSON.parse(taskPosts()[0].options.body).assignee === 'Boss' && answer === 'Given to Boss.', JSON.stringify({ calls: calls.map(call => call.url), answer }))
+  }
+  // ordinary work that merely contains the word, or names an ordinary task for an agent, is still a task
+  for (const [words, assignee, order] of [['tell W2 to attempt the upload again', 'W2', 'Attempt the upload again'], ['attempt the login fix', 'Boss', 'attempt the login fix'], ['make the login allow three attempts before it locks', 'Boss', 'make the login allow three attempts before it locks'], ['tell W2 to attempt the login fix', 'W2', 'Attempt the login fix'], ['write up what T-2 changed', 'Boss', 'write up what T-2 changed']]) {
+    const meaning = interpret(words, voiceState)
+    check(`T-97 R4: "${words}" is still a task`, meaning?.kind === 'task' && meaning.assignee === assignee && meaning.words === order, JSON.stringify(meaning))
+  }
+  calls.length = 0
+  const givenTyped = await typeOrder('tell W2 to attempt the upload again')
+  check('T-97 R4: typed ordinary work with the word attempt is still sent as one task', taskPosts().length === 1 && JSON.parse(taskPosts()[0].options.body).assignee === 'W2' && givenTyped.includes('Given to W2'), JSON.stringify({ calls: calls.map(call => call.url), givenTyped }))
+  calls.length = 0
+  const givenSpoken = await sayOrder('tell W2 to attempt the upload again')
+  check('T-97 R4: spoken ordinary work with the word attempt is still given', taskPosts().length === 1 && givenSpoken === 'Given to W2.', JSON.stringify({ calls: calls.map(call => call.url), givenSpoken }))
+  // T-105: extra words make these ordinary work for W2, with the same warning and confirmation as other safety-net tasks.
+  for (const words of ['tell W2 to please keep attempt T-2 for me right now if you can', 'W2, drop T-2 when you get a minute', 'ask W2 to merge T-2 into the main work']) await checkOrdinaryWithCaution('T-105 R4', words, 'W2')
+  for (const [words, assignee] of [['tell W2 to attempt the login fix', 'W2'], ['write up what T-2 changed', 'Boss']]) {
+    calls.length = 0
+    const shown = await typeOrder(words)
+    check(`T-105 R4: typed "${words}" is still sent as one task`, taskPosts().length === 1 && JSON.parse(taskPosts()[0].options.body).assignee === assignee && shown.includes(`Given to ${assignee}`), JSON.stringify({ calls: calls.map(call => call.url), shown }))
+    calls.length = 0
+    const answer = await sayOrder(words)
+    check(`T-105 R4: spoken "${words}" is still given`, taskPosts().length === 1 && JSON.parse(taskPosts()[0].options.body).assignee === assignee && answer === `Given to ${assignee}.`, JSON.stringify({ calls: calls.map(call => call.url), answer }))
+  }
+  check('T-97 R4: the brake is still the brake while attempts are open', ['stop everything', 'stop', 'stop them all', 'halt all'].every(words => interpret(words, voiceState)?.kind === 'stopall'), JSON.stringify(['stop everything', 'stop', 'stop them all', 'halt all'].map(words => interpret(words, voiceState)?.kind)))
+  // the second guard, by itself: exact narrow orders are distinct from every kind of ordinary work above
+  check('T-97 R4: the guard before a spoken fallback task knows an attempt order from ordinary work', narrowOrders.every(words => page.attemptOrder(words, voiceState)?.kind === 'none') && ['drop the failed attempt', 'stop attempts on T-1', 'keep the second attempt', 'keep the attempt by Alpha', 'keep T-2 right now', 'keep T-2 thanks', 'drop them all', 'keep this one', 'use T-2', 'go with T-2', 'throw away all attempts', 'discard T-2', 'keep the first one', 'attempt the login fix', 'write up what T-2 changed', 'tidy the kitchen'].every(words => page.attemptOrder(words, voiceState) === null), JSON.stringify(['keep T-2 for me', 'drop the failed attempt', 'use T-2'].map(words => page.attemptOrder(words, voiceState))))
+
+  // S6: by voice, Accept on a starting task or on a settled attempt explains itself and sends nothing.
+  const settledState = { ...voiceState, tasks: [{ ...openStart, status: 'done', group: { attempts: ['T-2', 'T-3'], state: 'kept', kept: 'T-3' } }, settledAttempt, { ...settledAttempt, id: 'T-3', settledWhy: settledAttemptWhy.replace('T-2', 'T-3') }, settledPart, { id: 'T-99', title: 'An ordinary errand', status: 'in_review', assignee: 'Boss' }] }
+  const settledGroupWords = 'You already kept one attempt or dropped them all. Open T-1 to see your choice.'
+  const sayIn = async (words, inState) => { asked(null); return hearSpoken(words, inState, { answer: async () => {}, run: homeNode.props.actions.run, off: () => {} }) }
+  reply = async () => ok({ id: 'T-500', status: 'done', thread: [] })
+  for (const [words, inState, expected] of [['accept T-1', voiceState, attemptDirection], ['accept T-2', settledState, settledAttemptWhy], ['accept T-4', settledState, settledWhy], ['accept T-1', settledState, settledGroupWords]]) {
+    const meaning = interpret(words, inState)
+    calls.length = 0
+    const answer = await sayIn(words, inState)
+    check(`T-97 S6: "${words}" ${inState === voiceState ? 'on a starting task' : 'after the choice was made'} explains itself and sends nothing`, meaning?.kind === 'none' && meaning.say === expected && answer === expected && calls.length === 0, JSON.stringify({ meaning, answer, calls: calls.map(call => call.url) }))
+  }
+  calls.length = 0
+  const ordinaryAccept = interpret('accept T-99', settledState)
+  await sayIn('accept T-99', settledState)
+  check('T-97 S6: Accept on an ordinary task still marks it done', ordinaryAccept?.kind === 'accept' && calls.length === 1 && calls[0].options.method === 'PATCH' && /\/crew\/api\/tasks\/T-99\?/.test(calls[0].url), JSON.stringify({ ordinaryAccept, calls: calls.map(call => call.url) }))
+
+  // M2: a named ordinary task is never pointed to somebody else's group; ancestors resolve; settled groups say so.
+  const notAttempt = 'T-99 is not one of several attempts. Name an attempt or its starting task.'
+  const direction = (words, inState) => interpret(words, inState)
+  check('T-97 M2: a named ordinary task is not pointed to an unrelated group', direction('keep T-99', voiceState)?.kind === 'none' && direction('keep T-99', voiceState).say === notAttempt && direction('drop T-99 for me', voiceState)?.say === notAttempt, JSON.stringify(direction('keep T-99', voiceState)))
+  check('T-97 M2: a task number that does not exist is said to be missing', direction('keep T-77', voiceState)?.kind === 'none' && direction('keep T-77', voiceState).say === 'There is no task T-77 in this collective.', JSON.stringify(direction('keep T-77', voiceState)))
+  check('T-97 M2: the open group is the fallback only when no task is named', direction('keep both attempts', voiceState)?.say === attemptDirection && direction('drop all attempts', voiceState)?.say === attemptDirection, JSON.stringify(direction('keep both attempts', voiceState)))
+  check('T-97 M2: a part under an attempt resolves to the group above it', direction('keep T-4', voiceState)?.say === attemptDirection && direction('drop T-4 now', { ...voiceState, tasks: [{ ...openStart, id: 'T-50' }, ...voiceState.tasks] })?.say === attemptDirection, JSON.stringify(direction('keep T-4', voiceState)))
+  check('T-97 M2: a named attempt or part of a settled group gives the settled words', direction('keep T-2', settledState)?.say === settledAttemptWhy && direction('drop T-4', settledState)?.say === settledWhy, JSON.stringify([direction('keep T-2', settledState), direction('drop T-4', settledState)]))
+  const settledCaution = 'No attempts will be kept, dropped or stopped. Your choice on T-1 stays as it is.'
+  await checkOrdinaryWithCaution('T-97 M2', 'stop attempts on T-1', 'Boss', settledState, settledCaution)
+  const noneOpen = 'There are no open attempts. Start a new task with several agents to compare them.'
+  check('T-97 M2: with no task named and no open group, it says there are no open attempts', direction('keep all attempts', settledState)?.say === noneOpen && direction('stop all attempts now', { ...voiceState, tasks: [] })?.say === noneOpen && direction('stop all attempts now', { ...voiceState, tasks: [] }).kind === 'none', JSON.stringify(direction('keep all attempts', settledState)))
+  for (const words of ['keep T-99', 'keep T-99 now', 'keep all attempts', 'stop all attempts now', 'keep T-77', 'keep T-2', 'drop T-4 now', 'merge T-99']) {
+    calls.length = 0
+    const answer = await sayIn(words, settledState)
+    check(`T-97 M2: spoken "${words}" sends nothing`, calls.length === 0 && Boolean(answer), JSON.stringify({ answer, calls: calls.map(call => call.url) }))
+  }
+
+  // M4: the retry key belongs to what is submitted, not to the form: it survives edit-and-change-back and leaving New task.
+  const retryKeys = []
+  let retryLost = true
+  reply = async (url, options) => {
+    if (!/\/crew\/api\/tasks\?/.test(url)) return ok()
+    retryKeys.push(JSON.parse(options.body).attemptKey)
+    if (retryLost) throw new Error('The reply was lost.')
+    return ok({ id: `T-${200 + retryKeys.length}`, status: 'in_progress', thread: [] })
+  }
+  const openNewTask = title => {
+    kept.clear()
+    const render = mount(page.NewTask), props = { state: startState, go: () => {}, presetFor: 'P-own' }
+    let tree = render(props)
+    const form = { retitle: value => { titleInput(tree).props.onChange({ target: { value } }); tree = render(props) }, press: async () => { buttonBy(tree, 'Start 2 attempts').props.onClick(); await settle(); tree = render(props) } }
+    form.retitle(title)
+    all(tree).find(node => node.type === 'input' && node.props.type === 'radio' && !node.props.checked).props.onChange()
+    tree = render(props)
+    for (const name of ['Alpha', 'Beta']) { agentTick(tree, name).props.onChange({ target: { checked: true } }); tree = render(props) }
+    return form
+  }
+  let retryForm = openNewTask('Paint the fence')
+  await retryForm.press()
+  retryForm.retitle('Paint the fence blue')
+  retryForm.retitle('Paint the fence')
+  await retryForm.press()
+  check('T-97 M4: editing a field and changing it back keeps the same retry key', retryKeys.length === 2 && Boolean(retryKeys[0]) && retryKeys[0] === retryKeys[1], JSON.stringify(retryKeys))
+  retryForm = openNewTask('Paint the fence')
+  await retryForm.press()
+  check('T-97 M4: leaving New task and coming back keeps the same retry key', retryKeys.length === 3 && retryKeys[2] === retryKeys[0], JSON.stringify(retryKeys))
+  retryForm.retitle('Paint the gate')
+  await retryForm.press()
+  check('T-97 M4: a really changed submission gets a new key', retryKeys.length === 4 && Boolean(retryKeys[3]) && retryKeys[3] !== retryKeys[0], JSON.stringify(retryKeys))
+  retryLost = false
+  await retryForm.press()
+  check('T-97 M4: the unchanged retry that succeeds still uses its key', retryKeys.length === 5 && retryKeys[4] === retryKeys[3], JSON.stringify(retryKeys))
+  retryForm = openNewTask('Paint the gate')
+  await retryForm.press()
+  check('T-97 M4: after a success the same words start a new group with a new key', retryKeys.length === 6 && retryKeys[5] !== retryKeys[4], JSON.stringify(retryKeys))
+  // ==== T-112: third-round regression proof (attempts-third/REPORT.md blockers 1, 2, 3, M2 and the client should-fixes). ====
+  // Everything goes through the real Enter key of the CommandBar and the real hearSpoken with the Page's own actions.run;
+  // only fetch is faked, and requests are counted.
+  const patchesTo = id => calls.filter(call => call.options?.method === 'PATCH' && new RegExp(`/crew/api/tasks/${id}\\?`).test(call.url))
+  const typeIn = async (words, inState, confirm = false) => {
+    kept.clear()
+    const bar = mount(page.CommandBar), props = { state: inState, actions: homeNode.props.actions, big: true, focusRef: { current: null }, micRef: { current: null } }
+    let tree = bar(props)
+    const box = () => all(tree).find(node => node.type === 'textarea' && node.props['aria-label'] === 'Say or type what you want')
+    const enter = () => box()?.props.onKeyDown({ key: 'Enter', preventDefault() {}, target: { blur() {} } })
+    box().props.onChange({ target: { value: words } })
+    tree = bar(props)
+    enter()
+    await settle()
+    tree = bar(props)
+    const first = { shown: text(tree), posts: taskPosts().length, still: box()?.props.value }
+    if (!confirm) return first
+    // the confirmation: a button that says to go ahead anyway, or else Enter again on the same words
+    const yes = buttons(tree).find(node => /anyway|^yes\b/i.test(text(node)))
+    if (yes) yes.props.onClick(); else enter()
+    await settle()
+    tree = bar(props)
+    return { ...first, after: text(tree) }
+  }
+  const taskReply = async (url, options) => /\/crew\/api\/tasks\?/.test(url) && options?.method === 'POST' ? ok({ id: 'T-500', status: 'in_progress', thread: [] }) : /\/crew\/api\/stop-everything\?/.test(url) ? ok({ words: 'Stopped.' }) : ok({ id: 'T-500', status: 'done', thread: [] })
+  reply = taskReply
+
+  // The owner's narrow order (lib/client.js attemptOrder, attemptCaution): only the exact shape is refused on the page.
+  // Anything longer or different is ordinary work: one task, with a warning first when it meets the safety net.
+  const cautionWords = /No attempts will be kept, dropped or stopped/
+  const asSpoken = words => /^(boss|w2|tell )/i.test(words) ? words : `tell Boss to ${words}`
+  // typed: the warning shows in the bar before Enter and nothing is sent; Enter on the warned words is the owner going ahead
+  const typeWarned = async (words, inState) => {
+    kept.clear()
+    const bar = mount(page.CommandBar), props = { state: inState, actions: homeNode.props.actions, big: true, focusRef: { current: null }, micRef: { current: null } }
+    let tree = bar(props)
+    const box = () => all(tree).find(node => node.type === 'textarea' && node.props['aria-label'] === 'Say or type what you want')
+    box().props.onChange({ target: { value: words } })
+    tree = bar(props)
+    const preview = text(tree), before = taskPosts().length
+    box().props.onKeyDown({ key: 'Enter', preventDefault() {}, target: { blur() {} } })
+    await settle()
+    tree = bar(props)
+    return { preview, before, after: taskPosts().length, shown: text(tree) }
+  }
+  // spoken: the warning is said and nothing is sent; "yes" straight after sends it
+  const sayWarned = async (words, inState) => {
+    asked(null)
+    const warning = await hearSpoken(words, inState, { answer: async () => {}, run: homeNode.props.actions.run, off: () => {} })
+    const before = taskPosts().length
+    const confirmed = await hearSpoken('yes', inState, { answer: async () => {}, run: homeNode.props.actions.run, off: () => {} })
+    return { warning, before, after: taskPosts().length, confirmed }
+  }
+  const bodyOf = () => taskPosts().map(call => call.options.body)
+  const assigneeIs = assignee => taskPosts().length === 1 && JSON.parse(taskPosts()[0].options.body).assignee === assignee
+  // ordinary work with no warning: exactly one task straight away, typed with Enter and spoken
+  const checkStraight = async (label, words, spoken, inState, assignee) => {
+    calls.length = 0
+    const typed = await typeWarned(words, inState)
+    check(`${label}: typed "${words}" sends exactly one task to ${assignee} straight away, with no warning`, typed.before === 0 && !cautionWords.test(typed.preview) && assigneeIs(assignee), JSON.stringify({ posts: bodyOf(), preview: typed.preview, shown: typed.shown }))
+    calls.length = 0
+    const answer = await sayIn(spoken, inState)
+    check(`${label}: spoken "${spoken}" sends exactly one task to ${assignee} straight away, with no warning`, assigneeIs(assignee) && answer === `Given to ${assignee}.`, JSON.stringify({ posts: bodyOf(), answer }))
+  }
+  // ordinary work that meets the safety net: a warning, zero tasks before the owner goes ahead, exactly one after
+  const checkWarned = async (label, words, spoken, inState, assignee) => {
+    calls.length = 0
+    const typed = await typeWarned(words, inState)
+    check(`${label}: typed "${words}" warns and sends no task before Enter`, typed.before === 0 && cautionWords.test(typed.preview), JSON.stringify(typed))
+    check(`${label}: typed "${words}" sends exactly one task to ${assignee} once the owner presses Enter`, typed.after === 1 && assigneeIs(assignee), JSON.stringify({ posts: bodyOf(), shown: typed.shown }))
+    calls.length = 0
+    const said = await sayWarned(spoken, inState)
+    check(`${label}: spoken "${spoken}" warns and sends no task before the owner says yes`, said.before === 0 && cautionWords.test(String(said.warning ?? '')), JSON.stringify(said))
+    check(`${label}: spoken "${spoken}" then "yes" sends exactly one task to ${assignee}`, said.after === 1 && assigneeIs(assignee), JSON.stringify({ posts: bodyOf(), confirmed: said.confirmed }))
+  }
+  const plainTasks = [{ id: 'T-4', title: 'The login page', status: 'in_progress', assignee: 'W2' }, { id: 'T-6', title: 'The signup page', status: 'in_review', assignee: 'W2' }, { id: 'T-99', title: 'An ordinary errand', status: 'todo', assignee: 'Boss' }]
+  const noGroupState = { ...voiceState, tasks: plainTasks }
+
+  // Blocker 1: the narrow order is refused on the page (kind none) and never becomes a task, typed with Enter or spoken.
+  // Every one of the eight verbs with every kind of target, the polite words and agent names in front, and only the tails now, please, for me, as done.
+  const attemptOrders = new Set()
+  for (const verb of ['keep', 'drop', 'stop', 'cancel', 'choose', 'pick', 'merge', 'accept']) {
+    for (const target of ['all attempts', 'both attempts', 'the attempts', 'T-2', '2', 'number 2', 'task 2', 'task number 2', 'attempt 2', 'attempt number 2', 'attempt T-2']) attemptOrders.add(`${verb} ${target}`)
+  }
+  for (const front of ['please', 'kindly', 'could you', 'okay', 'Boss', 'Boss please', 'Boss could you', 'Boss I would like you to', 'tell Boss to', 'tell Boss to kindly', 'W2 please']) { attemptOrders.add(`${front} keep both attempts`); attemptOrders.add(`${front} drop T-2`) }
+  for (const tail of ['now', 'please', 'for me', 'as done', 'now please']) { attemptOrders.add(`keep task number 2 ${tail}`); attemptOrders.add(`Boss please drop all attempts ${tail}`); attemptOrders.add(`pick attempt T-3 ${tail}`) }
+  for (const words of attemptOrders) {
+    const meaning = interpret(words, voiceState)
+    check(`T-112 blocker 1: "${words}" is refused on the page`, meaning?.kind === 'none', JSON.stringify(meaning))
+    calls.length = 0
+    const typed = await typeIn(words, voiceState)
+    check(`T-112 blocker 1: typed "${words}" with Enter sends no task`, taskPosts().length === 0, JSON.stringify({ posts: calls.map(call => `${call.options?.method} ${call.url}`), shown: typed.shown }))
+    calls.length = 0
+    const answer = await sayIn(words, voiceState)
+    check(`T-112 blocker 1: spoken "${words}" sends no task`, taskPosts().length === 0, JSON.stringify({ posts: calls.map(call => `${call.options?.method} ${call.url}`), answer }))
+  }
+  // Not the narrow shape, so ordinary work: other verbs (use, go with, throw away, discard), "the first one", and the tails "right now" and "thanks".
+  const notOrders = ['use T-2', 'go with T-2', 'throw away all attempts', 'keep the first one', 'use attempt number 3', 'go with attempt number 3', 'discard T-3', 'discard attempt number 3', 'keep task number 2 right now', 'keep task number 2 thanks', 'Boss please drop all attempts right now', 'Boss please drop all attempts thanks']
+  for (const words of notOrders) {
+    check(`T-112 blocker 1: "${words}" is ordinary work, not a refusal`, interpret(words, voiceState)?.kind === 'task', JSON.stringify(interpret(words, voiceState)))
+    await checkStraight('T-112 blocker 1 (no attempt group)', words, asSpoken(words), noGroupState, 'Boss')
+  }
+  // with a group open, words with none of the eight verbs, or with no group task and no attempt word, still go straight through
+  for (const words of ['use T-2', 'go with T-2', 'use T-3', 'discard T-3', 'use attempt number 3', 'go with attempt number 3', 'discard attempt number 3', 'throw away all attempts', 'keep the first one']) {
+    await checkStraight('T-112 blocker 1 (open group, outside the safety net)', words, asSpoken(words), voiceState, 'Boss')
+  }
+  // with a group open, one of the eight verbs and a group task or the word attempt: the warning first
+  for (const words of ['keep task number 2 right now', 'keep task number 2 thanks', 'keep T-2 right now', 'pick attempt number 3 thanks', 'Boss please drop all attempts right now', 'Boss please drop all attempts thanks']) {
+    await checkWarned('T-112 blocker 1 (open group, safety net)', words, asSpoken(words), voiceState, 'Boss')
+  }
+
+  // Safety net: "the best one" and "the better one" name no group task and say no attempt word, so no warning: one task straight away.
+  for (const [words, assignee] of [['tell Boss to keep the best one', 'Boss'], ['tell W2 to go with the better one', 'W2']]) await checkStraight('T-112 safety net', words, words, voiceState, assignee)
+  // phrases that really meet the safety net: a warning, zero before the owner goes ahead, exactly one after
+  for (const [words, assignee] of [['tell Boss to keep the best of the attempts', 'Boss'], ['tell W2 to pick the faster of T-2 and T-3', 'W2'], ['tell Boss to keep T-2 short and clear', 'Boss']]) {
+    await checkWarned('T-112 safety net', words, words, voiceState, assignee)
+  }
+  // ==== T-128: only the eight verbs warn ====
+  // halt, abort and kill are not among the owner's eight (keep, drop, stop, cancel, choose, pick, merge, accept), so a longer
+  // instruction with one of them is a plain new task even when it names a real open attempt (T-2, T-3): no warning, exactly one
+  // task typed and exactly one spoken, and never the brake.
+  const stopEverything = () => calls.filter(call => /\/crew\/api\/stop-everything\?/.test(call.url))
+  for (const [words, assignee] of [
+    ['tell W2 to halt the work on T-2 and write down why', 'W2'],
+    ['tell Boss to halt the checks on task number 3 and say what was left', 'Boss'],
+    ['tell Boss to abort the upload in attempt 2 and note the reason', 'Boss'],
+    ['tell W2 to abort the build for attempt T-3 and send me the log', 'W2'],
+    ['tell W2 to kill the stuck script in T-3 and report back', 'W2'],
+    ['tell Boss to kill the old server on task 2 and restart it cleanly', 'Boss'],
+    ['tell Boss to halt 2 of the slow jobs and write down which', 'Boss'],
+    ['tell Boss to abort the login attempts check and write a summary', 'Boss']
+  ]) {
+    const meaning = interpret(words, voiceState)
+    check(`T-128 extra verbs: "${words}" is a plain task for ${assignee} with no caution`, meaning?.kind === 'task' && meaning.assignee === assignee && !meaning.caution, JSON.stringify(meaning))
+    calls.length = 0
+    const typed = await typeWarned(words, voiceState)
+    check(`T-128 extra verbs: typed "${words}" shows no attempts warning and sends exactly one task to ${assignee}, and no stop-everything`, typed.before === 0 && !/No attempts will be/.test(typed.preview) && taskPosts().length === 1 && assigneeIs(assignee) && stopEverything().length === 0, JSON.stringify({ calls: calls.map(call => `${call.options?.method} ${call.url}`), preview: typed.preview, shown: typed.shown }))
+    calls.length = 0
+    const answer = await sayIn(words, voiceState)
+    check(`T-128 extra verbs: spoken "${words}" says no attempts warning and sends exactly one task to ${assignee}, and no stop-everything`, !/No attempts will be/.test(String(answer ?? '')) && taskPosts().length === 1 && assigneeIs(assignee) && answer === `Given to ${assignee}.` && stopEverything().length === 0, JSON.stringify({ calls: calls.map(call => `${call.options?.method} ${call.url}`), answer }))
+  }
+
+  // Blocker 2: ordinary instructions create exactly one task each, with or without attempt groups.
+  // The stop sentence says "attempts", so with a group open it meets the safety net and waits for the owner; with no group it goes straight through.
+  const withGroupState = { ...voiceState, tasks: [openStart, openAttempt, { ...openAttempt, id: 'T-3', assignee: 'W2', acceptWhy: acceptWhy.replace('T-2', 'T-3') }, ...plainTasks] }
+  // [typed words, spoken words, who gets it, whether it warns while a group is open]: the spoken stop sentence names its agent, since a short spoken sentence with "stop" is the brake by design
+  const ordinaryWork = [
+    ['keep working on T-4', 'keep working on T-4', 'Boss', false],
+    ['tell Boss to pick up T-4', 'tell Boss to pick up T-4', 'Boss', false],
+    ['compare T-4 with T-6 and write a summary', 'compare T-4 with T-6 and write a summary', 'Boss', false],
+    ['merge the notes from T-4 into the README', 'merge the notes from T-4 into the README', 'Boss', false],
+    ['stop the login attempts flooding the log', 'tell Boss to stop the login attempts flooding the log', 'Boss', true],
+    ['tell W2 to keep T-99 short and clear', 'tell W2 to keep T-99 short and clear', 'W2', false],
+  ]
+  for (const [typedWords, spokenWords, assignee, warns] of ordinaryWork) {
+    await (warns ? checkWarned : checkStraight)('T-112 blocker 2 (with an open attempt group)', typedWords, spokenWords, withGroupState, assignee)
+    await checkStraight('T-112 blocker 2 (no attempt groups)', typedWords, spokenWords, noGroupState, assignee)
+  }
+
+  // M2 and the several-open-groups should-fix: "attempt number N" finds its own group, a missing attempt is said to be missing,
+  // and the unnumbered "drop all attempts", with two groups open, names both instead of picking the first.
+  const secondStart = { id: 'T-5', title: 'Try the report two ways', status: 'in_progress', group: { attempts: ['T-6', 'T-7'], state: 'running' } }
+  const twoGroupState = { ...voiceState, tasks: [openStart, openAttempt, { ...openAttempt, id: 'T-3', assignee: 'W2', acceptWhy: acceptWhy.replace('T-2', 'T-3') }, secondStart, { ...openAttempt, id: 'T-6', attemptOf: 'T-5', status: 'in_progress', acceptWhy: undefined }, { ...openAttempt, id: 'T-7', attemptOf: 'T-5', assignee: 'W2', status: 'in_progress', acceptWhy: undefined }] }
+  const twoGroupCases = [
+    ['keep attempt number 6', say => say.includes('T-5') && !say.includes('T-1'), 'points to T-5, never the first open group T-1'],
+    ['keep attempt 6', say => say.includes('T-5') && !say.includes('T-1'), 'points to T-5, never the first open group T-1'],
+    ['keep attempt 99', say => /99/.test(say) && !say.includes('T-1'), 'says attempt 99 is missing, never points to T-1'],
+    ['drop all attempts', say => say.includes('T-1') && say.includes('T-5'), 'names both open groups instead of picking the first'],
+  ]
+  for (const [words, good, why] of twoGroupCases) {
+    const group = /\d/.test(words) ? 'M2' : 'several groups'
+    const meaning = interpret(words, twoGroupState)
+    check(`T-112 ${group}: "${words}" ${why}`, meaning?.kind === 'none' && good(String(meaning.say ?? '')), JSON.stringify(meaning))
+    calls.length = 0
+    const typed = await typeIn(words, twoGroupState)
+    check(`T-112 ${group}: typed "${words}" with Enter and two open groups sends no task and ${why}`, taskPosts().length === 0 && good(typed.shown), JSON.stringify({ calls: calls.map(call => call.url), shown: typed.shown }))
+    calls.length = 0
+    const answer = await sayIn(words, twoGroupState)
+    check(`T-112 ${group}: spoken "${words}" with two open groups sends no task and ${why}`, taskPosts().length === 0 && good(String(answer ?? '')), JSON.stringify({ answer, calls: calls.map(call => call.url) }))
+  }
+  // "keep this one" is not the narrow shape: ordinary work, one task, and with no attempt word or group task there is no warning
+  check('T-112 several groups: "keep this one" is ordinary work, not a refusal', interpret('keep this one', twoGroupState)?.kind === 'task', JSON.stringify(interpret('keep this one', twoGroupState)))
+  await checkStraight('T-112 several groups', 'keep this one', 'tell Boss to keep this one', twoGroupState, 'Boss')
+
+  // Blocker 3: Accept with ordinary tails. On a starting task, a settled attempt or a settled part: no task and no PATCH.
+  // On ordinary work: no task and exactly one PATCH.
+  const acceptForms = n => [`accept T-${n} for me`, `accept task T-${n} now`, `could you accept T-${n} now`, `accept task ${n}`, `accept number ${n}`]
+  for (const [what, inState, n] of [['a starting task', voiceState, 1], ['a settled attempt', settledState, 2], ['a settled part', settledState, 4]]) {
+    for (const words of acceptForms(n)) {
+      calls.length = 0
+      const typed = await typeIn(words, inState)
+      check(`T-112 blocker 3: typed "${words}" on ${what} sends no task and no PATCH`, taskPosts().length === 0 && patchesTo(`T-${n}`).length === 0, JSON.stringify({ calls: calls.map(call => `${call.options?.method} ${call.url}`), shown: typed.shown }))
+      calls.length = 0
+      const answer = await sayIn(words, inState)
+      check(`T-112 blocker 3: spoken "${words}" on ${what} sends no task and no PATCH`, taskPosts().length === 0 && patchesTo(`T-${n}`).length === 0, JSON.stringify({ calls: calls.map(call => `${call.options?.method} ${call.url}`), answer }))
+    }
+  }
+  for (const words of acceptForms(99)) {
+    calls.length = 0
+    const typed = await typeIn(words, settledState)
+    check(`T-112 blocker 3: typed "${words}" on ordinary work sends no task and exactly one PATCH`, taskPosts().length === 0 && patchesTo('T-99').length === 1 && JSON.parse(patchesTo('T-99')[0].options.body).status === 'done', JSON.stringify({ calls: calls.map(call => `${call.options?.method} ${call.url}`), shown: typed.shown }))
+    calls.length = 0
+    const answer = await sayIn(words, settledState)
+    check(`T-112 blocker 3: spoken "${words}" on ordinary work sends no task and exactly one PATCH`, taskPosts().length === 0 && patchesTo('T-99').length === 1 && JSON.parse(patchesTo('T-99')[0].options.body).status === 'done', JSON.stringify({ calls: calls.map(call => `${call.options?.method} ${call.url}`), answer }))
+  }
+
+  // Should-fix: a refusal is cleared when the group is settled elsewhere, as seen on the next refresh or poll.
+  const elsewhereRefusal = 'Some work is still going under T-2. Nothing was changed.'
+  const keptElsewhere = { ...endedComparison, state: 'kept', kept: 'T-3', words: 'You kept T-3 (Beta).', attempts: cardAttempts.map(attempt => ({ ...attempt, canKeep: false, kept: attempt.id === 'T-3' })) }
+  let settledByOtherTab = false
+  calls.length = 0
+  reply = async url => /\/attempts\/keep\?/.test(url) ? { ok: false, json: async () => ({ error: elsewhereRefusal }) } : /\/attempts\?/.test(url) ? ok(JSON.parse(JSON.stringify(settledByOtherTab ? keptElsewhere : endedComparison))) : ok()
+  kept.clear()
+  const elsewhere = mount(page.CompareAttempts)
+  let elsewhereTree = elsewhere(comparisonProps)
+  buttonBy(cards(elsewhereTree)[0], 'Keep this one').props.onClick(); elsewhereTree = elsewhere(comparisonProps)
+  buttonBy(elsewhereTree, 'Yes, keep this one').props.onClick(); await settle(); elsewhereTree = elsewhere(comparisonProps)
+  { const cleanup = effects[0](); await settle(); cleanup?.(); elsewhereTree = elsewhere(comparisonProps) }
+  check('T-112 should-fix: a refused Keep shows its reason before anything else happens', text(elsewhereTree).includes(elsewhereRefusal), text(elsewhereTree))
+  settledByOtherTab = true
+  { const cleanup = effects[0](); await settle(); cleanup?.(); elsewhereTree = elsewhere(comparisonProps) }
+  // let every effect of the new render run once, as React would after the data changed
+  { const cleanups = runEffects(); await settle(); cleanups.forEach(cleanup => cleanup()); elsewhereTree = elsewhere(comparisonProps) }
+  check('T-112 should-fix: the refusal is cleared once a poll shows the group was settled elsewhere', text(elsewhereTree).includes('You kept T-3 (Beta).') && !text(elsewhereTree).includes(elsewhereRefusal), text(elsewhereTree))
+
+  // Should-fix: a request that never reaches DSH is told in plain words, never the browser's raw "Failed to fetch".
+  calls.length = 0
+  reply = async url => { if (/\/attempts\/keep\?/.test(url)) throw new TypeError('Failed to fetch'); return /\/attempts\?/.test(url) ? ok(JSON.parse(JSON.stringify(endedComparison))) : ok() }
+  kept.clear()
+  const offline = mount(page.CompareAttempts)
+  let offlineTree = offline(comparisonProps)
+  buttonBy(cards(offlineTree)[0], 'Keep this one').props.onClick(); offlineTree = offline(comparisonProps)
+  buttonBy(offlineTree, 'Yes, keep this one').props.onClick(); await settle(); offlineTree = offline(comparisonProps)
+  const offlineAlert = all(offlineTree).find(node => node.props?.role === 'alert')
+  check('T-112 should-fix: a Keep that cannot reach DSH says so in plain words, not "Failed to fetch"', !text(offlineTree).includes('Failed to fetch') && Boolean(offlineAlert) && text(offlineAlert).trim().length > 0, text(offlineTree))
+
+  // Should-fix: Start keeps a key per lost submission, so A, then B, then A again reuses A's first key.
+  retryKeys.length = 0
+  retryLost = true
+  reply = async (url, options) => {
+    if (!/\/crew\/api\/tasks\?/.test(url)) return ok()
+    retryKeys.push(JSON.parse(options.body).attemptKey)
+    if (retryLost) throw new Error('The reply was lost.')
+    return ok({ id: `T-${300 + retryKeys.length}`, status: 'in_progress', thread: [] })
+  }
+  const abForm = openNewTask('Sweep the yard')
+  await abForm.press()
+  abForm.retitle('Sweep the porch')
+  await abForm.press()
+  abForm.retitle('Sweep the yard')
+  await abForm.press()
+  check('T-112 should-fix: Start A, then B, then A again reuses the first key for A', retryKeys.length === 3 && Boolean(retryKeys[0]) && retryKeys[1] !== retryKeys[0] && retryKeys[2] === retryKeys[0], JSON.stringify(retryKeys))
+  retryLost = false
+  await abForm.press()
+  check('T-112 should-fix: the successful retry of A still uses A\'s first key', retryKeys.length === 4 && retryKeys[3] === retryKeys[0], JSON.stringify(retryKeys))
+
+  // ==== T-128: bare numbers ====
+  // lib/client.js NAMED_NUMBER: a bare number straight after a warning verb ("keep 2 for later") names task T-2.
+  // Through the real Enter key of the CommandBar and the real hearSpoken; only fetch is faked, and task requests are counted.
+  reply = taskReply
+  const bareTyped = 'keep 2 for later', bareSpoken = 'tell Boss to keep 2 for later'
+  const bareNewTask = 'Open a new task for Boss', bareOpenGroup = /open T-1 and use Compare attempts/
+  // (1) T-2 is a real attempt at T-1, whose attempts are still open: the words warn, and name the new task and the starting task
+  for (const words of [bareTyped, bareSpoken]) {
+    const meaning = interpret(words, voiceState)
+    check(`T-128 bare numbers: "${words}" with T-2 a real attempt is a task for Boss with the warning naming T-1`, meaning?.kind === 'task' && meaning.assignee === 'Boss' && meaning.say === bareNewTask && bareOpenGroup.test(String(meaning.caution ?? '')), JSON.stringify(meaning))
+  }
+  calls.length = 0
+  const bareWarnedTyped = await typeWarned(bareTyped, voiceState)
+  check(`T-128 bare numbers: typed "${bareTyped}" shows the warning, the new task for Boss and T-1, and sends no task before Enter`, bareWarnedTyped.before === 0 && cautionWords.test(bareWarnedTyped.preview) && bareWarnedTyped.preview.includes(bareNewTask) && bareOpenGroup.test(bareWarnedTyped.preview), JSON.stringify(bareWarnedTyped))
+  check(`T-128 bare numbers: typed "${bareTyped}" sends exactly one task to Boss once the owner presses Enter`, bareWarnedTyped.after === 1 && assigneeIs('Boss'), JSON.stringify({ posts: bodyOf(), shown: bareWarnedTyped.shown }))
+  calls.length = 0
+  const bareWarnedSaid = await sayWarned(bareSpoken, voiceState)
+  check(`T-128 bare numbers: spoken "${bareSpoken}" says the warning naming T-1 and sends no task before yes`, bareWarnedSaid.before === 0 && cautionWords.test(String(bareWarnedSaid.warning ?? '')) && bareOpenGroup.test(String(bareWarnedSaid.warning ?? '')) && String(bareWarnedSaid.warning ?? '').includes('This would open a new task for Boss'), JSON.stringify(bareWarnedSaid))
+  check(`T-128 bare numbers: spoken "${bareSpoken}" then "yes" sends exactly one task to Boss`, bareWarnedSaid.after === 1 && assigneeIs('Boss'), JSON.stringify({ posts: bodyOf(), confirmed: bareWarnedSaid.confirmed }))
+  // (2) no relevant group: T-2 absent, or T-2 a plain task with no attempts; the same words go straight through, no warning
+  const barePlainState = { ...voiceState, tasks: [...plainTasks, { id: 'T-2', title: 'A plain errand', status: 'todo', assignee: 'W2' }] }
+  for (const [where, inState] of [['T-2 absent', noGroupState], ['T-2 a plain task', barePlainState]]) {
+    for (const words of [bareTyped, bareSpoken]) {
+      const meaning = interpret(words, inState)
+      check(`T-128 bare numbers (${where}): "${words}" is a task for Boss with no warning`, meaning?.kind === 'task' && meaning.assignee === 'Boss' && !meaning.caution && !/No attempts will be/.test(String(meaning.detail ?? '')), JSON.stringify(meaning))
+    }
+    await checkStraight(`T-128 bare numbers (${where})`, bareTyped, bareSpoken, inState, 'Boss')
+  }
+  // ==== T-138: fourth-look repairs (fourth/REPORT.md Job 1 items 1-3 and the Accept and warning-before-approval follow-ups) ====
+  // Real Enter in the CommandBar and real hearSpoken with the Page's own actions.run; only fetch is faked, and requests are counted.
+  reply = taskReply
+  const titlesOf = () => taskPosts().map(call => JSON.parse(call.options.body).title)
+  const oneTaskOf = (title, assignee = 'Boss') => taskPosts().length === 1 && titlesOf()[0] === title && assigneeIs(assignee)
+  const answersGiven = []
+  const sayNext = (words, inState) => hearSpoken(words, inState, { answer: async (id, body) => { answersGiven.push([id, body]) }, run: homeNode.props.actions.run, off: () => {} })
+  const warnedSpoken = 'tell Boss to keep T-2 short and clear', warnedTitle = 'Keep T-2 short and clear'
+  const warnFirst = async () => {
+    asked(null); calls.length = 0; answersGiven.length = 0
+    const warning = await sayNext(warnedSpoken, voiceState)
+    return { warning, held: taskPosts().length === 0 && cautionWords.test(String(warning ?? '')) }
+  }
+
+  // (1) While a warning waits, what is said next is only its answer.
+  // a yes, with its polite words: the warned task, with its own words, exactly once (the same yes said again opens nothing more)
+  for (const yes of ['sure', 'yes go ahead', 'go ahead please', 'yes please go ahead', 'Yes, please go ahead.', 'okay do it', 'yeah', 'yes please']) {
+    const warned = await warnFirst()
+    const answer = await sayNext(yes, voiceState)
+    const once = oneTaskOf(warnedTitle)
+    const again = await sayNext(yes, voiceState)
+    check(`T-138 warning: "${yes}" after the warning sends no task before it and exactly one task, the warned words, after it`, warned.held && once && answer === 'Given to Boss.' && taskPosts().length === 1, JSON.stringify({ warned, answer, again, titles: titlesOf() }))
+  }
+  // a no: nothing is opened, by the no or by a yes said afterwards
+  for (const no of ['no', 'no keep it as it is', 'No, keep it as it is.', 'no thanks', 'nope leave it', 'cancel']) {
+    const warned = await warnFirst()
+    const answer = await sayNext(no, voiceState)
+    const after = taskPosts().length
+    const late = await sayNext('yes', voiceState)
+    check(`T-138 warning: "${no}" after the warning sends no request at all, and a later yes opens nothing`, warned.held && after === 0 && /^Left it\. No task was opened\./.test(answer) && calls.length === 0, JSON.stringify({ warned, answer, late, calls: calls.map(call => `${call.options?.method} ${call.url}`) }))
+  }
+  // anything else: the warning is said again and still waits; it never becomes a task of its own, and yes then opens the warned one
+  for (const other of ['write a poem about the sea today', 'tell W2 to tidy the garden shed this week', 'yes but make it much shorter', 'what needs me', 'keep T-3 tidy as well', 'two', 'please']) {
+    const warned = await warnFirst()
+    const again = await sayNext(other, voiceState)
+    const between = calls.length
+    const answer = await sayNext('yes go ahead', voiceState)
+    check(`T-138 warning: "${other}" after the warning sends no request and repeats the warning, which keeps waiting`, warned.held && between === 0 && cautionWords.test(String(again ?? '')) && String(again).includes('Keep T-2 short and clear') && /still waiting for a yes or a no/.test(again), JSON.stringify({ warned, again, between }))
+    check(`T-138 warning: after "${other}", yes sends exactly one task: the warned words, not the other ones`, oneTaskOf(warnedTitle) && answer === 'Given to Boss.', JSON.stringify({ answer, titles: titlesOf() }))
+  }
+  // T-150: only a clear yes or a clear no answers a pending warning. Real hearSpoken; every run, answer and off call is counted,
+  // and so is every request the Page's own actions.run sends.
+  {
+    const seen = { run: [], answer: [], off: 0 }
+    const deps = { answer: async (id, body) => { seen.answer.push([id, body]) }, run: async meaning => { seen.run.push(meaning); return homeNode.props.actions.run(meaning) }, off: () => { seen.off++ } }
+    const say = words => hearSpoken(words, voiceState, deps)
+    const warn = async () => {
+      asked(null); calls.length = 0; seen.run.length = 0; seen.answer.length = 0; seen.off = 0
+      const warning = await say(warnedSpoken)
+      return taskPosts().length === 0 && calls.length === 0 && seen.run.length === 0 && seen.answer.length === 0 && seen.off === 0 && cautionWords.test(String(warning ?? ''))
+    }
+    const counts = () => ({ run: seen.run.map(meaning => `${meaning.kind}:${meaning.words ?? ''}`), answer: seen.answer.length, off: seen.off, requests: calls.map(call => `${call.options?.method} ${call.url}`), titles: titlesOf() })
+    const oneWarnedRun = () => seen.run.length === 1 && seen.run[0].kind === 'task' && seen.run[0].words === warnedTitle && seen.run[0].assignee === 'Boss' && oneTaskOf(warnedTitle) && calls.length === 1 && seen.answer.length === 0 && seen.off === 0
+    const nothingDone = () => seen.run.length === 0 && seen.answer.length === 0 && seen.off === 0 && calls.length === 0
+    // confirm is a yes: the warned task once, and a yes afterwards opens nothing more
+    for (const yes of ['confirm', 'Confirm.', 'yes confirm', 'confirm please', 'confirm go ahead', 'confirm do it']) {
+      const held = await warn()
+      const answer = await say(yes)
+      const once = oneWarnedRun()
+      const late = await say('yes')
+      check(`T-150 warning: "${yes}" is a yes: exactly one run, the warned task with its own words, and a later yes runs nothing more`, held && once && answer === 'Given to Boss.' && oneWarnedRun(), JSON.stringify({ held, answer, late, ...counts() }))
+    }
+    // stop is a no: nothing runs, nothing is stopped, listening stays on, and a yes afterwards opens nothing
+    for (const no of ['stop', 'Stop.', 'no stop', 'stop please']) {
+      const held = await warn()
+      const answer = await say(no)
+      const quiet = nothingDone()
+      const late = await say('yes')
+      check(`T-150 warning: "${no}" is a no: no run, no answer, no off and no request, and a later yes opens nothing`, held && quiet && /^Left it\. No task was opened\.$/.test(answer) && nothingDone(), JSON.stringify({ held, answer, late, ...counts() }))
+    }
+    // everything else, the two old exceptions included, does nothing and is asked again; a plain yes then runs the warned task once
+    for (const other of ['stop everything', 'Stop everything!', 'stop listening', 'hands free off', 'that is all', 'go to sleep', 'halt', 'stop them all', 'stop it', 'confirm T-3', 'stop T-2']) {
+      const held = await warn()
+      const again = await say(other)
+      const quiet = nothingDone() && stopEverything().length === 0
+      check(`T-150 warning: "${other}" while the warning waits runs nothing, answers nothing, switches nothing off and sends no request`, held && quiet, JSON.stringify({ held, again, ...counts() }))
+      check(`T-150 warning: "${other}" gets the still-waiting reply with the warned words`, typeof again === 'string' && again.startsWith('I am still waiting for a yes or a no. This would open a new task for Boss: ') && again.includes(warnedTitle) && cautionWords.test(again), JSON.stringify({ again }))
+      const answer = await say('yes')
+      check(`T-150 warning: after "${other}", a plain yes runs exactly one task with the original warned words`, oneWarnedRun() && stopEverything().length === 0 && answer === 'Given to Boss.', JSON.stringify({ answer, ...counts() }))
+    }
+    // said twice in a row it still waits, and the yes after both still opens only the warned task
+    {
+      const held = await warn()
+      const first = await say('stop everything')
+      const second = await say('stop listening')
+      const quiet = nothingDone()
+      const answer = await say('yes')
+      check('T-150 warning: "stop everything" then "stop listening" both wait, and the yes after them runs the warned task once', held && quiet && /^I am still waiting for a yes or a no\. /.test(first) && /^I am still waiting for a yes or a no\. /.test(second) && oneWarnedRun() && answer === 'Given to Boss.', JSON.stringify({ first, second, answer, ...counts() }))
+    }
+    // with no warning waiting, both still do what they always did
+    {
+      asked(null); calls.length = 0; seen.run.length = 0; seen.answer.length = 0; seen.off = 0
+      const brake = await say('stop everything')
+      check('T-150: with no warning waiting, "stop everything" is still the brake, once', seen.run.length === 1 && seen.run[0].kind === 'stopall' && stopEverything().length === 1 && seen.off === 0 && taskPosts().length === 0, JSON.stringify({ brake, ...counts() }))
+      calls.length = 0; seen.run.length = 0
+      const quiet = await say('stop listening')
+      check('T-150: with no warning waiting, "stop listening" still switches hands-free off, once', seen.off === 1 && seen.run.length === 0 && calls.length === 0 && quiet === 'Hands-free is off.', JSON.stringify({ quiet, ...counts() }))
+    }
+  }
+  // a warning is answered before a question from an agent: one yes answers the warning only, and says so
+  {
+    const pendState = { ...voiceState, approvals: [{ id: 'A-9', by: 'W2', text: 'May I delete the old branch?', status: 'pending' }] }
+    const warned = await warnFirst()
+    asked({ company: pendState.company, id: 'A-9' })
+    const answer = await sayNext('yes', pendState)
+    check('T-138 warning before approval: one yes sends exactly one task, the warned words, and answers no question', warned.held && oneTaskOf(warnedTitle) && answersGiven.length === 0, JSON.stringify({ answer, titles: titlesOf(), answersGiven }))
+    check('T-138 warning before approval: the reply says the warning was answered first and the question still waits', /answered the warning first/.test(answer) && /W2's question is still waiting/.test(answer) && asked()?.id === 'A-9', JSON.stringify({ answer, asked: asked() }))
+    const second = await sayNext('yes', pendState)
+    check('T-138 warning before approval: the next yes answers the question once and opens no second task', taskPosts().length === 1 && answersGiven.length === 1 && answersGiven[0][0] === 'A-9' && answersGiven[0][1].approved === true && /^Approved/.test(second), JSON.stringify({ second, answersGiven, titles: titlesOf() }))
+    await warnFirst()
+    asked({ company: pendState.company, id: 'A-9' })
+    const refused = await sayNext('no', pendState)
+    check('T-138 warning before approval: one no leaves the task unopened and denies no question', calls.length === 0 && answersGiven.length === 0 && /^Left it\. No task was opened\./.test(refused) && /answered the warning first/.test(refused) && asked()?.id === 'A-9', JSON.stringify({ refused, answersGiven }))
+    asked(null)
+  }
+
+  // (2) Marks next to an attempt's number do not hide it from the safety net; the task keeps the words exactly as given.
+  for (const [words, title] of [['keep T-2\'s changes', 'keep T-2\'s changes'], ['pick the better of T-2/T-3', 'pick the better of T-2/T-3'], ['pick T-2,T-3 whichever is faster', 'pick T-2,T-3 whichever is faster'], ['tell Boss to accept T-2,please', 'Accept T-2,please']]) {
+    const meaning = interpret(words, voiceState)
+    check(`T-138 punctuation: "${words}" is a task for Boss with the warning`, meaning?.kind === 'task' && meaning.assignee === 'Boss' && cautionWords.test(String(meaning.caution ?? '')) && meaning.words === title, JSON.stringify(meaning))
+    calls.length = 0
+    const typed = await typeWarned(words, voiceState)
+    check(`T-138 punctuation: typed "${words}" warns and sends no task before Enter`, typed.before === 0 && cautionWords.test(typed.preview), JSON.stringify(typed))
+    check(`T-138 punctuation: typed "${words}" with Enter sends exactly one task with the words as given`, typed.after === 1 && oneTaskOf(title), JSON.stringify({ titles: titlesOf(), shown: typed.shown }))
+    calls.length = 0
+    const said = await sayWarned(words, voiceState)
+    check(`T-138 punctuation: spoken "${words}" warns and sends no task before yes`, said.before === 0 && cautionWords.test(String(said.warning ?? '')), JSON.stringify(said))
+    check(`T-138 punctuation: spoken "${words}" then "yes" sends exactly one task with the words as given`, said.after === 1 && oneTaskOf(title) && said.confirmed === 'Given to Boss.', JSON.stringify({ titles: titlesOf(), confirmed: said.confirmed }))
+  }
+  // the exact order shapes are no wider than before: these stay refused on the page, and a longer instruction stays a task
+  for (const words of ['accept T-2 please', 'keep T-2', 'tell Boss to drop T-2 now']) {
+    calls.length = 0
+    const typed = await typeIn(words, voiceState)
+    const answer = await sayIn(words, voiceState)
+    check(`T-138 punctuation: "${words}" with T-2 in an open group is still refused, typed and spoken, with no request`, interpret(words, voiceState)?.kind === 'none' && calls.length === 0, JSON.stringify({ shown: typed.shown, answer, calls: calls.map(call => call.url) }))
+  }
+
+  // (3) Where nobody has started several attempts and no attempt is named, the short numbered words are ordinary work:
+  // exactly one task with the words as given and no warning, typed and spoken.
+  for (const words of ['keep T-4', 'cancel T-4', 'stop T-4', 'drop T-4', 'pick 4', 'keep T-77']) {
+    const meaning = interpret(words, noGroupState)
+    check(`T-138 no group: "${words}" is a plain task for Boss, with no warning and no refusal`, meaning?.kind === 'task' && meaning.assignee === 'Boss' && meaning.words === words && !meaning.caution, JSON.stringify(meaning))
+    calls.length = 0
+    const typed = await typeWarned(words, noGroupState)
+    check(`T-138 no group: typed "${words}" with Enter sends exactly one task with the words as given, and no warning`, typed.before === 0 && !cautionWords.test(typed.preview) && !/attempt/i.test(typed.preview) && oneTaskOf(words) && stopEverything().length === 0, JSON.stringify({ titles: titlesOf(), preview: typed.preview, shown: typed.shown }))
+    calls.length = 0
+    const answer = await sayIn(words, noGroupState)
+    check(`T-138 no group: spoken "${words}" sends exactly one task with the words as given, and no warning`, oneTaskOf(words) && answer === 'Given to Boss.' && stopEverything().length === 0, JSON.stringify({ titles: titlesOf(), answer }))
+    calls.length = 0
+    const late = await sayIn('yes', noGroupState)
+    check(`T-138 no group: nothing was left waiting after spoken "${words}"`, calls.length === 0, JSON.stringify({ late }))
+  }
+  {
+    calls.length = 0
+    const typed = await typeWarned('tell W2 to keep T-4', noGroupState)
+    const typedOne = typed.before === 0 && !cautionWords.test(typed.preview) && oneTaskOf('Keep T-4', 'W2')
+    calls.length = 0
+    const answer = await sayIn('tell W2 to keep T-4', noGroupState)
+    check('T-138 no group: "tell W2 to keep T-4" sends exactly one task to W2, typed and spoken', typedOne && oneTaskOf('Keep T-4', 'W2') && answer === 'Given to W2.', JSON.stringify({ typed, answer, titles: titlesOf() }))
+  }
+  // with a group open, or a choice already made, the same words are still answered on the page and send nothing
+  for (const [where, inState, words, good] of [
+    ['an open group, naming an attempt', withGroupState, 'keep T-2', say => say.includes('Open T-1 and use Compare attempts')],
+    ['an open group, naming ordinary work', withGroupState, 'keep T-4', say => say.includes('T-4 is not one of several attempts')],
+    ['an open group, naming a missing task', withGroupState, 'keep T-77', say => say.includes('There is no task T-77')],
+    ['an open group, naming no number', withGroupState, 'drop all attempts', say => say.includes('Open T-1 and use Compare attempts')],
+    ['a settled group, naming an attempt', settledState, 'keep T-2', say => say.length > 0],
+    ['a settled group, naming ordinary work', settledState, 'drop T-99', say => say.includes('T-99 is not one of several attempts')],
+    ['a settled group, naming a missing task', settledState, 'pick 77', say => say.includes('There is no task T-77')],
+    ['no group, naming no number', noGroupState, 'keep all attempts', say => say.includes('There are no open attempts')],
+  ]) {
+    const meaning = interpret(words, inState)
+    calls.length = 0
+    const typed = await typeIn(words, inState)
+    const answer = await sayIn(words, inState)
+    check(`T-138 refusals kept: "${words}" with ${where} is refused in the same words, typed and spoken, with no request`, meaning?.kind === 'none' && good(String(meaning.say ?? '')) && typed.shown.includes(meaning.say) && answer === meaning.say && calls.length === 0, JSON.stringify({ meaning, shown: typed.shown, answer, calls: calls.map(call => call.url) }))
+  }
+  // short talk that is not that numbered shape is still not taken for an order by voice
+  for (const words of ['keep going', 'pick one', 'thanks a lot', 'drop it', 'good job team', 'keep the change', 'T-4 looks good']) {
+    calls.length = 0
+    const answer = await sayIn(words, noGroupState)
+    check(`T-138 short chatter: spoken "${words}" with no groups is still refused and sends no request`, calls.length === 0 && /did not catch/.test(String(answer ?? '')), JSON.stringify({ answer, calls: calls.map(call => call.url) }))
+  }
+  // a yes or a no with nothing waiting (said late, or twice) is never work either
+  for (const words of ['yes please go ahead', 'no keep it as it is', 'sure go ahead and do it', 'yes go ahead please thanks']) {
+    asked(null); calls.length = 0
+    const answer = await sayNext(words, voiceState)
+    check(`T-138 stray answer: spoken "${words}" with nothing waiting sends no request`, calls.length === 0 && /Nothing is waiting for a yes or a no/.test(String(answer ?? '')), JSON.stringify({ answer, calls: calls.map(call => call.url) }))
+  }
+
+  // (4) Accept with more polite endings: never a task. Ordinary work is marked done once; a starting task or a settled attempt changes nothing.
+  const acceptTails = n => [`accept T-${n} thanks`, `accept T-${n} thank you`, `accept T-${n} right now`, `accept T-${n} right away`, `approve T-${n} please`, `approve T-${n} for me`, `Boss please accept task ${n} now thanks`, `finish T-${n} now`]
+  for (const words of acceptTails(99)) {
+    calls.length = 0
+    const typed = await typeIn(words, settledState)
+    check(`T-138 Accept tails: typed "${words}" on ordinary work sends no task and exactly one PATCH to done`, taskPosts().length === 0 && calls.length === 1 && patchesTo('T-99').length === 1 && JSON.parse(patchesTo('T-99')[0].options.body).status === 'done', JSON.stringify({ calls: calls.map(call => `${call.options?.method} ${call.url}`), shown: typed.shown }))
+    calls.length = 0
+    const answer = await sayIn(words, settledState)
+    check(`T-138 Accept tails: spoken "${words}" on ordinary work sends no task and exactly one PATCH to done`, taskPosts().length === 0 && calls.length === 1 && patchesTo('T-99').length === 1 && JSON.parse(patchesTo('T-99')[0].options.body).status === 'done', JSON.stringify({ calls: calls.map(call => `${call.options?.method} ${call.url}`), answer }))
+  }
+  for (const [what, inState, n] of [['a starting task', voiceState, 1], ['an open attempt', voiceState, 2], ['a settled attempt', settledState, 2]]) {
+    for (const words of acceptTails(n)) {
+      calls.length = 0
+      const typed = await typeIn(words, inState)
+      const answer = await sayIn(words, inState)
+      check(`T-138 Accept tails: "${words}" on ${what} sends no request at all, typed and spoken`, calls.length === 0, JSON.stringify({ calls: calls.map(call => `${call.options?.method} ${call.url}`), shown: typed.shown, answer }))
+    }
+  }
+  // the other seven verbs did not gain those endings: with a group open they are still warned work, never a silent refusal
+  await checkWarned('T-138 Accept tails (other verbs unchanged)', 'keep T-2 thanks', 'tell Boss to keep T-2 thanks', voiceState, 'Boss')
+
+  // T-156 item 3: "T-2s" and "T2s" are the same apostrophe-less possessive as "T-2's": the warning comes first,
+  // and yes opens exactly one task with the words as given.
+  const posted = () => { const posts = taskPosts(); return posts.length === 1 ? JSON.parse(posts[0].options.body) : undefined }
+  for (const words of ['keep T-2s changes for the next round', 'accept T-2s work as it stands', 'pick T2s version over the other one', 'keep T2s result and drop the rest']) {
+    const meaning = interpret(words, voiceState)
+    check(`T-156 T-2s: "${words}" is warned work naming T-2`, meaning?.kind === 'task' && cautionWords.test(String(meaning.caution ?? '')) && meaning.words === words, JSON.stringify(meaning))
+    calls.length = 0
+    const typed = await typeWarned(words, voiceState)
+    check(`T-156 T-2s: typed "${words}" warns before Enter, then sends the original words once`, typed.before === 0 && cautionWords.test(typed.preview) && typed.after === 1 && posted()?.title === words, JSON.stringify({ typed, posts: bodyOf() }))
+    calls.length = 0
+    const said = await sayWarned(words, voiceState)
+    check(`T-156 T-2s: spoken "${words}" posts nothing before yes, then exactly one original task`, said.before === 0 && cautionWords.test(String(said.warning ?? '')) && said.after === 1 && posted()?.title === words && said.confirmed === 'Given to Boss.', JSON.stringify({ said, posts: bodyOf() }))
+  }
+  // The control: the same number-and-letter boundary must not turn T-21 into T-2.
+  const t21State = { ...voiceState, tasks: [...voiceState.tasks, { id: 'T-21', title: 'The control task', status: 'todo', assignee: 'Boss' }] }
+  const control = interpret('keep T-21', t21State)
+  check('T-156 T-21 control: "keep T-21" still names task T-21, never task T-2', control?.kind === 'none' && /T-21/.test(String(control.say ?? '')) && !/T-2\b/.test(String(control.say ?? '')), JSON.stringify(control))
+}
+
+// ==== T-168: the Queen is the owner's helper, never a team member, and her morning list comes first on Home. ====
+{
+  let page, active
+  const source = readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({}) })
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = active.at++; if (!(at in active.hooks)) active.hooks[at] = { current: start }; return active.hooks[at] },
+    useEffect() {}, useMemo: make => make() })) } }
+  new Function(source)()
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; return Component(props) } }
+  const options = tree => all(tree).filter(node => node.type === 'option')
+  const buttons = tree => all(tree).filter(node => node.type === 'button')
+  const buttonBy = (tree, words) => buttons(tree).find(node => text(node) === words)
+  const expand = node => {
+    if (!node || typeof node !== 'object') return node
+    if (typeof node.type === 'function') return expand(node.type({ ...node.props, children: node.children }))
+    return { ...node, children: (node.children ?? []).map(expand) }
+  }
+  const draw = (render, props) => expand(render(props))
+  const settle = () => new Promise(resolve => setTimeout(resolve, 10))
+  const declarations = pattern => [...source.matchAll(pattern)].map(match => match[0]).join('\n')
+  const queenSource = declarations(/function Queen\w*\s*\([^)]*\)\s*\{[\s\S]*?\n  \}/g)
+  const morningSource = declarations(/function MorningList\s*\([^)]*\)\s*\{[\s\S]*?\n  \}/g) + '\n' + declarations(/const morning(?:List|Of)\s*=[\s\S]*?(?=\n  (?:function|const) )/g)
+
+  // The chat and away controls are checked through their public rendering and requests, not their source layout.
+  const chatCalls = []
+  globalThis.fetch = async (url, options) => { chatCalls.push({ url, options }); return { ok: true, json: async () => ({}) } }
+  const chatState = { queen: { settings: { cli: 'chosen-tool', model: 'chosen-model' }, chat: [] } }
+  const chatProps = { state: chatState }, renderChat = mount(page.QueenChat)
+  let chat = draw(renderChat, chatProps)
+  const question = all(chat).find(node => node.type === 'textarea')
+  check('T-168 Queen has a chat panel with a typed-or-spoken box', Boolean(question) && buttons(chat).some(node => String(node.props.className ?? '').includes('crew-mic')), text(chat))
+  question?.props.onChange({ target: { value: 'What is happening?' } })
+  chat = draw(renderChat, chatProps)
+  all(chat).find(node => node.type === 'form')?.props.onSubmit({ preventDefault() {} })
+  await settle()
+  const chatPosts = chatCalls.filter(call => call.options?.method === 'POST')
+  check('T-168 Queen chat sends POST queen/chat with text, not a project task', chatPosts.length === 1 && /\/crew\/api\/queen\/chat\?/.test(chatPosts[0].url) && JSON.parse(chatPosts[0].options.body).text === 'What is happening?' && !chatCalls.some(call => /\/crew\/api\/tasks\?/.test(call.url)), JSON.stringify(chatCalls))
+
+  const originalInstructions = `First instruction.\n${'The whole instruction book stays intact. '.repeat(80)}`
+  const settingsState = {
+    queen: { settings: { cli: 'chosen-tool', model: 'chosen-model', away: false, limit: 'nothing', instructions: originalInstructions } },
+    runners: [{ id: 'chosen-tool', label: 'Chosen tool', found: true }],
+    modelBook: { models: [{ cli: 'chosen-tool', model: 'chosen-model', label: 'Chosen model' }], uses: [] },
+  }
+  const settingsProps = { state: settingsState, refresh: () => {} }, renderSettings = mount(page.QueenSettings)
+  let settings = draw(renderSettings, settingsProps)
+  const away = all(settings).find(node => node.type === 'input' && node.props.type === 'checkbox')
+  check('T-168 away switch says "While I am away, decide for me"', text(settings).includes('While I am away, decide for me'), text(settings))
+  const limit = all(settings).find(node => node.type === 'select' && all(node).some(child => child.type === 'option' && child.props.value === 'nothing'))
+  check('T-168 away decisions start off and keep everything for the owner by default', away?.props.checked === false && limit?.props.value === 'nothing', JSON.stringify({ away: away?.props.checked, limit: limit?.props.value }))
+  const limitWords = all(limit ?? { children: [] }).filter(node => node.type === 'option').map(text)
+  for (const words of ['accept routine reports', 'answer questions that only ask whether to carry on', 'nothing, keep everything for me']) {
+    check(`T-168 away limits include "${words}"`, limitWords.some(label => label.includes(words)), JSON.stringify(limitWords))
+  }
+  check('T-168 Queen wording names no particular model, tool or price', !/claude|gpt|codex|gemini|openai|anthropic|price/i.test(`${text(chat)} ${text(settings)}`), `${text(chat)} ${text(settings)}`)
+
+  // The instruction book comes from public settings, and edits and resets use the Queen routes with the whole text.
+  const instructionEditor = all(settings).find(node => node.type === 'textarea')
+  check('T-168 Queen instruction book shows the full current settings.instructions', instructionEditor?.props.value === originalInstructions && instructionEditor?.props.maxLength === undefined, JSON.stringify({ length: instructionEditor?.props.value?.length, expected: originalInstructions.length, maxLength: instructionEditor?.props.maxLength }))
+  const editedInstructions = `${originalInstructions}\nOne final owner instruction.`
+  instructionEditor?.props.onChange({ target: { value: editedInstructions } })
+  settings = draw(renderSettings, settingsProps)
+  chatCalls.length = 0
+  buttons(settings).find(node => text(node) !== 'Put back the original')?.props.onClick()
+  await settle()
+  const instructionSave = chatCalls.find(call => call.options?.method === 'PUT' && /\/crew\/api\/queen\/settings\?/.test(call.url))
+  check('T-168 Queen instruction edits save the whole text with PUT queen/settings', Boolean(instructionSave) && JSON.parse(instructionSave.options.body).instructions === editedInstructions, JSON.stringify(chatCalls))
+  chatCalls.length = 0
+  globalThis.window.confirm = () => true
+  buttonBy(settings, 'Put back the original')?.props.onClick()
+  await settle()
+  check('T-168 "Put back the original" restores shipped bytes through POST queen/playbook/reset', chatCalls.length === 1 && /\/crew\/api\/queen\/playbook\/reset\?/.test(chatCalls[0].url) && chatCalls[0].options.method === 'POST', JSON.stringify(chatCalls))
+
+  // The morning list keeps the server's newest-first order and makes every decision traceable and reversible.
+  const older = { id: 'Q-1', at: '2026-12-08T07:00:00.000Z', what: 'Older decision', task: 'T-1', collective: 'Main', why: 'The older reason', undo: 'Undo the older decision' }
+  const newer = { id: 'Q-2', at: '2026-12-08T08:00:00.000Z', what: 'Newer decision', task: 'T-2', collective: 'Reverse Works', why: 'The newer reason', undo: 'Undo the newer decision' }
+  const morning = draw(mount(page.QueenMorning), { queen: { morning: [newer, older] }, refresh: () => {} })
+  const morningWords = text(morning)
+  for (const [field, words] of [['collective', 'Reverse Works'], ['task', 'T-2'], ['why', 'The newer reason'], ['undo', 'Undo the newer decision']]) {
+    check(`T-168 morning list shows ${field}`, morningWords.includes(words), morningWords)
+  }
+  check('T-168 morning list is newest first', morningWords.indexOf('Newer decision') >= 0 && morningWords.indexOf('Newer decision') < morningWords.indexOf('Older decision'), morningWords)
+
+  const actionQuestion = 'Should I accept the weekly report?\nIt covers Monday and Tuesday.\nThe figures have been checked.'
+  const queenAnswer = 'I accepted the weekly report.\nThe task is ready for you to check.\nNo other task was changed.'
+  const waitingReport = 'The nightly backup stopped.\nThe external disk was not found.\nTell me whether to try again or wait.'
+  const actionMorning = { id: 'Q-action', at: '2026-12-08T08:30:00.000Z', what: 'Accepted the weekly report.', taskId: 'T-action', collective: 'Main', why: 'The report was checked.', undo: 'Open T-action and send it back.', asked: actionQuestion, answered: queenAnswer }
+  const waitingMorning = { id: 'Q-waiting', at: '2026-12-08T09:00:00.000Z', what: 'Builder is waiting for your answer.', waiting: true, taskId: 'T-waiting', collective: 'Main', why: 'Only you can answer it.', undo: 'Open T-waiting and answer the question.', asked: waitingReport, answered: '' }
+  const askedMorning = draw(mount(page.QueenMorning), { queen: { morning: [waitingMorning, actionMorning] }, refresh: () => {} })
+  const askedMorningWords = text(askedMorning)
+  const askedMorningItems = all(askedMorning).filter(node => node.type === 'li')
+  const actionWords = text(askedMorningItems[1]), waitingWords = text(askedMorningItems[0])
+  check('T-219 action morning item leads with the first two Asked lines', actionWords.includes('Asked: Should I accept the weekly report?\nIt covers Monday and Tuesday.') && !actionWords.includes('The figures have been checked.') && buttonBy(askedMorningItems[1], 'Show all'), actionWords)
+  const queenAnswerLabel = actionWords.match(/Queen answered:/i)?.[0]
+  check('T-219 action morning item shows the exact Queen answer after Answered', Boolean(queenAnswerLabel) && actionWords.includes(`${queenAnswerLabel} ${queenAnswer}`), actionWords)
+  check('T-219 waiting morning item leads with the first two Asked lines', waitingWords.includes('Asked: The nightly backup stopped.\nThe external disk was not found.') && !waitingWords.includes('Tell me whether to try again or wait.') && buttonBy(askedMorningItems[0], 'Show all'), waitingWords)
+  check('T-219 waiting morning item says it is waiting for the owner', /waiting for you/i.test(waitingWords), waitingWords)
+  check('T-219 waiting morning item invents no Queen answer', !/Answered:/i.test(waitingWords) && !waitingWords.includes(queenAnswer), waitingWords)
+  check('T-219 asked and answered morning items stay newest first', askedMorningItems.length === 2 && askedMorningWords.indexOf(waitingMorning.what) >= 0 && askedMorningWords.indexOf(waitingMorning.what) < askedMorningWords.indexOf(actionMorning.what), askedMorningWords)
+  check('T-219 morning items show words rather than JSON', !/[{[]/.test(askedMorningWords) && !/"(?:asked|answered)"\s*:/.test(askedMorningWords), askedMorningWords)
+
+  // Queen controls expose none of the owner's project, merge, deletion or collective-setting powers.
+  const queenControls = `${queenSource}\n${morningSource}`
+  check('T-168 Queen controls expose no merge, drop, delete, project-work or general settings power', Boolean(queenControls.trim()) && !/attempts\/(?:keep|drop)|\/merge|api\(\s*[`'"](?:settings|team|projects|companies)(?:[`'"]|[/$])|api\(\s*[`'"]tasks[`'"]\s*,\s*['"]POST['"]/.test(queenControls), 'Expected Queen-only requests, with no direct project or destructive owner powers')
+
+  // Setup discovers real models even with an empty model book, and cannot finish before two available choices exist.
+  let discoveryPage, discoveryActive, discoveryEffects = []
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { discoveryPage = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = discoveryActive.at++, hooks = discoveryActive.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = discoveryActive.at++; if (!(at in discoveryActive.hooks)) discoveryActive.hooks[at] = { current: start }; return discoveryActive.hooks[at] },
+    useEffect: fn => { discoveryEffects.push(fn) }, useMemo: make => make() })) } }
+  new Function(source)()
+  const discoveryCalls = []
+  globalThis.fetch = async (url, options) => {
+    discoveryCalls.push({ url, options })
+    const value = /\/tools\/available\/models\?/.test(url) ? { models: [{ value: 'discovered-model', label: 'Discovered model' }] } : {}
+    return { ok: true, json: async () => value }
+  }
+  const mountDiscovery = Component => { const hooks = []; return props => { discoveryActive = { hooks, at: 0 }; discoveryEffects = []; return expand(Component(props)) } }
+  const runDiscoveryEffects = async () => { const waiting = discoveryEffects; discoveryEffects = []; for (const effect of waiting) await effect() }
+  const setupState = {
+    queen: { settings: { cli: '', model: '', away: false, limit: 'nothing', instructions: '' } },
+    runners: [{ id: 'available', label: 'Available tool', found: true, lists: true }, { id: 'missing', label: 'Missing tool', found: false }, { id: 'unavailable', label: 'Unavailable tool', available: false }],
+    modelBook: { models: [], uses: [] },
+  }
+  const setupProps = { state: setupState, refresh: () => {} }, renderSetup = mountDiscovery(discoveryPage.QueenSetup ?? discoveryPage.QueenOnboarding)
+  let setup = renderSetup(setupProps)
+  await runDiscoveryEffects()
+  setup = renderSetup(setupProps)
+  let setupSelects = all(setup).filter(node => node.type === 'select')
+  const setupSave = () => buttons(setup).find(node => /Save|Continue|Finish/.test(text(node)))
+  check('T-168 Queen setup assumes neither tool nor model and offers only available tools', setupSelects[0]?.props.value === '' && setupSelects[1]?.props.value === '' && JSON.stringify(options(setupSelects[0]).map(node => node.props.value)) === JSON.stringify(['', 'available']), JSON.stringify(setupSelects.map(node => ({ value: node.props.value, options: options(node).map(option => option.props.value) }))))
+  check('T-168 Queen setup cannot finish until both tool and model are chosen', setupSave()?.props.disabled === true, JSON.stringify(setupSave()?.props))
+  setupSelects[0]?.props.onChange({ target: { value: 'available' } })
+  setup = renderSetup(setupProps)
+  await runDiscoveryEffects()
+  await settle()
+  setup = renderSetup(setupProps)
+  setupSelects = all(setup).filter(node => node.type === 'select')
+  const discovered = options(setupSelects[1]).some(node => node.props.value === 'discovered-model')
+  check('T-168 Queen setup discovers actual models without a populated modelBook', discovered && discoveryCalls.some(call => call.options?.method === 'GET' && /\/crew\/api\/tools\/available\/models\?/.test(call.url)), JSON.stringify({ options: options(setupSelects[1]).map(node => [node.props.value, text(node)]), calls: discoveryCalls }))
+  check('T-168 choosing only a tool still leaves setup unfinished', setupSave()?.props.disabled === true, JSON.stringify(setupSave()?.props))
+  if (discovered) {
+    setupSelects[1].props.onChange({ target: { value: 'discovered-model' } })
+    setup = renderSetup(setupProps)
+    setupSave()?.props.onClick()
+    await settle()
+  }
+  const setupSaveCall = discoveryCalls.find(call => call.options?.method === 'PUT' && /\/crew\/api\/queen\/settings\?/.test(call.url))
+  check('T-168 Queen setup saves both discovered choices with PUT queen/settings', Boolean(setupSaveCall) && JSON.parse(setupSaveCall.options.body).cli === 'available' && JSON.parse(setupSaveCall.options.body).model === 'discovered-model', JSON.stringify(discoveryCalls))
+
+  // New collectives can keep the hive choice or explicitly choose another, then use the existing Queen conversation and plan.
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = active.at++; if (!(at in active.hooks)) active.hooks[at] = { current: start }; return active.hooks[at] },
+    useEffect() {}, useMemo: make => make() })) } }
+  new Function(source)()
+  const builderState = {
+    queen: { settings: { cli: 'hive-tool', model: 'hive-model', away: false, limit: 'nothing', instructions: '' } },
+    runners: [{ id: 'hive-tool', label: 'Hive tool', found: true }, { id: 'other-tool', label: 'Other tool', found: true }],
+    modelBook: { models: [{ cli: 'hive-tool', model: 'hive-model' }, { cli: 'other-tool', model: 'other-model' }], uses: [] },
+    dsh: { models: [] }, ranks: {}, rankNames: [],
+  }
+  const choices = [], choiceProps = { state: builderState, onChoose: choice => choices.push(choice) }, renderChoice = mount(page.QueenCollectiveChoice)
+  let choice = draw(renderChoice, choiceProps)
+  buttons(choice).find(node => /keep/i.test(text(node)))?.props.onClick()
+  check('T-168 new-collective setup keeps queen.settings cli and model with one click', JSON.stringify(choices) === JSON.stringify([{ cli: 'hive-tool', model: 'hive-model' }]), JSON.stringify(choices))
+  buttons(choice).find(node => /choose (?:another|a different)|different tool/i.test(text(node)))?.props.onClick()
+  choice = draw(renderChoice, choiceProps)
+  let choiceSelects = all(choice).filter(node => node.type === 'select')
+  choiceSelects[0]?.props.onChange({ target: { value: 'other-tool' } })
+  choice = draw(renderChoice, choiceProps)
+  choiceSelects = all(choice).filter(node => node.type === 'select')
+  choiceSelects[1]?.props.onChange({ target: { value: 'other-model' } })
+  choice = draw(renderChoice, choiceProps)
+  buttons(choice).find(node => !node.props.disabled && text(node) !== 'Back')?.props.onClick()
+  check('T-168 new-collective setup permits an explicitly different tool and model', JSON.stringify(choices.at(-1)) === JSON.stringify({ cli: 'other-tool', model: 'other-model' }), JSON.stringify(choices))
+
+  const builderCalls = []
+  globalThis.fetch = async (url, options) => { builderCalls.push({ url, options }); return { ok: true, json: async () => ({}) } }
+  const builderProps = { state: builderState, refresh: () => {}, change: () => {} }, renderBuilder = mount(page.BuilderTab)
+  let builder = draw(renderBuilder, builderProps)
+  buttons(builder).find(node => /keep/i.test(text(node)))?.props.onClick()
+  builder = draw(renderBuilder, builderProps)
+  all(builder).find(node => node.type === 'textarea')?.props.onChange({ target: { value: 'Make a small team' } })
+  builder = draw(renderBuilder, builderProps)
+  buttons(builder).find(node => node.props['data-main'] === 'true' || node.props['aria-pressed'] === true)?.props.onClick()
+  await settle()
+  const builderStart = builderCalls.find(call => call.options?.method === 'POST' && /\/crew\/api\/builder\/start\?/.test(call.url))
+  const builderStartBody = builderStart ? JSON.parse(builderStart.options.body) : {}
+  check('T-168 builder/start sends the chosen cli as well as model and first words', builderStartBody.cli === 'hive-tool' && builderStartBody.model === 'hive-model' && builderStartBody.first === 'Make a small team', JSON.stringify(builderCalls))
+  page.setPrefs({ mode: 'simple', hints: { setup: false } })
+  check('T-168 the simple screen is called New collective', page.screenName('builder') === 'New collective', page.screenName('builder'))
+  page.setPrefs({ mode: 'full', hints: { setup: false } })
+  check('T-168 the full screen is called Queen', page.screenName('builder') === 'Queen', page.screenName('builder'))
+
+  const conversation = { cli: 'server-tool', model: 'server-model', messages: [{ role: 'assistant', text: 'Here is the plan.' }], busy: false }
+  const conversationProps = { state: { ...builderState, builder: conversation }, refresh: () => {}, change: () => {} }
+  let conversationTree = draw(mount(page.BuilderTab), conversationProps)
+  check('T-168 builder view shows the cli and model returned by the server', text(conversationTree).includes('server-tool') && text(conversationTree).includes('server-model'), text(conversationTree))
+  check('T-168 the existing collective builder is presented only under Queen\'s name', /Queen/.test(text(conversationTree)) && !/Collective Builder|second assistant/i.test(text(conversationTree)), text(conversationTree))
+  const renderConversation = mount(page.BuilderTab)
+  conversationTree = draw(renderConversation, conversationProps)
+  all(conversationTree).find(node => node.type === 'textarea')?.props.onChange({ target: { value: 'Please add a tester' } })
+  conversationTree = draw(renderConversation, conversationProps)
+  builderCalls.length = 0
+  buttons(conversationTree).find(node => node.props['data-main'] === 'true' || node.props['aria-pressed'] === true)?.props.onClick()
+  await settle()
+  check('T-168 Queen collective chat retains replies', builderCalls.length === 1 && /\/crew\/api\/builder\/message\?/.test(builderCalls[0].url) && JSON.parse(builderCalls[0].options.body).text === 'Please add a tester', JSON.stringify(builderCalls))
+  builderCalls.length = 0
+  buttons(conversationTree).find(node => /Start over/.test(text(node)))?.props.onClick()
+  await settle()
+  check('T-168 Queen collective chat retains starting over', builderCalls.length === 1 && /\/crew\/api\/builder\?/.test(builderCalls[0].url) && builderCalls[0].options.method === 'DELETE', JSON.stringify(builderCalls))
+
+  const plan = {
+    name: 'A small team', agents: [{ name: 'Leader', role: 'Leads', reportsTo: '', runsOn: 'chosen-tool', model: 'chosen-model' }],
+    goals: [{ title: 'A goal' }], projects: [{ name: 'A project' }], routines: [{ title: 'A routine', assignee: 'Leader', minutes: 60 }], firstTasks: [{ title: 'A first task', assignee: 'Leader' }],
+  }
+  const planProps = { state: { ...builderState, builder: { ...conversation, plan } }, refresh: () => {}, change: () => {} }, renderPlan = mount(page.BuilderTab)
+  let planTree = draw(renderPlan, planProps)
+  check('T-168 Queen collective plan keeps agents, goals, projects, routines and first tasks', ['Leader', 'A goal', 'A project', 'A routine', 'A first task'].every(words => text(planTree).includes(words)), text(planTree))
+  all(planTree).find(node => node.type === 'input' && node.props.type === 'checkbox')?.props.onChange({ target: { checked: true } })
+  planTree = draw(renderPlan, planProps)
+  builderCalls.length = 0
+  buttonBy(planTree, 'Create this collective')?.props.onClick()
+  await settle()
+  check('T-168 Queen collective plan retains explicit first-task creation', builderCalls.length === 1 && /\/crew\/api\/builder\/create\?/.test(builderCalls[0].url) && JSON.parse(builderCalls[0].options.body).startTasks === true, JSON.stringify(builderCalls))
+
+  // Even if bad server data puts Queen in a team list, no Org node, map node, assignee option or spoken fallback may treat her as an agent.
+  const queen = { name: 'Queen', role: 'Runs the whole hive', cli: 'dsh', running: [] }
+  const manager = { name: 'Manager', role: 'Leads', cli: 'dsh', running: [] }
+  const tester = { name: 'Tester', role: 'Checks', reportsTo: 'Manager', cli: 'dsh', running: [] }
+  const team = [queen, manager, tester]
+  const queenState = {
+    company: 'main', companies: [{ id: 'main', name: 'Main' }], agents: team, team, tasks: [], approvals: [], workers: [], sessions: [],
+    projects: [{ id: 'P-own', name: 'Own copies', cwd: '/project', isolate: true }], goals: [], routines: [], rules: [], statuses: ['todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'], runners: [], clis: ['dsh'],
+    dsh: { models: [] }, modelBook: { models: [], uses: [] }, settings: {}, now: '2026-12-08T09:00:00.000Z', voice: { installed: false },
+  }
+  page.setPrefs({ mode: 'full', hints: { setup: false } })
+  const morningHome = mount(page.Home)({ state: { ...queenState, queen: { settings: { cli: 'chosen-tool', model: 'chosen-model' }, morning: [newer, older] } }, go: () => {}, actions: { run: () => {} }, refresh: () => {}, change: () => {} })
+  const homeNodes = all(morningHome)
+  const morningAt = homeNodes.findIndex(node => typeof node.type === 'function' && /^(?:QueenMorning|MorningList)$/.test(node.type.name)), helloAt = homeNodes.findIndex(node => node.props?.className === 'crew-hello')
+  check('T-168 a non-empty morning list is the first thing on Home', morningAt >= 0 && helloAt >= 0 && morningAt < helloAt, `Morning list at ${morningAt}, Home greeting at ${helloAt}`)
+  check('T-168 the chain-of-command chooser data leaves Queen out', page.inRank(team).every(({ member }) => member.name !== 'Queen'), JSON.stringify(page.inRank(team).map(({ member }) => member.name)))
+  const org = mount(page.OrgTab)({ state: queenState, nav: {}, go: () => {}, refresh: () => {} })
+  check('T-168 Org has no Queen agent node', !all(org).some(node => node.type === 'button' && /Queen/.test(text(node))), text(org))
+  const live = mount(page.LiveTab)({ state: queenState, go: () => {} })
+  check('T-168 the team map has no Queen agent node', !/Queen/.test(text(live)), text(live))
+
+  const newTask = mount(page.NewTask)({ state: queenState, go: () => {} })
+  check('T-168 New task Give it to has no Queen assignee', options(newTask).every(node => node.props.value !== 'Queen' && !/Queen/.test(text(node))), JSON.stringify(options(newTask).map(node => [node.props.value, text(node)])))
+  const renderAttempts = mount(page.NewTask), attemptProps = { state: queenState, go: () => {}, presetFor: 'P-own' }
+  let attempts = renderAttempts(attemptProps)
+  all(attempts).filter(node => node.type === 'input' && node.props.type === 'radio')[1]?.props.onChange()
+  attempts = renderAttempts(attemptProps)
+  check('T-168 several-agent project work is never offered to Queen', !all(attempts).some(node => node.type === 'label' && /Queen/.test(text(node))), text(attempts))
+  const command = mount(page.CommandBar)({ state: queenState, actions: { run: () => {} }, big: true, focusRef: { current: null }, micRef: { current: null } })
+  check('T-168 Home Give it to has no Queen assignee', options(command).every(node => node.props.value !== 'Queen' && !/Queen/.test(text(node))), JSON.stringify(options(command).map(node => [node.props.value, text(node)])))
+  const agent = mount(page.AgentPanel)({ name: 'Manager', state: queenState, go: () => {}, refresh: () => {} })
+  check('T-168 an agent cannot report to Queen', options(agent).every(node => node.props.value !== 'Queen' && !/Queen/.test(text(node))), JSON.stringify(options(agent).map(node => [node.props.value, text(node)])))
+
+  const nowProps = { task: { id: 'T-1', title: 'Check the report', status: 'todo', subtasks: [] }, state: queenState, patch: () => {}, accept: () => {}, stop: () => {}, toReply: () => {}, done: () => {} }
+  const renderNow = mount(page.WhatNow)
+  let now = renderNow(nowProps)
+  buttonBy(now, 'Give it to…')?.props.onClick()
+  now = renderNow(nowProps)
+  check('T-168 What now Give it to has no Queen assignee', options(now).every(node => node.props.value !== 'Queen' && !/Queen/.test(text(node))), JSON.stringify(options(now).map(node => [node.props.value, text(node)])))
+  const fallback = page.interpret('write me a poem about cubes', queenState)
+  check('T-168 ordinary words are never assigned to Queen', fallback?.kind !== 'task' || fallback.assignee !== 'Queen', JSON.stringify(fallback))
+  const named = page.interpret('tell Queen to merge T-1', queenState)
+  check('T-168 an order addressed to Queen never becomes a project task', named?.kind !== 'task', JSON.stringify(named))
+
+  // Public Page behavior: the documented fresh-hive flag leaves Queen setup as the only action available.
+  {
+    let freshPage, freshActive
+    const freshState = { ...queenState, queen: { setupRequired: true, settings: { cli: '', model: '', instructions: '' } } }
+    globalThis.fetch = async () => ({ ok: true, json: async () => freshState })
+    const realTimeout = globalThis.setTimeout
+    globalThis.setTimeout = (fn, ms, ...rest) => ms === 1500 ? 0 : realTimeout(fn, ms, ...rest)
+    globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { freshPage = factory(() => ({ Fragment: 'fragment',
+      createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+      useState: start => { const at = freshActive.at++, hooks = freshActive.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+      useRef: start => { const at = freshActive.at++; if (!(at in freshActive.hooks)) freshActive.hooks[at] = { current: start }; return freshActive.hooks[at] },
+      useEffect: fn => { const at = freshActive.at++; if (!(at in freshActive.hooks)) { freshActive.hooks[at] = true; fn() } }, useMemo: make => make() })) } }
+    new Function(source)()
+    const hooks = [], render = () => { freshActive = { hooks, at: 0 }; return freshPage.Page({}) }
+    render()
+    await new Promise(resolve => realTimeout(resolve, 10))
+    const tree = render(), nodes = all(tree)
+    const setup = nodes.some(node => typeof node.type === 'function' && /Queen(?:Setup|Onboarding)/.test(node.type.name))
+    const ordinaryUnits = [freshPage.Home, freshPage.CompanyPicker, freshPage.CommandBar, freshPage.OrgTab, freshPage.TasksTab, freshPage.NewTask].filter(Boolean)
+    const ordinary = nodes.filter(node => ordinaryUnits.includes(node.type)).map(node => node.type.name)
+    const otherActions = buttons(tree).map(text).filter(words => ['Settings', 'Help', 'Delete collective', 'Build a collective'].includes(words))
+    check('T-168 fresh-hive setupRequired shows Queen setup and no other page action', setup && ordinary.length === 0 && otherActions.length === 0, JSON.stringify({ setup, ordinary, otherActions }))
+    globalThis.setTimeout = realTimeout
+  }
+}
+
+// ==== T-231: every Queen morning waiting item is clear and opens in its own collective. ====
+{
+  let page, active
+  const calls = [], confirmations = []
+  globalThis.fetch = async (url, options) => { calls.push({ url, options }); return { ok: true, json: async () => ({}) } }
+  globalThis.window.confirm = words => { confirmations.push(words); return true }
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(active.hooks[at]) : value }] },
+    useRef: start => ({ current: start }), useEffect() {}, useMemo: make => make() })) } }
+  new Function(readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8'))()
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const buttons = tree => all(tree).filter(node => node.type === 'button')
+  const buttonBy = (tree, words) => buttons(tree).find(node => text(node) === words)
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; return Component(props) } }
+  const settle = () => new Promise(resolve => setTimeout(resolve, 10))
+  const longReport = 'The disk needs your attention before the backup can carry on. '.repeat(12)
+  const action = { id: 'Q-action', at: '2026-12-08T08:00:00.000Z', what: 'Accepted the weekly report.', taskId: 'T-2', collective: { id: 'main', name: 'Main' }, why: 'It was a routine report.', undo: 'Open T-2 and send it back.', asked: 'Routine report.', answered: 'I accepted it.' }
+  const design = { id: 'Q-design', at: '2026-12-08T09:00:00.000Z', waiting: true, what: 'T-41 is ready for you to check.', taskId: 'T-41', taskTitle: 'Design the morning page', collective: { id: 'design-lab', name: 'Design Lab' }, why: 'Only you can check it.', undo: 'Open T-41 and check it.', asked: '# Backup report\n**The backup stopped.**\n- Check the disk.\n[Open the notes](https://example.test/notes)' }
+  const main = { id: 'Q-main', at: '2026-12-08T08:30:00.000Z', waiting: true, what: 'T-41 is stuck.', taskId: 'T-41', taskTitle: 'Check the backup disk', collective: { id: 'main', name: 'Main' }, why: 'It needs your answer.', undo: 'Open T-41 and reply.', asked: longReport }
+  const gone = [], changed = []
+  let refreshed = 0
+  const render = mount(page.QueenMorning)
+  const props = { queen: { morning: [action, design, main] }, company: 'main', go: to => gone.push(to), change: id => changed.push(id), refresh: () => { refreshed++ } }
+  let tree = render(props)
+  let items = all(tree).filter(node => node.type === 'li')
+  const words = text(tree)
+  const waitingHead = words.indexOf('Waiting for you'), didHead = words.indexOf('What the Queen did')
+  check('T-231 Waiting for you is its own first section, then What the Queen did', waitingHead >= 0 && didHead > waitingHead && text(items[0]).includes('Design the morning page') && text(items[2]).includes('Accepted the weekly report.'), words)
+  check('T-231 waiting headings lead with real titles and name their collective while Main is open', all(items[0]).some(node => node.type === 'h4' && text(node).startsWith('Design the morning page — in Design Lab')) && all(items[1]).some(node => node.type === 'h4' && text(node).startsWith('Check the backup disk — in Main')), words)
+  check('T-231 the task number follows the title with the exact collective context', text(items[0]).indexOf('Design the morning page') < text(items[0]).indexOf('Task: T-41') && text(items[0]).includes('Collective: Design Lab · Task: T-41') && !all(items[0]).find(node => node.type === 'h4').children[0].startsWith('T-41'), text(items[0]))
+  check('T-231 every waiting item has an Open task-number button and completed entries do not', buttonBy(items[0], 'Open T-41') && buttonBy(items[1], 'Open T-41') && !buttons(items[2]).some(node => /^Open /.test(text(node))), JSON.stringify(items.map(item => buttons(item).map(text))))
+  check('T-231 the collision fixture has T-41 in both Main and Design Lab', design.taskId === main.taskId && design.collective.id !== main.collective.id && props.company === main.collective.id, JSON.stringify({ design, main, company: props.company }))
+
+  buttonBy(items[0], 'Open T-41').props.onClick()
+  check('T-231 Design Lab T-41 wins over same-numbered Main T-41 by switching collective before opening', JSON.stringify(changed) === JSON.stringify(['design-lab']) && JSON.stringify(gone) === JSON.stringify([{ tab: 'tasks', task: 'T-41' }]), JSON.stringify({ changed, gone }))
+  buttonBy(items[1], 'Open T-41').props.onClick()
+  check('T-231 same-collective Main T-41 opens without another switch', JSON.stringify(changed) === JSON.stringify(['design-lab']) && JSON.stringify(gone.at(-1)) === JSON.stringify({ tab: 'tasks', task: 'T-41' }), JSON.stringify({ changed, gone }))
+
+  check('T-239 a mixed list introduces waiting and completed work without the old actions-only sentence', words.includes('What needs you and what the Queen did. Newest first in each section.') && !words.includes('What she did, newest first.'), words)
+  check('T-231 a mixed list keeps the reviewed Clear wording and explains that waiting items stay', buttonBy(tree, 'Clear Queen’s action list') && words.includes('Clear removes only What the Queen did. Waiting for you items stay until you deal with them.'), words)
+  check('T-231 completed entries keep their answer, reason and undo words', ['Queen answered: I accepted it.', 'Why: It was a routine report.', 'How to undo: Open T-2 and send it back.'].every(part => text(items[2]).includes(part)), text(items[2]))
+  check('T-231 waiting entries say What to do rather than How to undo', items.slice(0, 2).every(item => text(item).includes('What to do:') && !text(item).includes('How to undo:')), words)
+  check('T-231 a short Asked report stays whole with no expansion button', text(items[2]).includes('Asked: Routine report.') && !buttonBy(items[2], 'Show all'), text(items[2]))
+
+  const designWords = text(items[0])
+  check('T-231 a long Asked report shows its first two plain-text lines', designWords.includes('Asked: Backup report\nThe backup stopped.') && !designWords.includes('Check the disk.') && !/[#*`\[]/.test(designWords), designWords)
+  check('T-231 each shortened report has a distinct accessible Show all name and state', buttonBy(items[0], 'Show all')?.props['aria-label'] === 'Show all for Design the morning page' && buttonBy(items[1], 'Show all')?.props['aria-label'] === 'Show all for Check the backup disk' && buttonBy(items[0], 'Show all')?.props['aria-expanded'] === false && Boolean(buttonBy(items[0], 'Show all')?.props['aria-controls']), JSON.stringify(items.slice(0, 2).map(item => buttonBy(item, 'Show all')?.props)))
+  buttonBy(items[0], 'Show all').props.onClick()
+  tree = render(props); items = all(tree).filter(node => node.type === 'li')
+  check('T-231 Show all reveals the whole report and Show less keeps its distinct accessible name', text(items[0]).includes('Check the disk.') && text(items[0]).includes('Open the notes (https://example.test/notes)') && !/[#*`\[]/.test(text(items[0])) && buttonBy(items[0], 'Show less')?.props['aria-label'] === 'Show less for Design the morning page', text(items[0]))
+  buttonBy(items[0], 'Show less').props.onClick()
+  tree = render(props); items = all(tree).filter(node => node.type === 'li')
+  check('T-231 Show less returns to the two-line report', !text(items[0]).includes('Check the disk.') && buttonBy(items[0], 'Show all'), text(items[0]))
+  check('T-231 a long one-line Asked report is also shortened', text(items[1]).includes('…') && !text(items[1]).includes(longReport) && buttonBy(items[1], 'Show all'), text(items[1]))
+
+  calls.length = 0
+  buttonBy(tree, 'Clear Queen’s action list').props.onClick()
+  await settle()
+  tree = render(props)
+  check('T-231 Clear uses the exact confirmation and success words', JSON.stringify(confirmations) === JSON.stringify(['Clear the Queen’s action list? Waiting items and tasks stay. The removed notes cannot be brought back.']) && text(tree).includes('Queen’s action list cleared.'), JSON.stringify({ confirmations, words: text(tree) }))
+  check('T-231 Clear on a mixed list still sends the existing request and refreshes', calls.length === 1 && /\/crew\/api\/queen\/morning\/clear\?/.test(calls[0].url) && calls[0].options.method === 'POST' && refreshed === 1, JSON.stringify({ calls, refreshed }))
+
+  const onlyWaiting = mount(page.QueenMorning)({ queen: { morning: [design] }, company: 'main', go: () => {}, change: () => {}, refresh: () => {} })
+  check('T-231 Clear is hidden when the list contains only waiting items', !buttonBy(onlyWaiting, 'Clear Queen’s action list') && !text(onlyWaiting).includes('What the Queen did') && buttonBy(onlyWaiting, 'Open T-41'), text(onlyWaiting))
+  const noTask = mount(page.QueenMorning)({ queen: { morning: [{ ...design, id: 'Q-no-task', taskId: undefined }] }, company: 'main', go: () => {}, change: () => {}, refresh: () => {} })
+  check('T-231 no Open button is shown when a waiting item has no task number', !buttons(noTask).some(node => /^Open /.test(text(node))) && text(noTask).includes('What to do:'), text(noTask))
+}
+
+// ==== T-139: voice upload and Listen use the page's plain no-answer words. ====
+{
+  let page, active
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = { current: start }; return hooks[at] },
+    useEffect() {}, useMemo: make => make() })) } }
+  const source = readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
+    .replace('let voiceInfo = { installed: false }', 'let voiceInfo = { installed: false }\n  const setVoiceInfo = value => { voiceInfo = value }')
+    .replace('return { inRank, apply, inject, interpret,', 'return { Mic, Listen, setVoiceInfo, inRank, apply, inject, interpret,')
+  new Function(source)()
+  page.setVoiceInfo({ installed: true, speech: { installed: true, voices: [] } })
+  page.setPrefs({ listen: true, speak: false })
+  delete globalThis.window.speechSynthesis
+
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; return Component(props) } }
+  const settle = () => new Promise(resolve => setTimeout(resolve, 10))
+  const NO_ANSWER = 'The page got no answer. Check that The Collective is still running, then try again.'
+  const emptyFailure = () => ({ ok: false, status: 500, json: async () => ({}) })
+
+  class Recorder {
+    constructor() { this.mimeType = 'audio/webm'; this.state = 'inactive'; Recorder.last = this }
+    start() { this.state = 'recording' }
+    stop() { this.state = 'inactive'; this.ondataavailable({ data: new Blob(['voice']) }); this.onstop() }
+  }
+  class AudioContext {
+    createAnalyser() { return { fftSize: 0, getFloatTimeDomainData: values => values.fill(1) } }
+    createMediaStreamSource() { return { connect() {} } }
+    async decodeAudioData() { return { duration: 0.001 } }
+    async close() {}
+  }
+  class OfflineAudioContext {
+    constructor() { this.destination = {} }
+    createBufferSource() { return { connect() {}, start() {} } }
+    async startRendering() { return { getChannelData: () => new Float32Array([0.1]) } }
+  }
+  globalThis.MediaRecorder = globalThis.window.MediaRecorder = Recorder
+  globalThis.AudioContext = globalThis.window.AudioContext = AudioContext
+  globalThis.OfflineAudioContext = OfflineAudioContext
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) } } })
+
+  const voiceNote = async reply => {
+    const calls = []
+    globalThis.fetch = async (url, options) => { calls.push({ url, options }); return reply() }
+    const control = { current: null }, render = mount(page.Mic), props = { onText() {}, micRef: control }
+    render(props)
+    control.current.toggle()
+    await settle()
+    Recorder.last.stop()
+    await settle()
+    return { words: text(render(props)), call: calls[0] }
+  }
+  const offlineVoice = await voiceNote(() => { throw new TypeError('Failed to fetch') })
+  check('T-139 voice upload: a failed request shows only the plain no-answer words', offlineVoice.words === NO_ANSWER && offlineVoice.call?.url === '/crew/api/voice', JSON.stringify(offlineVoice))
+  const bareVoice = await voiceNote(emptyFailure)
+  check('T-139 voice upload: an empty error response shows no status code', bareVoice.words === NO_ANSWER, JSON.stringify(bareVoice))
+  const voiceServerWords = 'The voice service is busy. Try again.'
+  const serverVoice = await voiceNote(() => ({ ok: false, status: 500, json: async () => ({ error: voiceServerWords }) }))
+  check('T-139 voice upload: the server\'s own error words are kept', serverVoice.words === voiceServerWords, JSON.stringify(serverVoice))
+
+  const listenNote = async reply => {
+    const calls = []
+    globalThis.fetch = async (url, options) => { calls.push({ url, options }); return reply() }
+    const render = mount(page.Listen), props = { text: 'The work is finished.' }
+    const tree = render(props)
+    all(tree).find(node => node.type === 'button').props.onClick()
+    await settle()
+    return { words: text(render(props)), call: calls[0] }
+  }
+  const offlineListen = await listenNote(() => { throw new TypeError('Failed to fetch') })
+  check('T-139 Listen: a failed request shows the plain no-answer words', offlineListen.words.includes(NO_ANSWER) && !offlineListen.words.includes('Failed to fetch') && offlineListen.call?.url === '/crew/api/speak?c=main', JSON.stringify(offlineListen))
+  const bareListen = await listenNote(emptyFailure)
+  check('T-139 Listen: an empty error response shows no status code', bareListen.words.includes(NO_ANSWER) && !/Request failed|500/.test(bareListen.words), JSON.stringify(bareListen))
+  const listenServerWords = 'The speaker is busy. Try again.'
+  const serverListen = await listenNote(() => ({ ok: false, status: 500, json: async () => ({ error: listenServerWords }) }))
+  check('T-139 Listen: the server\'s own error words are kept', serverListen.words.includes(listenServerWords) && !serverListen.words.includes(NO_ANSWER), JSON.stringify(serverListen))
+}
+
+// The Layout choice (Today / Improved): saved like the look, off unless turned on, and with it off the page is drawn as before.
+{
+  const source = readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
+  let page, active
+  const load = () => {
+    globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+      createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+      useState: start => { const at = active.at++; if (!(at in active.hooks)) active.hooks[at] = typeof start === 'function' ? start() : start; return [active.hooks[at], value => { active.hooks[at] = typeof value === 'function' ? value(active.hooks[at]) : value }] },
+      useRef: start => { const at = active.at++; if (!(at in active.hooks)) active.hooks[at] = { current: start }; return active.hooks[at] },
+      useEffect() {}, useMemo: make => make() })) } }
+    new Function(source)()
+    return page
+  }
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; return Component(props) } }
+  const PREFS = 'dsh-crew-prefs'
+  const before = store.get(PREFS)
+
+  // Today is what you get when nothing was ever chosen, and when what was saved has no layout in it (saved before the choice existed)
+  store.delete(PREFS)
+  check('Layout: Today when nothing was ever saved', load().improved() === false)
+  store.set(PREFS, JSON.stringify({ mode: 'full', look: 'paper', motion: true }))
+  check('Layout: Today when the saved choices have no layout', load().improved() === false)
+  // the choice is saved, and read back by a page that opens later
+  page.setPrefs({ layout: 'next' })
+  check('Layout: Improved is saved beside the look', JSON.parse(store.get(PREFS)).layout === 'next' && JSON.parse(store.get(PREFS)).look === 'paper', store.get(PREFS))
+  check('Layout: Improved counts at once', page.improved() === true)
+  check('Layout: Improved is read back when the page opens again', load().improved() === true)
+  page.setPrefs({ layout: '' })
+  check('Layout: Today is saved again', JSON.parse(store.get(PREFS)).layout === '' && page.improved() === false && load().improved() === false, store.get(PREFS))
+  store.set(PREFS, JSON.stringify({ layout: 'something else' }))
+  check('Layout: anything that is not Improved is Today', load().improved() === false)
+
+  // the marker on the page's frame: none at all with Today, data-layout="next" with Improved, in every look
+  store.set(PREFS, JSON.stringify({ mode: 'simple' }))
+  load()
+  const frameOf = () => mount(page.Page)({ ctx: {} })
+  const looks = ['ice', 'borg', 'amber', 'alert', 'neon', 'midnight', 'paper', 'contrast', 'plain']
+  const marks = layout => looks.map(look => { page.setPrefs({ look, layout }); const frame = frameOf(); return frame.props['data-look'] === look && frame.props.className === 'crew' ? frame.props['data-layout'] : 'not the frame' })
+  check('Layout: with Today the frame has no data-layout, in all nine looks', marks('').every(mark => mark === undefined), JSON.stringify(marks('')))
+  check('Layout: with Improved the frame has data-layout="next", in all nine looks', marks('next').every(mark => mark === 'next'), JSON.stringify(marks('next')))
+  page.setPrefs({ look: 'ice', layout: '' })
+  check('Layout: Today adds no class to the frame', frameOf().props.className === 'crew')
+
+  // Home's order follows the choice
+  const lead = { name: 'Lead', paused: false, running: [], cli: 'dsh' }
+  const homeState = { company: 'main', companies: [{ id: 'main', name: 'Main' }], agents: [lead], team: [lead], workers: [], now: '2026-12-07T14:00:00.000Z', runners: [], dsh: { models: [] }, modelBook: { models: [{ cli: 'dsh', model: '' }], uses: [] },
+    tasks: [{ id: 'T-1', title: 'Count the chairs', status: 'in_review', assignee: 'Lead', updatedAt: '2026-12-07T13:00:00.000Z' }], approvals: [{ id: 'A-1', by: 'Lead', status: 'pending', text: 'Wooden or metal?' }] }
+  const quietState = { ...homeState, tasks: [], approvals: [] }
+  const homeProps = state => ({ state, go: () => {}, actions: { run: () => {} }, refresh: () => {}, change: () => {} })
+  const partOf = node => node.props.className === 'crew-hello' ? 'hello' : all(node).some(inner => inner.type === page.CommandBar) ? 'order box'
+    : text(node).startsWith('Needs you') ? 'needs you' : text(node).startsWith('Working now') ? 'working' : text(node).includes('Set up or check my tools') ? 'tools' : 'other'
+  const orderOf = (state, layout) => { page.setPrefs({ mode: 'simple', layout, hints: { setup: false } }); const home = mount(page.Home)(homeProps(state)); return home.children.filter(Boolean).find(part => Array.isArray(part.children) && part.children.some(inner => inner?.props?.className === 'crew-hello')).children.filter(Boolean).map(partOf).filter(part => part !== 'other').join(' > ') }
+  check('Layout: Today keeps Home in the order it has always had', orderOf(homeState, '') === 'hello > tools > order box > needs you > working', orderOf(homeState, ''))
+  check('Layout: Today keeps that order when nothing needs you', orderOf(quietState, '') === 'hello > tools > order box > needs you > working', orderOf(quietState, ''))
+  check('Layout: Improved puts Needs you first on Home, the order box under it and the tools last', orderOf(homeState, 'next') === 'needs you > hello > order box > working > tools', orderOf(homeState, 'next'))
+  check('Layout: Improved leaves Needs you under the order box while nothing needs you', orderOf(quietState, 'next') === 'hello > order box > needs you > working > tools', orderOf(quietState, 'next'))
+  const cards = layout => { page.setPrefs({ layout }); const home = mount(page.Home)(homeProps(homeState)); return all(home).filter(node => typeof node.type === 'function' && ['Ask', 'ReviewCard'].includes(node.type.name)).length }
+  check('Layout: the same cards are under Needs you either way', cards('') === 2 && cards('next') === 2)
+
+  // the Needs you screen: its own class for styling with Improved only
+  const inboxClass = layout => { page.setPrefs({ layout }); return mount(page.Inbox)({ state: homeState, go: () => {} }).props.className }
+  check('Layout: the Needs you screen has its own class with Improved only', inboxClass('') === 'crew-scroll' && inboxClass('next') === 'crew-scroll crew-inbox', `${inboxClass('')} | ${inboxClass('next')}`)
+
+  // the What now box says what it is with Improved only, and a card has one main button
+  const nowTask = { id: 'T-1', title: 'Count the chairs', status: 'in_review', assignee: 'Lead' }
+  const nowWords = layout => { page.setPrefs({ layout }); return text(mount(page.WhatNow)({ task: nowTask, state: { team: [lead] }, patch: () => {}, accept: () => {}, stop: () => {}, toReply: () => {} })) }
+  check('Layout: the What now box carries its heading with Improved only', !nowWords('').includes('What now') && nowWords('next').startsWith('What now'), `${nowWords('')} | ${nowWords('next')}`)
+  const failedTask = { id: 'T-2', title: 'Print the list', status: 'blocked', failed: true, assignee: 'Lead', updatedAt: '2026-12-07T13:00:00.000Z', note: { text: 'run failed' } }
+  const mainOnCard = layout => {
+    page.setPrefs({ layout })
+    const card = mount(page.ReviewCard)({ task: failedTask, state: homeState, go: () => {}, refresh: () => {} })
+    return all(card).filter(node => typeof node.type === 'function').map(node => node.type === page.TryAgain ? 'Try again' : node.props.main === false ? '' : 'Send').filter(Boolean).join(' + ')
+  }
+  check('Layout: a stuck card has two main buttons today and one (Try again) with Improved', mainOnCard('') === 'Try again + Send' && mainOnCard('next') === 'Try again', `${mainOnCard('')} | ${mainOnCard('next')}`)
+
+  // the Team map: a mark for each state with Improved only; where the squares sit does not change
+  const worker = { id: 'w1', status: 'running', member: 'Busy', startedAt: '2026-12-07T13:59:00.000Z' }
+  const crewOf = [{ name: 'Top', cli: 'dsh', running: [], paused: false }, { name: 'Busy', reportsTo: 'Top', cli: 'dsh', running: [worker], paused: false }, { name: 'Held', reportsTo: 'Top', cli: 'dsh', running: [], paused: true },
+    { name: 'Lost', reportsTo: 'Top', cli: 'dsh', running: [], paused: false }, { name: 'Loose', reportsTo: 'Top', cli: '', running: [], paused: false }]
+  const mapState = { ...quietState, agents: crewOf, workers: [worker], tasks: [{ id: 'T-9', title: 'Find the key', status: 'blocked', assignee: 'Lost' }] }
+  const mapOf = layout => { page.setPrefs({ layout }); const map = mount(page.LiveTab)({ state: mapState, go: () => {}, mini: true }); const called = agent => text(all(agent).find(node => node.type === 'title')).split(' · ')[0]; const order = mapState.agents.map(agent => agent.name); return all(map).filter(node => node.type === 'g' && node.props.className === 'agent').sort((left, right) => order.indexOf(called(left)) - order.indexOf(called(right))) } // in the team's order: the New layout draws working agents last, so their words lie on top
+  const markOf = agent => { const inner = all(agent); const mark = inner.find(node => /^mark/.test(node.props.className ?? '')); const core = inner.find(node => node.props.className === 'core'); return mark ? (mark.props.d ?? mark.props.className) : `core ${core.props.width}` }
+  const today = mapOf(''), next = mapOf('next')
+  check('Layout: today every agent on the map has the one small square and no mark', today.map(markOf).join(' | ') === 'core 12 | core 12 | core 12 | core 12 | core 12', today.map(markOf).join(' | '))
+  check('Layout: Improved marks working (lit square), paused (two bars), stuck (cross) and not linked (slash)', next.map(markOf).join(' | ') === 'core 12 | core 16 | mark bars | M-9-9L9 9M9-9L-9 9 | M-10 10L10-10', next.map(markOf).join(' | '))
+  check('Layout: the squares sit in the same places either way', today.map(agent => agent.props.transform).join(' ') === next.map(agent => agent.props.transform).join(' ') && today.length === 5)
+  check('Layout: the name on the map has its own class with Improved only', today.every(agent => !all(agent).some(node => node.props.className === 'name' || node.props.className === 'words')) && next.every(agent => all(agent).filter(node => node.props.className === 'name').length === 1 && all(agent).filter(node => node.props.className === 'words').length === 1))
+  const wordsOn = agent => all(agent).filter(node => node.type === 'text' || node.type === 'title').map(text).sort().join(' / ')
+  check('Layout: the same words are on the map either way', today.map(wordsOn).join('|') === next.map(wordsOn).join('|'), `${today.map(wordsOn).join('|')}\n${next.map(wordsOn).join('|')}`)
+
+  // the styles: one marked block, after the phone rule and before the two "stay still" rules, and every rule in it is for Improved only
+  const css = /const CSS = `([\s\S]*?)\n`/.exec(source)[1]
+  const begin = css.indexOf('/* ---- Layout: Improved (begin)'), endMark = '/* ---- Layout: Improved (end) */', end = css.indexOf(endMark)
+  check('Layout: the styles have one marked block', begin > 0 && end > begin && css.indexOf('/* ---- Layout: Improved (begin)', begin + 1) === -1 && css.indexOf(endMark, end + 1) === -1)
+  const after = css.slice(end + endMark.length).trim().split('\n')
+  check('Layout: the two "stay still" rules are still the last rules of the page', after.length === 2 && after[0].startsWith(".crew[data-still='true'] *") && after[1].startsWith('@media (prefers-reduced-motion: reduce)') && after.every(line => line.includes('animation: none !important')), after.join('\n'))
+  check('Layout: the marked block comes after the phone rule', css.lastIndexOf('@container (max-width: 520px)', begin) > 0 && css.slice(0, begin).trimEnd().endsWith('}'))
+  // every rule, also inside @media / @container / @supports, must start with the marker; @keyframes are left alone
+  const rulesOf = (block, found = []) => {
+    let at = 0
+    while (at < block.length) {
+      const open = block.indexOf('{', at)
+      if (open === -1) break
+      let depth = 1, close = open + 1
+      while (close < block.length && depth) { if (block[close] === '{') depth++; else if (block[close] === '}') depth--; close++ }
+      const head = block.slice(at, open).trim(), body = block.slice(open + 1, close - 1)
+      if (/^@(-webkit-)?keyframes\b/.test(head)) { /* movement steps have no selector of the page's in them */ }
+      else if (head.startsWith('@')) rulesOf(body, found)
+      else found.push(...head.split(',').map(one => one.trim()))
+      at = close
+    }
+    return found
+  }
+  const selectors = rulesOf(css.slice(begin, end).replace(/\/\*[\s\S]*?\*\//g, ''))
+  const stray = selectors.filter(one => !one.startsWith(".crew[data-layout='next']"))
+  check('Layout: every rule in the marked block starts with .crew[data-layout=\'next\']', selectors.length > 0 && stray.length === 0, stray.join(' ; '))
+  check('Layout: the rule check itself sees rules inside @container and skips @keyframes', rulesOf("@container (max-width: 520px) { .a, .b { x: 1; } @media print { .c { y: 2; } } } @keyframes k { from { o: 0; } to { o: 1; } } .d { z: 3; }").join(' ') === '.a .b .c .d')
+  check('Layout: no rule outside the marked block speaks of the layout', !(css.slice(0, begin) + css.slice(end)).replace(/\/\*[\s\S]*?\*\//g, '').includes('data-layout'))
+
+  // round two's styling, all under the marker: readable sizes, the machine-only parts, the phone, and the parts round two never saw
+  const marked = css.slice(begin, end).replace(/\/\*[\s\S]*?\*\//g, ''), NEXT = ".crew[data-layout='next']", TECH = `${NEXT}[data-deco='tech']`
+  const small = [...marked.matchAll(/font-size:\s*([\d.]+)px/g)].map(found => Number(found[1])).filter(size => size < 12)
+  check('Layout: Improved sets no text under 12px', small.length === 0 && marked.includes('--fs-small: 12px'), small.join(' '))
+  check('Layout: Improved writes colours by hand only where a look gets its own values', marked.split('\n').filter(line => /#[0-9a-f]{3,8}\b|rgba?\(/i.test(line)).every(line => line.startsWith(`${NEXT}[data-look='`)))
+  check('Layout: Improved gives the five machine looks their own brighter lines and quiet text', ['borg', 'amber', 'ice', 'alert', 'neon'].every(look => new RegExp(`^${NEXT.replace(/[.[\]]/g, '\\$&')}\\[data-look='${look}'\\] \\{ --line: `, 'm').test(marked)))
+  const glows = [...marked.matchAll(/([^{}]+)\{([^{}]*var\(--glow(?:-soft|-warn|-text)?\)[^{}]*)\}/g)].flatMap(found => found[1].split(',').map(one => one.trim())).filter(one => !one.startsWith(TECH))
+  check('Layout: with Improved only the machine looks glow', glows.length === 0 && marked.includes(`${NEXT} { --fs-small`) && /--glow-soft: none; --glow-warn: none; --glow-text: none;/.test(marked), glows.join(' ; '))
+  check('Layout: Improved styles Needs you, the order box, the What now box and the warning frame', [`${TECH} .crew-panel[data-k='alert'] {`, `${TECH} .crew-panel:has(> div > .crew-cmd) {`, `${TECH} .crew-now:has(> .crew-now-title) {`, `${TECH} .crew-inbox .crew-card {`, `${NEXT} .crew-now .crew-now-title {`].every(piece => marked.includes(piece)))
+  check('Layout: Improved styles the attempts, the disk warning, the chain of command and the folded map', [`${NEXT} .crew-steps > .crew-card {`, `${NEXT} .crew-update[data-kind='disk'] {`, `${NEXT} .crew-kids {`, `${NEXT} .crew-live .agent .fold {`].every(piece => marked.includes(piece)))
+  const phone = /@container \(max-width: 520px\) \{([\s\S]*?)\n\}/.exec(marked)?.[1] ?? ''
+  check('Layout: Improved makes every press area on a phone 44px or more', phone.includes(`${NEXT} .crew-btn, ${NEXT} .crew-nav,`) && /\{ min-height: 44px; \}/.test(phone) && phone.includes('50% - 22px') && phone.includes(`${NEXT} select, ${NEXT} input[type=text]`))
+  check('Layout: Improved puts Help and Settings on the title row of a phone', phone.includes(`${NEXT} .crew-top > .crew-inline { flex: 1 1 100%; order: 3; }`))
+
+  // the Design-Director's points: warnings are not What now, the quiet fold stays quiet, a stuck agent stays red, press areas on the map
+  check('Layout: only the real What now box (the one with the heading) gets the live frame; an "are you sure" box gets the warning edge', marked.includes(`${TECH} .crew-now:has(> .crew-now-title) { border: 2px solid var(--live);`) && marked.includes(`${TECH} .crew-now:not(:has(> .crew-now-title)) { border: 1px solid var(--warn);`) && marked.includes(`${NEXT} .crew-now:not(:has(> .crew-now-title)) { border-left-color: var(--warn); }`) && !marked.includes(`${TECH} .crew-now {`))
+  check('Layout: the What now heading is drawn in one place only, the What now box itself', source.split("className: 'crew-now-title'").length === 2 && /function WhatNow\([\s\S]{0,2600}className: 'crew-now-title'/.test(source))
+  check('Layout: "Yes, keep this one" is filled in the danger colour with the words in the colour made for filled buttons', marked.includes(`${NEXT} .crew-btn.crew-danger[data-main='true'], ${NEXT} .crew-btn.crew-danger[data-main='true']:hover { color: var(--on-live); background: var(--bad);`))
+  check('Layout: what a boss is handling stays quiet on Needs you: no warning edge, no glow', marked.includes(`${TECH} .crew-inbox > details.crew-card, ${TECH} .crew-inbox > details.crew-card > .crew-card { border: 1px solid var(--line); background: var(--panel-quiet); box-shadow: none; }`))
+  check('Layout: a stuck agent keeps its thick red outline, red centre and red words in the machine looks', marked.includes(`${TECH} .crew-live .agent[data-s='stuck'] .disc { stroke: var(--bad); stroke-width: 2.5; stroke-dasharray: 9 5; }`) && marked.includes(`${TECH} .crew-live .agent[data-s='stuck'] .core { fill: var(--bad); }`) && marked.includes(`${TECH} .crew-live .agent[data-s='stuck'] text.sub, ${TECH} .crew-live .agent[data-in='stuck'] text.within { fill: var(--bad); }`))
+  check('Layout: on an attempt card an open "What changed" is not a second filled button', marked.includes(`${NEXT} .crew-steps > .crew-card .crew-btn[aria-pressed='true']:not([data-main='true'])`))
+  const hits = agent => all(agent).filter(node => node.props.className === 'hit').length
+  check('Layout: today no agent on the map has a press area drawn; with Improved every agent has one', today.every(agent => hits(agent) === 0) && next.every(agent => hits(agent) >= 1) && marked.includes(`${NEXT} .crew-live .agent > .hit { transform-origin: 0 0;`))
+  check('Layout: the look the page starts with is still Ice, and the looks keep their order', /look: 'ice', layout: '', motion: true/.test(source) && [.../const LOOKS = \[([\s\S]*?)\n  \]/.exec(source)[1].matchAll(/^    \['([a-z]+)'/gm)].map(found => found[1]).join(' ') === 'ice borg amber alert neon midnight paper contrast plain')
+
+  // the size of the unseen press areas on the map: what a thumb needs when there is room, less when agents sit close, never overlapping
+  const far = [{ x: 0, y: 0, fold: false }, { x: 190, y: 0, fold: true }, { x: -95, y: 165, fold: true }], close = [{ x: 0, y: 0, fold: false }, { x: 70, y: 0, fold: false }]
+  check('Layout: an empty placeholder line with no words draws nothing under Improved', /\.crew\[data-layout='next'\] \.crew-empty:empty \{ display: none; \}/.test(source))
+  {
+    const size = box => [box[2] - box[0], box[3] - box[1]].map(side => Math.round(side * 100) / 100).join('x')
+    const over = (one, other) => Math.min(one[2], other[2]) - Math.max(one[0], other[0]) > 0.01 && Math.min(one[3], other[3]) - Math.max(one[1], other[1]) > 0.01
+    const flat = areas => areas.flatMap(area => [area.agent, ...(area.fold ? [area.fold] : [])])
+    const clear = areas => flat(areas).every((one, index, all) => all.slice(index + 1).every(other => !over(one, other)))
+    const apart = page.mapPressAreas([{ x: 0, y: 0 }, { x: 190, y: 0, fold: [40, 40] }, { x: -95, y: 165, fold: [40, 40] }], 84)
+    check('Layout: a press area on the map is as large as a thumb needs when the agents sit far enough apart, and none lies over another', flat(apart).every(box => size(box) === '84x84') && clear(apart) && page.mapPressAreas([], 300).length === 0, flat(apart).map(size).join())
+    check('Layout: an agent with room all round has its press area centred on its square; beside its own fold mark it grows the other way', apart[0].agent.join() === '-42,-42,42,42' && apart[1].agent[2] === 218 && apart[1].fold[0] === 218 && apart[1].fold[3] === -20, JSON.stringify(apart[1]))
+    const small = page.mapPressAreas(far, 30)
+    check('Layout: a press area on the map is never smaller than the square it belongs to', small.every(area => size(area.agent) === '52x52'), small.map(area => size(area.agent)).join())
+    const tight = page.mapPressAreas(close, 200)
+    check('Layout: where agents sit close together each press area takes the room there is and they meet half way, never one over the other', clear(tight) && Math.abs(tight[0].agent[2] - 35) < 5 && Math.abs(tight[1].agent[0] - tight[0].agent[2]) < 0.01 && size(tight[0].agent) === size(tight[1].agent) && tight[0].agent[3] - tight[0].agent[1] === 200 && tight[0].agent[2] - tight[0].agent[0] > 150, JSON.stringify(tight))
+    // a ring of sixty drawn small: every area is at least its square, some get more, none overlaps
+    const ring = Array.from({ length: 44 }, (_, index) => ({ x: Math.cos(index / 44 * Math.PI * 2) * 570, y: Math.sin(index / 44 * Math.PI * 2) * 570 }))
+    const many = page.mapPressAreas(ring, 44 * 4)
+    check('Layout: on a crowded ring every press area is at least the square, larger where there is room, and none lies over another', clear(many) && many.every(area => area.agent[2] - area.agent[0] >= 52 && area.agent[3] - area.agent[1] >= 52) && many.some(area => (area.agent[2] - area.agent[0]) * (area.agent[3] - area.agent[1]) > 52 * 52 * 2), many.slice(0, 3).map(area => size(area.agent)).join())
+    check('Layout: the press areas are sized one by one by the page, and the styles draw them from those numbers', marked.includes(`${NEXT} .crew-live .agent > .hit { transform-origin: 0 0; transform: translate(calc(var(--press-x, 0) * 1px), calc(var(--press-y, 0) * 1px)) scale(calc(var(--press-w, 52) / 52), calc(var(--press-h, 52) / 52)); }`) && marked.includes(`${NEXT} .crew-live .fold > .hit { transform-origin: left bottom; transform: scale(calc(var(--press-w, 22) / 22 / var(--map-k, 1)), calc(var(--press-h, 22) / 22 / var(--map-k, 1))); }`) && !source.includes('--map-press'))
+    // which fold marks are drawn
+    const fold = (box, owner, ring = 1) => ({ box, owner, ring })
+    const marks = [fold([30, 0, 60, 20], 0), fold([130, 0, 160, 20], 1), fold([230, 0, 250, 20], 2, 2)]
+    const drawn = (folds, around) => [...page.mapFolds(folds, around)].sort((left, right) => left - right).join()
+    check('Layout map fold marks: marks that touch nothing are all drawn, also beside their own square', drawn(marks) === '0,1,2' && drawn(marks, { squares: [[0, 10, 29, 40, 0]] }) === '0,1,2' && drawn([]) === '')
+    check('Layout map fold marks: where a mark would lie on another agent\'s square, no mark of that ring is drawn, and none further out', drawn(marks, { squares: [[50, 10, 80, 40, 5]] }) === '' && drawn(marks, { squares: [[240, 10, 270, 40, 5]] }) === '0,1')
+    check('Layout map fold marks: two marks keep 2px from each other', drawn([fold([0, 0, 30, 20], 0), fold([31, 0, 60, 20], 1)]) === '' && drawn([fold([0, 0, 30, 20], 0), fold([32, 0, 60, 20], 1)]) === '0,1')
+    check('Layout map fold marks: a mark under the map\'s title or buttons is left out by itself', drawn(marks, { covers: [[120, 15, 200, 60]] }) === '0,2')
+    check('Layout: a fold mark that is not drawn is hidden and takes no press, and neither does a word that is not drawn', marked.includes(`${NEXT} .crew-live .fold[data-quiet] { opacity: 0; }`) && marked.includes(`${NEXT} .crew-live .fold[data-quiet], ${NEXT} .crew-live .fold[data-quiet] > .hit, ${NEXT} .crew-live text[data-quiet] { pointer-events: none; }`))
+  }
+  check('Layout: folding the map is the same with Today and with Improved', /const big = agents\.length > 24, tops = under\(undefined\)/.test(source))
+
+  // the words on the Team map under Improved: one calm size on the screen at any width and zoom, and never touching anything
+  {
+    const rule = piece => marked.includes(piece)
+    check('Layout: the words on the map are drawn at one size on the screen: the page says how many map units a screen pixel is, with no upper or lower stop', source.includes("const k = Math.max(view[2] / edge.width, view[3] / edge.height)") && source.includes("box.style.setProperty('--map-k', k.toFixed(3))") && !/Math\.min\(1\.25/.test(source) && rule(`${NEXT} .crew-live .words { transform: translate(0, 32px) scale(var(--map-k, 1)); }`))
+    check('Layout: a name on the map is 13 to 15px on the screen and the lines under it 12 to 12.5px, in every look', rule(`${NEXT} .crew-live text.name, ${TECH} .crew-live text.name { font-size: clamp(13px, calc(19px - 3px * var(--map-k, 1)), 15px); font-weight: 600;`) && rule(`${NEXT} .crew-live .agent .fold text { font-size: clamp(12px, calc(13.5px - .75px * var(--map-k, 1)), 12.5px); }`) && !/crew-live text\.name \{ font-size: 20px/.test(marked) && !/\.crew-live text\.(sub|doing)[^{]*\{[^}]*font-size: 13px/.test(marked))
+    check('Layout: a word that is taken off the map is only made unseen, with no movement, and only under Improved', rule(`${NEXT} .crew-live text[data-quiet] { opacity: 0; }`) && !css.slice(0, begin).includes('data-quiet') && /if \(!improved\(\)\) \{ if \(tidied\.current\) \{ tidied\.current = false; mapUntidy\(box\) \} return \}/.test(source))
+    // which lines are drawn, and where: a folded lead of a big team, not the small map
+    const kids = Array.from({ length: 24 }, (_, index) => ({ name: `Hand-${index + 1}`, reportsTo: 'Lead', cli: 'dsh', running: index === 0 ? [worker] : [], paused: false }))
+    const bigState = { ...quietState, agents: [{ name: 'Top', cli: 'dsh', running: [], paused: false }, { name: 'Lead', reportsTo: 'Top', cli: 'dsh', running: [], paused: false, openTasks: 2 }, ...kids], workers: [{ ...worker, member: 'Hand-1' }], tasks: [] }
+    const leadOf = layout => { page.setPrefs({ layout }); const map = mount(page.LiveTab)({ state: bigState, go: () => {} }); return all(map).filter(node => node.type === 'g' && node.props.className === 'agent')[1] }
+    const linesOf = agent => all(agent).filter(node => node.type === 'text').map(node => `${node.props.className ?? 'name'}@${node.props.y}:${text(node)}`).join(' | ')
+    const oldLead = leadOf(''), newLead = leadOf('next')
+    check('Layout: today the words of a folded lead sit where they always sat', linesOf(oldLead) === 'sub@-52:2 of 26 | name@68:Lead | undefined@-32:+24 | within@122:1 working inside | model@86:DSH default | sub@104:2 open'.replace('undefined', 'name'), linesOf(oldLead))
+    check('Layout: with Improved what the agent runs on comes right under its name, then the other lines, one under the other with no gap', linesOf(newLead) === 'sub@-7:2 of 26 | name@-31.5:+24 | name@14:Lead | sub@45:2 open | within@60:1 working inside | model@30:DSH default', linesOf(newLead))
+    const badge = agent => all(agent).filter(node => node.type === 'rect' && node.props.y < -40 && node.props.height <= 22).map(node => `${node.props.width}x${node.props.height}`).join()
+    check('Layout: with Improved the fold mark is only as wide as its number; today it is as it was', badge(oldLead) === '46x22' && badge(newLead) === '38x20', `${badge(oldLead)} ${badge(newLead)}`)
+    page.setPrefs({ layout: 'next' })
+    const flatState = { ...bigState, agents: [bigState.agents[0], ...kids.slice(0, 9).map(kid => ({ ...kid, reportsTo: 'Top' }))] }
+    const quietOne = all(mount(page.LiveTab)({ state: flatState, go: () => {} })).filter(node => node.type === 'g' && node.props.className === 'agent').find(agent => text(all(agent).find(node => node.type === 'title')).startsWith('Hand-2 '))
+    check('Layout: an agent with nothing to say has its model right under its name, not after an empty line', linesOf(quietOne).endsWith('name@14:Hand-2 | sub@undefined: | model@30:DSH default'), linesOf(quietOne))
+
+    // mapWords: which words are drawn. Boxes are [left, top, right, bottom] on the screen.
+    const { mapWords } = page
+    const word = (box, rank, owner, more = {}) => ({ box, rank, owner, first: 0, ring: 1, stack: true, ...more })
+    const shown = (words, around) => [...mapWords(words, around)].sort((left, right) => left - right).join()
+    const two = [word([0, 0, 50, 14], 0, 'a'), word([0, 15, 50, 28], 1, 'a'), word([100, 0, 150, 14], 0, 'b'), word([100, 15, 150, 28], 1, 'b')]
+    check('Layout map words: words that touch nothing are all drawn', shown(two) === '0,1,2,3' && shown([]) === '')
+    check('Layout map words: a name that would touch a square is left out with every line under it; the others stay', shown(two, { fixed: [[40, 5, 60, 25]] }) === '2,3')
+    const pair = box => shown([word([0, 0, 50, 14], 0, 'a'), word(box, 0, 'b')])
+    check('Layout map words: words of two agents keep a clear gap of one letter (8px) from each other to the left and right', pair([57, 0, 90, 14]) === '0' && pair([58, 0, 90, 14]) === '0,1')
+    check('Layout map words: ... and above, below and corner to corner as well', pair([0, 21, 50, 35]) === '0' && pair([0, 22, 50, 36]) === '0,1' && pair([57, 21, 90, 35]) === '0' && pair([58, 21, 90, 35]) === '0,1' && pair([-40, -21, -7, -7]) === '0')
+    check('Layout map words: a word keeps that gap from another agent\'s square or fold mark, but sits under its own as it is drawn', shown([word([0, 0, 50, 14], 0, 'a')], { fixed: [[10, -30, 40, -4, 'b']] }) === '' && shown([word([0, 0, 50, 14], 0, 'a')], { fixed: [[10, -30, 40, -4, 'a']] }) === '0' && shown([word([0, 0, 50, 14], 0, 'a')], { fixed: [[10, -30, 40, -4]] }) === '')
+    check('Layout map words: the lines of one agent sit right under each other', shown([word([0, 0, 50, 14], 0, 'a'), word([0, 14, 50, 27], 1, 'a'), word([0, 27, 50, 40], 2, 'a')]) === '0,1,2')
+    check('Layout map words: a word keeps the gap from the words of the map\'s title, and only has to stay off the bar of buttons', shown([word([0, 30, 50, 44], 0, 'a')], { titles: [[0, 0, 200, 24]] }) === '' && shown([word([0, 32, 50, 46], 0, 'a')], { titles: [[0, 0, 200, 24]] }) === '0' && shown([word([0, 30, 50, 44], 0, 'a')], { covers: [[0, 0, 200, 24]] }) === '0')
+    check('Layout map words: on a map that cannot be moved a name cut off by the edge is left out; on one that can be dragged it stays', shown([word([-5, 30, 50, 44], 0, 'a')], { room: [0, 0, 300, 200], still: true }) === '' && shown([word([-5, 30, 50, 44], 0, 'a')], { room: [0, 0, 300, 200] }) === '0')
+    const stack = [word([0, 0, 50, 14], 0, 'a'), word([0, 15, 70, 28], 1, 'a'), word([0, 29, 50, 42], 2, 'a'), word([0, 43, 50, 56], 4, 'a'), word([60, 20, 110, 34], 0, 'b', { first: 5 })]
+    check('Layout map words: a lesser line gives way to a name, and the lines stacked under it go with it, so the stack has no gap', shown(stack) === '0,4')
+    const peers = [word([0, 0, 50, 14], 0, 'a'), word([-20, 15, 70, 28], 1, 'a'), word([80, 0, 130, 14], 0, 'b'), word([60, 15, 150, 28], 1, 'b'), word([300, 0, 350, 14], 0, 'c'), word([280, 15, 370, 28], 1, 'c')]
+    check('Layout map words: a lesser line is drawn for all agents of the same standing or for none of them', shown(peers) === '0,2,4')
+    check('Layout map words: an agent of higher standing keeps its line where those of lower standing lose theirs', shown(peers.map((one, index) => index < 2 ? { ...one, first: -1 } : one)) === '0,1,2,4')
+    const rest = [word([0, 0, 50, 14], 0, 'a'), word([0, 15, 50, 28], 4, 'a'), word([100, 0, 150, 14], 0, 'b'), word([100, 15, 150, 28], 4, 'b'), word([0, -20, 50, -6], 5, 'a', { stack: false }), word([100, -20, 150, -6], 5, 'b', { stack: false })]
+    check('Layout map words: what an agent runs on and its number in the team are drawn for everyone in view or for no one', shown(rest) === '0,1,2,3,4,5' && shown(rest, { fixed: [[120, 23, 130, 40]] }) === '0,2,4,5' && shown(rest, { fixed: [[120, -30, 130, -10]] }) === '0,1,2,3')
+    const room = [0, 0, 400, 300], covers = [[0, 250, 200, 300]]
+    const edge = [word([10, 200, 60, 214], 0, 'a'), word([10, 255, 60, 268], 1, 'a'), word([300, 200, 350, 214], 0, 'b'), word([300, 215, 350, 228], 1, 'b'), word([380, 100, 430, 114], 0, 'c'), word([370, 115, 440, 128], 1, 'c'), word([100, 260, 150, 274], 0, 'd')]
+    check('Layout map words: nothing is drawn under the map\'s buttons, and a lesser line cut off by the edge of the map is left out by itself', shown(edge, { room, covers }) === '0,2,3,4')
+    const ringOf = fits => [word([0, 0, 50, 14], 0, 'lead'), ...Array.from({ length: 6 }, (_, index) => word([index < fits ? 100 + index * 60 : 0, index < fits ? 50 : 5, index < fits ? 150 + index * 60 : 50, index < fits ? 64 : 19], 0, `hand-${index}`, { ring: 2, first: 20 })), word([0, 100, 50, 114], 0, 'far', { ring: 3, first: 30 })]
+    check('Layout map words: on a ring where fewer than half of the names find room none is drawn, and none further out', shown(ringOf(3)) === '0,1,2,3,7' && shown(ringOf(2)) === '0')
+    // whatever the boxes, nothing that is drawn touches anything else that is drawn, a square or the buttons
+    let seed = 7; const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648
+    const touching = (one, other) => Math.min(one[2], other[2]) - Math.max(one[0], other[0]) > 0 && Math.min(one[3], other[3]) - Math.max(one[1], other[1]) > 0
+    let clean = true, some = 0
+    for (let round = 0; round < 60; round++) {
+      const fixed = Array.from({ length: 30 }, () => { const x = rnd() * 600, y = rnd() * 500; return [x, y, x + 26, y + 26] })
+      const words = Array.from({ length: 30 }, (_, owner) => { const x = rnd() * 600, y = rnd() * 500, ring = Math.floor(rnd() * 4); return [0, 1, 2, 3, 4].map(rank => word([x - 40 - rnd() * 40, y + rank * 15, x + 40 + rnd() * 40, y + rank * 15 + 14], rank, owner, { ring, first: ring * 10 + Math.floor(rnd() * 3) })) }).flat()
+      const keep = [...mapWords(words, { fixed, covers: [[0, 440, 300, 500]], room: [0, 0, 600, 500] })].map(index => words[index].box)
+      some += keep.length
+      if (keep.some((one, index) => fixed.some(other => touching(one, other)) || touching(one, [0, 440, 300, 500]) || keep.slice(index + 1).some(other => touching(one, other)))) clean = false
+    }
+    check('Layout map words: whatever the map, no word that is drawn touches another word, a square or the map\'s buttons', clean && some > 100, String(some))
+    // ... and words of different agents are never closer than the clear gap, in any direction
+    {
+      const closer = (one, other) => Math.min(one[2], other[2]) - Math.max(one[0], other[0]) > -8 && Math.min(one[3], other[3]) - Math.max(one[1], other[1]) > -8
+      let apart = true, count = 0
+      for (let round = 0; round < 60; round++) {
+        const fixed = Array.from({ length: 20 }, (_, owner) => { const x = rnd() * 600, y = rnd() * 500; return [x, y, x + 26, y + 26, owner] })
+        const words = fixed.flatMap((square, owner) => { const ring = Math.floor(rnd() * 4), x = square[0] + 13, y = square[3] + 5; return [0, 1, 2, 3, 4].map(rank => word([x - 30 - rnd() * 40, y + rank * 15, x + 30 + rnd() * 40, y + rank * 15 + 14], rank, owner, { ring, first: ring * 10 + Math.floor(rnd() * 3) })) })
+        const keep = [...mapWords(words, { fixed, room: [-100, -100, 800, 700] })].map(index => words[index])
+        count += keep.length
+        if (keep.some((one, index) => fixed.some(other => other[4] !== one.owner && closer(one.box, other)) || keep.slice(index + 1).some(other => other.owner !== one.owner && closer(one.box, other.box)))) apart = false
+      }
+      check('Layout map words: whatever the map, words of two agents are never closer than 8px in any direction, nor a word to another agent\'s square', apart && count > 100, String(count))
+    }
+    // mapTidy: the whole tidy-up runs from what is on the page alone, so the page can run it after any draw, the first
+    // one too, and with movement switched off. A made-up map: 300 wide on the screen, 600 map units across (2 units a pixel).
+    {
+      const attrs = start => { const held = new Map(Object.entries(start)); return { getAttribute: name => held.get(name) ?? null, setAttribute: (name, value) => held.set(name, String(value)), removeAttribute: name => held.delete(name), has: name => held.has(name) } }
+      const styled = () => { const held = new Map(); return { setProperty: (name, value) => held.set(name, String(value)), removeProperty: name => held.delete(name), get: name => held.get(name) } }
+      const rect = (left, top, right, bottom) => ({ getBoundingClientRect: () => ({ left, top, right, bottom, width: right - left, height: bottom - top }) })
+      const agentAt = (x, y, state, name, wide) => {
+        const sx = 150 + x / 2, sy = 100 + y / 2
+        const group = { ...attrs({ transform: `translate(${x} ${y})`, 'data-s': state }) }
+        const disc = rect(sx - 13, sy - 13, sx + 13, sy + 13), hit = { parentNode: group, style: styled() }
+        const label = { ...attrs({ class: 'name' }), ...rect(sx - wide / 2, sy + 18, sx + wide / 2, sy + 32), textContent: name, parentNode: {} }
+        group.querySelector = () => null
+        group.querySelectorAll = query => query === '.disc' ? [disc] : query === '.hit' ? [hit] : query === '.words > text' ? [label] : query === 'text' ? [label] : []
+        return { group, hit, label }
+      }
+      const one = agentAt(-100, 0, 'idle', 'Alder', 60), two = agentAt(40, 0, 'idle', 'Birch', 60), three = agentAt(200, 0, 'stuck', 'Cedar', 60)
+      const made = [one, two, three]
+      const svg = { ...attrs({ viewBox: '-300 -200 600 400' }), ...rect(0, 0, 300, 200), style: styled(), parentNode: { querySelectorAll: () => [] }, querySelectorAll: query => query === 'g.agent' ? made.map(entry => entry.group) : [] }
+      const crew = { ...attrs({}), querySelector: () => null, querySelectorAll: query => query === '.crew-live svg' ? [svg] : [] }
+      page.setPrefs({ layout: 'next', motion: false })
+      page.apply.movement.moveAfterDraw(crew, 'main/home')
+      // Alder's name ends at 130 and Birch's begins at 140 on the screen: 10px apart, so both stay. Cedar is stuck and is served first.
+      check('Layout map tidy: with movement off, the first draw already sets the size of the words, the press areas and which words are drawn', svg.style.get('--map-k') === '2.000' && made.every(entry => !entry.label.has('data-quiet')) && one.hit.style.get('--press-w') === '88.00' && one.hit.style.get('--press-h') === '88.00', `${svg.style.get('--map-k')} ${one.hit.style.get('--press-w')} ${made.map(entry => entry.label.has('data-quiet')).join()}`)
+      const near = agentAt(30, 0, 'idle', 'Birch', 60) // now 5px from Alder's name, and nearer the middle than Alder
+      made[1] = near
+      page.apply.movement.moveAfterDraw(crew, 'main/home')
+      check('Layout map tidy: a name closer than the clear gap to another agent\'s name is not drawn, with movement off as well', one.label.has('data-quiet') && !near.label.has('data-quiet') && !three.label.has('data-quiet')) // the one nearer the middle keeps its name
+      check('Layout map tidy: two squares 70 map units apart share the room between them: neither press area lies over the other', Number(one.hit.style.get('--press-w')) === 88 && Number(near.hit.style.get('--press-w')) <= 88 && page.mapTidy(svg) === true)
+      page.setPrefs({ layout: '' })
+      const before = svg.style.get('--map-k'); svg.style.setProperty('--map-k', 'kept')
+      page.apply.movement.moveAfterDraw(crew, 'main/home')
+      check('Layout map tidy: with Today nothing on the map is measured or changed', page.mapTidy(svg) === false && svg.style.get('--map-k') === 'kept' && before === '2.000')
+      page.setPrefs({ layout: 'next', motion: true })
+      check('Layout map tidy: the page runs it after every draw before it asks whether movement is on, and the map runs it after its own draws and when its size changes', /const moveAfterDraw = [\s\S]{0,700}for \(const map of crew\.querySelectorAll\('\.crew-live svg'\)\) mapTidy\(map\)\n\s+const on = moveOn\(crew\)/.test(source) && source.includes('tidied.current = mapTidy(box) || tidied.current') && source.includes('new ResizeObserver(() => mapTidy(box))') && !/const mapTidy = [\s\S]{0,400}moveOn/.test(source))
+    }
+    // the last fixes: a card for a group of attempts, the choice of agents inside another card, the folded line on a phone
+    {
+      const now = '2026-12-07T14:30:00.000Z'
+      const group = { id: 'T-50', title: 'Write the poster', status: 'in_review', updatedAt: now, group: { state: 'ended', attempts: [{ id: 'T-51' }, { id: 'T-52' }] } }
+      const plain = { id: 'T-42', title: 'Write the newsletter', status: 'in_review', assignee: 'Lead', updatedAt: now, says: { by: 'Lead', at: now, text: 'It is ready.' } }
+      const mains = (layout, task) => { page.setPrefs({ layout }); return all(mount(page.ReviewCard)({ task, state: { now }, go: () => {} })).filter(node => node.type === 'button' && node.props['data-main'] === 'true').map(text).join() }
+      check('Layout: on a card for a group of attempts Open is the one main button; today it is as it was', mains('next', group) === 'Open' && mains('', group) === '' && page.reviewCard(group, now).label === '2 attempts to compare')
+      check('Layout: on a card with Accept, Open stays an ordinary button', mains('next', plain) === 'Accept' && mains('', plain) === 'Accept')
+      page.setPrefs({ layout: 'next' })
+      check('Layout: the choice of agents inside another card has no frame of its own, only one thin line above it', marked.includes(`${NEXT} .crew-card .crew-form > .crew-card.crew-card { border: 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent; box-shadow: none; padding: 14px 0 0;`))
+      check('Layout: on a phone the line that opens what a boss is handling is 44 high', marked.includes(`@container (max-width: 760px) { ${NEXT} .crew-inbox > details.crew-card > summary { min-height: 44px; padding: 12px 0; line-height: 20px; } }`))
+    }
+  }
+
+  // leave the saved choices as the tests above left them
+  if (before === undefined) store.delete(PREFS); else store.set(PREFS, before)
+}
+
+// Layout: Improved, the movement (step 3 of 3). It runs only with Layout on Improved, stops under the page's own
+// Movement switch and when the computer asks for less movement, hides nothing, and with Today adds nothing at all.
+{
+  const source = readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
+  const PREFS = 'dsh-crew-prefs', saved = store.get(PREFS)
+  const css = /const CSS = `([\s\S]*?)\n`/.exec(source)[1]
+  const begin = css.indexOf('/* ---- Layout: Improved (begin)'), end = css.indexOf('/* ---- Layout: Improved (end) */')
+  const block = css.slice(begin, end).replace(/\/\*[\s\S]*?\*\//g, '')
+  const NEXT = ".crew[data-layout='next']"
+
+  // -- the styles
+  // every rule of the block with the @media / @container it sits in; @keyframes are read apart
+  const frames = {}
+  const bare = block.replace(/@keyframes ([\w-]+) \{((?:[^{}]*\{[^{}]*\})*)\s*\}/g, (_, name, steps) => { frames[name] = steps; return '' })
+  const rules = []
+  {
+    const within = []
+    let rest = bare
+    for (;;) {
+      const open = rest.indexOf('{'), close = rest.indexOf('}')
+      if (close === -1) break
+      if (open !== -1 && open < close) {
+        const head = rest.slice(0, open).trim()
+        if (head.startsWith('@')) { within.push(head); rest = rest.slice(open + 1); continue }
+        rules.push({ selector: head, body: rest.slice(open + 1, close).trim(), within: within.join(' ') }); rest = rest.slice(close + 1)
+      } else { within.pop(); rest = rest.slice(close + 1) }
+    }
+  }
+  const moving = rules.filter(rule => /(^|[;\s])(animation|transition)(-[\w]+)?\s*:/.test(rule.body))
+  const starts = moving.filter(rule => /(^|[;\s])animation:\s*crew-/.test(rule.body))
+  check('Layout movement: the block has movement in it, and every rule of it starts with the marker', starts.length >= 8 && moving.every(rule => rule.selector.split(',').every(one => one.trim().startsWith(NEXT))), String(starts.length))
+  check('Layout movement: no rule of the block uses !important on animation or transition, so the stay-still rules win', !/(animation|transition)[\w-]*\s*:[^;{}]*!important/.test(block))
+  check('Layout movement: the block uses no transition, so nothing waits on a press', !/(^|[;\s{])transition(-[\w]+)?\s*:/.test(bare))
+  // the two stay-still rules after the block reach every element (not ::before / ::after) and carry !important
+  const after = css.slice(end).split('\n').slice(1).filter(Boolean)
+  const stops = line => /animation: none !important; transition: none !important;/.test(line)
+  check('Layout movement: the switch rule and the reduced-motion rule come after the block and stop every element', after.length === 2 && after[0].startsWith(".crew[data-still='true'] *") && stops(after[0]) && after[1].startsWith('@media (prefers-reduced-motion: reduce) { .crew *') && stops(after[1]))
+  const pseudo = rule => /::(before|after)/.test(rule.selector)
+  const onElements = starts.filter(rule => !pseudo(rule)), onPseudo = starts.filter(pseudo)
+  check('Layout movement: movement on real elements sits on something inside the page frame, where the stay-still rules reach it', onElements.length > 0 && onElements.every(rule => rule.selector.split(',').every(one => /^\.crew\[data-layout='next'\](\[[^\]]+\])* \S/.test(one.trim()))), onElements.map(rule => rule.selector).join(' ; '))
+  check('Layout movement: movement on ::before and ::after is only switched on while the page is not still and the computer does not ask for less', onPseudo.length === 1 && onPseudo.every(rule => rule.within === '@media (prefers-reduced-motion: no-preference)' && rule.selector.split(',').every(one => one.trim().startsWith(`${NEXT}:not([data-still='true']) `))), onPseudo.map(rule => `${rule.within} ${rule.selector}`).join(' ; '))
+  const covers = rules.filter(rule => /visibility:\s*hidden|content:\s*attr\(data-count\)/.test(rule.body))
+  check('Layout movement: a running number covers the true one only while the page moves; still or reduced, the true number shows', covers.length === 2 && covers.every(rule => rule.within === '@media (prefers-reduced-motion: no-preference)' && rule.selector.startsWith(`${NEXT}:not([data-still='true']) [data-count]`)), covers.map(rule => rule.selector).join(' ; '))
+  // nothing loops for ever except the three "working" indicators
+  const endless = starts.filter(rule => /infinite/.test(rule.body)).map(rule => /animation:\s*([\w-]+)/.exec(rule.body)?.[1]).sort()
+  check('Layout movement: under Improved the endless movement it starts itself is only the working cube and the working dot (the map keeps its own, as the owner asked on 2026-12-08)', JSON.stringify(endless) === JSON.stringify(['crew-turn', 'crew-work']) && starts.filter(rule => /infinite/.test(rule.body)).every(rule => /data-busy='true'|data-s='running'/.test(rule.selector)), endless.join(', '))
+  check("Layout movement: today's endless blinking is switched off under Improved, but the map keeps its movement", [`${NEXT} .crew-cube i { animation: none; }`, `${NEXT} .crew-stat[data-alert='true'] { animation: none; }`, `${NEXT} .crew-dot[data-s='running'] { animation: none;`].every(piece => block.includes(piece)) && !block.includes(`${NEXT} .crew-live .link.on { animation: none; }`) && !block.includes(`${NEXT} .crew-live .ping { animation: none; }`))
+  // T-57: nothing plays when a screen is only just opened, and a new Transmissions line has no coloured background behind it
+  const outside = css.slice(0, begin)
+  check("Layout first opening: with Today the map's ring and the Transmissions line are as they were", outside.includes('.crew-live .ping { fill: none; stroke: var(--live); stroke-width: 2; opacity: 0; transform-box: fill-box; transform-origin: center; animation: crew-ping 1.1s ease-out 1; }\n') && outside.includes('.crew-feed-line.new { animation: crew-arrive .8s ease-out 1; }\n') && outside.includes('@keyframes crew-ping { 0% { opacity: .9; transform: scale(1); } 100% { opacity: 0; transform: scale(1.9); } }\n') && outside.includes('@keyframes crew-arrive { 0% { background: var(--active); } 100% { background: transparent; } }\n'))
+  check("Layout first opening: no rule of the block starts today's map ring or today's coloured line again", !/crew-ping|crew-arrive/.test(block))
+  const newLine = rules.filter(rule => /\.crew-feed-line\.new$/.test(rule.selector))
+  check('Layout Transmissions: a new line plays one short movement that ends by itself, with nothing held after it', newLine.length === 1 && newLine[0].selector === `${NEXT} .crew-feed-line.new` && newLine[0].body.trim() === 'animation: crew-line 240ms ease-out 1;' && newLine[0].within === '', JSON.stringify(newLine))
+  const lineSteps = [...(frames['crew-line'] ?? '').matchAll(/([\w%, ]+?)\s*\{([^{}]*)\}/g)].map(([, at, body]) => [at.trim(), body.trim()])
+  check('Layout Transmissions: that movement changes how strong the line is drawn and nothing else: no background, never hidden, full strength at the end', lineSteps.length === 1 && lineSteps[0][0] === 'from' && /^opacity: (\.[5-9]\d?);$/.test(lineSteps[0][1]), JSON.stringify(lineSteps))
+  check('Layout Transmissions: a line is only called new when it arrives after the screen was opened', source.includes("isNew: !first })") && source.includes("className: `crew-feed-line${line.isNew ? ' new' : ''}`"))
+  // every piece the script lays on the page: see-through unless its movement runs, never in the way of a press, plays a fixed number of times
+  const pieces = rules.filter(rule => /\.crew-(flash|scan > i|trace|spark|ring)$/.test(rule.selector) && /animation: crew-/.test(rule.body))
+  check('Layout movement: every laid-on piece is see-through when its movement does not run, and plays once (the flash three times)', pieces.length === 6 && pieces.every(rule => /opacity: 0;/.test(rule.body) && !/infinite/.test(rule.body)) && /animation: crew-flash 300ms ease-in-out 3;/.test(block), pieces.map(rule => rule.selector).join(' ; '))
+  const laid = rules.filter(rule => /\.crew-(flash|scan|trace|spark|ring)$/.test(rule.selector) && !/crew-trace \{ display: none/.test(`${rule.selector} { ${rule.body}`) && rule.selector.split(' ').length <= 4 && !/> \.crew-/.test(rule.selector))
+  check('Layout movement: no laid-on piece can take a press', laid.length >= 5 && laid.every(rule => /pointer-events: none;/.test(rule.body)), laid.filter(rule => !/pointer-events: none;/.test(rule.body)).map(rule => rule.selector).join(' ; '))
+  const used = [...new Set(starts.map(rule => /animation:\s*([\w-]+)/.exec(rule.body)?.[1]))].filter(name => name !== 'crew-spin')
+  check('Layout movement: every movement of the block is made of transform and opacity only', used.length >= 8 && used.every(name => name in frames && [...frames[name].matchAll(/([\w-]+)\s*:/g)].every(([, key]) => key === 'transform' || key === 'opacity')), used.filter(name => !(name in frames)).join(', '))
+  const durations = starts.filter(rule => !/infinite/.test(rule.body)).map(rule => Number(/animation: [\w-]+ (\d+)ms/.exec(rule.body)?.[1]))
+  check('Layout movement: every one-off movement is short (60 to 440 ms)', durations.length >= 7 && durations.every(ms => ms >= 60 && ms <= 440), durations.join(', '))
+  const newMark = rules.find(rule => rule.selector === `${NEXT} .crew-new`)
+  check("Layout movement: the 'new' mark is plain words in every look and does not move", Boolean(newMark) && !/animation|transition|opacity|visibility/.test(newMark.body) && /color: var\(--ink\)/.test(newMark.body) && /font-size: 12px/.test(newMark.body))
+
+  // -- the script, run without a browser
+  let page, reduced = false
+  globalThis.window.matchMedia = query => ({ matches: reduced && /prefers-reduced-motion: reduce/.test(query) })
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment', createElement: () => null, useState: start => [start, () => {}], useRef: start => ({ current: start }), useEffect() {}, useMemo: make => make() })) } }
+  new Function(source)()
+  const { moveOn, countText, countTo, moveTemp, sparkOn, ringOn, moveClear, moveAfterDraw } = page.apply.movement
+  const doc = { createElement: tag => node(tag), createElementNS: (space, tag) => node(tag) }
+  const within = (root, out = []) => { for (const kid of root.kids) { out.push(kid); within(kid, out) } return out }
+  const matches = (item, selector) => selector.split(',').some(part => { const last = part.trim().split(/[\s>]+/).pop(); const [, tag, name, key, value] = /^([a-z0-9]+)?(?:\.([\w-]+))?(?:\[([\w-]+)(?:='([^']*)')?\])?$/.exec(last) ?? []; return (tag || name || key) !== undefined && (!tag || item.tag === tag) && (!name || String(item.attrs.class ?? '').split(' ').includes(name)) && (!key || (key in item.attrs && (value === undefined || item.attrs[key] === value))) })
+  function node(tag, attrs = {}, text = '') {
+    const self = { tag, attrs: { ...attrs }, kids: [], parentNode: null, textContent: text, ownerDocument: doc,
+      style: { props: {}, setProperty(key, value) { this.props[key] = String(value) } },
+      getAttribute: key => self.attrs[key] ?? null, setAttribute: (key, value) => { self.attrs[key] = String(value) }, removeAttribute: key => { delete self.attrs[key] },
+      appendChild: kid => { kid.parentNode = self; self.kids.push(kid); return kid },
+      insertBefore: (kid, before) => { kid.parentNode = self; self.kids.splice(self.kids.indexOf(before), 0, kid); return kid },
+      remove: () => { if (self.parentNode) self.parentNode.kids = self.parentNode.kids.filter(kid => kid !== self); self.parentNode = null },
+      querySelectorAll: selector => within(self).filter(item => matches(item, selector)), querySelector: selector => within(self).find(item => matches(item, selector)) ?? null,
+      contains: item => within(self).includes(item), closest: () => null }
+    return self
+  }
+  // the whole of a drawn page as one text: every element, attribute, style value and word, in order
+  const written = item => `<${item.tag}${Object.keys(item.attrs).sort().map(key => ` ${key}="${item.attrs[key]}"`).join('')}${Object.keys(item.style.props).sort().map(key => ` ${key}:${item.style.props[key]}`).join('')}>${item.textContent}${item.kids.map(written).join('')}</${item.tag}>`
+  const frameOf = (extra = {}) => node('div', { class: 'crew', 'data-layout': 'next', 'data-deco': 'tech', ...extra })
+  // the three ways movement is off: the owner's switch, the still mark on the page frame, the computer asking for less
+  const offs = [
+    ['the Movement switch is off', () => { page.setPrefs({ layout: 'next', motion: false }); reduced = false; return frameOf({ 'data-still': 'true' }) }],
+    ['the page frame says still', () => { page.setPrefs({ layout: 'next', motion: true }); reduced = false; return frameOf({ 'data-still': 'true' }) }],
+    ['the computer asks for reduced motion', () => { page.setPrefs({ layout: 'next', motion: true }); reduced = true; return frameOf() }],
+  ]
+  const turnOn = () => { page.setPrefs({ layout: 'next', motion: true }); reduced = false; return frameOf() }
+  const today = () => { page.setPrefs({ layout: '', motion: true }); reduced = false; const crew = frameOf(); delete crew.attrs['data-layout']; return crew }
+  const never = () => { throw new Error('nothing may be started here') }
+
+  check('Layout movement: moveOn says yes only with Improved and when nothing asks for stillness', moveOn(turnOn()) === true && offs.every(([, make]) => moveOn(make()) === false) && moveOn(today()) === false)
+  page.setPrefs({ layout: 'next', motion: true }); reduced = false
+  check('Layout movement: countText runs between two numbers and keeps their shape', countText('03', '07', 0) === '03' && countText('03', '07', 0.2) === '05' && countText('$1.20', '$2.00', 0) === '$1.20' && /^\$1\.\d\d$/.test(countText('$1.20', '$2.00', 0.3)) && countText('09', '10', 0) === '09' && countText('4', '12', 0) === '4')
+  check('Layout movement: countText gives the new text at the end, and at once for anything it cannot count or that would not fit', countText('03', '07', 1) === '07' && countText('03', '07', 2) === '07' && countText('', '4', 0) === '4' && countText('3 open', 'all quiet', 0) === 'all quiet' && countText('03', '07', NaN) === '07' && countText('12', '9', 0) === '9')
+
+  // movement on: the number runs, then the running text is taken away and the true number is all there is
+  {
+    const crew = turnOn(), number = node('b', {}, '07'), queued = [], timers = []
+    let time = 0
+    const tools = { frame: step => queued.push(step), now: () => time, wait: (fn, ms) => timers.push([fn, ms]) }
+    const started = countTo(number, '03', '07', crew, tools)
+    check('Layout movement: with movement on a changed number starts from the old one, and the true number is in the page all along', started === true && number.attrs['data-count'] === '03' && number.textContent === '07' && queued.length === 1)
+    time = 60; queued.shift()()
+    const midway = number.attrs['data-count']
+    time = 300; queued.shift()()
+    check('Layout movement: the count passes through the middle and ends on the true number in 300 ms', midway === '05' && !('data-count' in number.attrs) && number.textContent === '07' && queued.length === 0, midway)
+    check('Layout movement: a count is ended by a timer too, for a page that draws no frames', timers.length === 1 && timers[0][1] <= 400)
+    countTo(number, '03', '07', crew, tools); timers[1][0]()
+    check('Layout movement: that timer uncovers the true number even if no frame was ever drawn', !('data-count' in number.attrs) && number.textContent === '07')
+    queued.length = 0
+    // the switch goes off in the middle of a count: the very next step ends it
+    countTo(number, '03', '07', crew, tools); time = 350
+    page.setPrefs({ motion: false }); queued.shift()()
+    check('Layout movement: switching movement off in the middle of a count ends it at once', !('data-count' in number.attrs) && queued.length === 0)
+  }
+  for (const [why, make] of offs) {
+    const crew = make(), number = node('b', { 'data-count': '03' }, '07'), queued = []
+    const started = countTo(number, '03', '07', crew, { frame: step => queued.push(step), now: () => 0, wait: never })
+    check(`Layout movement: when ${why}, a changed number is the final number at once`, started === false && !('data-count' in number.attrs) && number.textContent === '07' && queued.length === 0)
+    const host = node('g', { class: 'agent' }), line = node('line', { x1: '0', y1: '0', x2: '190', y2: '40' })
+    host.appendChild(line)
+    const piece = moveTemp(crew, host, 'crew-flash', 960, { wait: never }), light = sparkOn(crew, line, { wait: never }), ring = ringOn(crew, host, 'bad', 0, { wait: never })
+    check(`Layout movement: when ${why}, no flash, travelling light or ring is put on the page`, piece === null && light === null && ring === null && host.kids.length === 1)
+  }
+  {
+    const crew = turnOn(), svg = node('svg'), line = node('line', { class: 'link on', x1: '10', y1: '-20', x2: '190', y2: '40' }), agent = node('g', { class: 'agent' }), timers = []
+    svg.appendChild(line); svg.appendChild(agent)
+    const light = sparkOn(crew, line, { wait: (fn, ms) => timers.push([fn, ms]) })
+    check('Layout movement: the light runs along the existing map line, from the lead to the agent, in the map\'s own measure', light?.parentNode === svg && light.style.props['--x0'] === '10px' && light.style.props['--y0'] === '-20px' && light.style.props['--x1'] === '190px' && light.style.props['--y1'] === '40px' && light.attrs['aria-hidden'] === 'true')
+    const ring = ringOn(crew, agent, 'bad', 0, { wait: (fn, ms) => timers.push([fn, ms]) })
+    check('Layout movement: the ring opens from the agent\'s own square and says what happened by its colour', ring?.parentNode === agent && ring.attrs['data-k'] === 'bad' && ring.attrs.width === '52' && ring.attrs['aria-hidden'] === 'true')
+    timers.forEach(([fn]) => fn())
+    check('Layout movement: the light and the ring take themselves off the page', timers.every(([, ms]) => ms <= 800) && svg.kids.length === 2 && agent.kids.length === 0)
+  }
+
+  // the whole pass over a drawn page: Home with the numbers at the top, the Needs you panel, a working row, and a small map
+  const drawHome = crew => {
+    const add = (parent, tag, attrs, text) => parent.appendChild(node(tag, attrs, text))
+    const stat = (name, value, attrs = {}) => { const button = add(crew, 'button', { class: 'crew-stat', ...attrs }); add(button, 'small', {}, name); return add(button, 'b', {}, value) }
+    const working = stat('Working', '01'), needs = stat('Needs you', '00')
+    const view = add(crew, 'div', { class: 'crew-view' }), panel = add(view, 'div', { class: 'crew-panel' })
+    const old = add(panel, 'div', { class: 'crew-item' }), oldRow = add(old, 'span', { class: 'crew-line' })
+    add(oldRow, 'span', { class: 'crew-name' }, 'Picture-Maker'); add(oldRow, 'span', { class: 'crew-role' }, 'T-47')
+    const map = add(view, 'div', { class: 'crew-live' }), svg = add(map, 'svg'), line = add(svg, 'line', { class: 'link', x1: '0', y1: '0', x2: '190', y2: '0' })
+    const agent = add(svg, 'g', { class: 'agent', 'data-s': 'idle' }), other = add(svg, 'g', { class: 'agent', 'data-s': 'running' }), lead = add(svg, 'g', { class: 'agent', 'data-s': 'idle' })
+    const arrive = () => {
+      working.textContent = '02'; needs.textContent = '01'; needs.parentNode.attrs['data-alert'] = 'true'; line.attrs.class = 'link on'
+      agent.attrs['data-s'] = 'running'; other.attrs['data-s'] = 'idle'; lead.attrs['data-in'] = 'stuck'
+      const item = add(panel, 'div', { class: 'crew-item' }), row = add(item, 'span', { class: 'crew-line' })
+      add(row, 'span', { class: 'crew-name' }, 'Story-Writer'); add(row, 'span', { class: 'crew-role' }, 'T-51'); add(row, 'span', { class: 'crew-meta' }, '0s')
+      const card = add(panel, 'div', { class: 'crew-card', 'aria-label': 'T-46 Order the paper' }); add(card, 'div', { class: 'crew-rc-head' })
+      const done = add(panel, 'button', { class: 'crew-node' }), doneRow = add(done, 'span', { class: 'crew-line' })
+      add(doneRow, 'span', { class: 'crew-dot', 'data-s': 'done' }); add(doneRow, 'span', { class: 'crew-name' }, 'T-39')
+      return { item, row, card, done }
+    }
+    return { working, needs, svg, panel, old, agent, other, lead, arrive }
+  }
+  const quiet = { frame: () => {}, now: () => 0, wait: () => {}, clock: () => 1000 }
+  const facts = { stuck: new Set(['T-46']) }
+  const movingIn = crew => within(crew).filter(found => /crew-move/.test(found.attrs.class ?? '') || 'data-count' in found.attrs)
+  for (const [why, make] of offs) {
+    const crew = make(), home = drawHome(crew)
+    moveAfterDraw(crew, 'main/home', facts, quiet)
+    const { item, row, card } = home.arrive()
+    moveAfterDraw(crew, 'main/home', facts, quiet)
+    check(`Layout movement: when ${why}, a redraw adds nothing that moves and the numbers are final`, movingIn(crew).length === 0 && home.working.textContent === '02' && home.needs.textContent === '01')
+    const mark = row.kids.find(kid => kid.attrs.class === 'crew-new')
+    check(`Layout movement: when ${why}, what arrived still carries the word 'new', and a stuck task says so`, mark?.textContent === 'new' && row.kids.indexOf(mark) === row.kids.length - 2 && item.querySelectorAll('.crew-new').length === 1 && card.querySelector('.crew-new')?.textContent === 'new · stuck')
+  }
+  {
+    const crew = turnOn(), home = drawHome(crew)
+    moveAfterDraw(crew, 'main/home', facts, quiet)
+    check('Layout movement: the first draw of a screen moves nothing and calls nothing new', within(crew).every(found => !/crew-move|crew-new/.test(found.attrs.class ?? '') && !('data-count' in found.attrs)))
+    const { item, card, done } = home.arrive()
+    moveAfterDraw(crew, 'main/home', facts, quiet)
+    const kinds = within(crew).filter(found => /crew-move/.test(found.attrs.class ?? '')).map(found => `${found.attrs.class.split(' ')[0]}${found.attrs['data-k'] ? `:${found.attrs['data-k']}` : ''}`).sort()
+    check('Layout movement: with movement on, what happened gets its flash, its pass over each arrival, the link light, the rings and counting numbers', JSON.stringify(kinds) === JSON.stringify(['crew-flash', 'crew-ring', 'crew-ring:bad', 'crew-ring:good', 'crew-scan', 'crew-scan:bad', 'crew-scan:good', 'crew-spark']) && home.working.attrs['data-count'] === '01' && home.needs.attrs['data-count'] === '00', kinds.join(', '))
+    check('Layout movement: the ring of an agent that starts waits for the light to land; stuck and finished show at once', home.agent.kids[0]?.style.props['--move-wait'] === '320ms' && home.other.kids[0]?.attrs['data-k'] === 'good' && !('--move-wait' in home.other.kids[0].style.props) && home.lead.kids[0]?.attrs['data-k'] === 'bad')
+    check("Layout movement: each arrival carries one 'new' mark in the colour of what it is, and what was there before carries none", item.querySelector('.crew-new') && !item.querySelector('.crew-new').attrs['data-k'] && card.querySelector('.crew-new')?.attrs['data-k'] === 'bad' && done.querySelector('.crew-new')?.attrs['data-k'] === 'good' && home.old.querySelectorAll('.crew-new').length === 0 && crew.querySelectorAll('.crew-new').length === 3)
+    const count = movingIn(crew).length
+    moveAfterDraw(crew, 'main/home', facts, quiet)
+    check('Layout movement: drawing the same page again repeats no movement and keeps one mark each', movingIn(crew).length === count && crew.querySelectorAll('.crew-new').length === 3)
+    // the page draws the panel afresh (new elements, same words): that is not news
+    const again = node('div', { class: 'crew-item' }), againRow = again.appendChild(node('span', { class: 'crew-line' }))
+    againRow.appendChild(node('span', { class: 'crew-name' }, 'Picture-Maker')); againRow.appendChild(node('span', { class: 'crew-role' }, 'T-47'))
+    home.old.remove(); home.panel.appendChild(again)
+    moveAfterDraw(crew, 'main/home', facts, quiet)
+    check('Layout movement: something drawn afresh with the same words is not taken for news', again.querySelectorAll('.crew-new, .crew-scan').length === 0)
+    moveAfterDraw(crew, 'main/home', facts, { ...quiet, clock: () => 1000 + 6 * 60 * 1000 })
+    check("Layout movement: the 'new' marks go after a few minutes", crew.querySelectorAll('.crew-new').length === 0)
+    // the mark also goes by its own timer, because the page is only drawn again when something changes
+    const timed = turnOn(), there = drawHome(timed), timers = []
+    moveAfterDraw(timed, 'main/home', facts, quiet); there.arrive(); moveAfterDraw(timed, 'main/home', facts, { ...quiet, wait: (fn, ms) => timers.push([fn, ms]) })
+    const longest = timers.filter(([, ms]) => ms === 5 * 60 * 1000)
+    longest.forEach(([fn]) => fn())
+    check("Layout movement: a 'new' mark takes itself off after five minutes without a redraw", longest.length === 3 && timed.querySelectorAll('.crew-new').length === 0)
+    // a calm look: the same events, the pass over an arrival is a wash (same piece, styled by the look), no tracing lines
+    const plain = turnOn(); delete plain.attrs['data-deco']
+    const calm = drawHome(plain)
+    moveAfterDraw(plain, 'main/home', facts, quiet); calm.arrive(); moveAfterDraw(plain, 'main/home', facts, quiet); moveAfterDraw(plain, 'main/inbox', facts, quiet)
+    const plainKinds = [...new Set(within(plain).filter(found => /crew-move/.test(found.attrs.class ?? '')).map(found => found.attrs.class.split(' ')[0]))].sort()
+    check('Layout movement: a look that is not machine-style gets the same events and no tracing lines; a change of screen takes the marks away', JSON.stringify(plainKinds) === JSON.stringify(['crew-flash', 'crew-ring', 'crew-scan', 'crew-spark']) && plain.querySelectorAll('.crew-new').length === 0, plainKinds.join(', '))
+    // T-57: the map on a screen that is only just opened, on another screen, and when a branch is opened: no ring. A ring only when an agent's state changes while you look.
+    for (const [look, deco] of [['a machine look', 'tech'], ['a calm look', undefined]]) {
+      const opened = turnOn(); if (!deco) delete opened.attrs['data-deco']
+      const live = opened.appendChild(node('div', { class: 'crew-live' }))
+      const squares = ['running', 'running', 'running', 'idle', 'stuck'].map(state => live.appendChild(node('g', { class: 'agent', 'data-s': state })))
+      const lines = squares.map((square, index) => live.appendChild(node('line', { class: index < 3 ? 'link on' : 'link' })))
+      const laidOn = () => within(opened).filter(found => /crew-(ring|spark|ping)/.test(found.attrs.class ?? '')).length
+      moveAfterDraw(opened, 'main/home', facts, quiet)
+      const first = laidOn()
+      moveAfterDraw(opened, 'main/home', facts, quiet)
+      const again = laidOn()
+      moveAfterDraw(opened, 'main/live', facts, quiet)
+      const otherScreen = laidOn()
+      const branch = [live.appendChild(node('g', { class: 'agent', 'data-s': 'running', 'data-in': 'running' })), live.appendChild(node('line', { class: 'link on' }))]
+      moveAfterDraw(opened, 'main/live', facts, quiet)
+      const branchOpened = laidOn()
+      check(`Layout first opening: in ${look} the map lays on no ring and no light when a screen is first opened, drawn again, changed, or a branch is opened`, first === 0 && again === 0 && otherScreen === 0 && branchOpened === 0 && branch.every(piece => piece.kids.length === 0) && lines.length === 5, `${first} ${again} ${otherScreen} ${branchOpened}`)
+      squares[3].attrs['data-s'] = 'running'
+      moveAfterDraw(opened, 'main/live', facts, quiet)
+      check(`Layout first opening: in ${look} an agent that starts working while you look gets exactly one ring, on its own square`, laidOn() === 1 && squares[3].kids.length === 1 && /^crew-ring /.test(squares[3].kids[0].attrs.class) && squares.filter(square => square.kids.length).length === 1, String(laidOn()))
+    }
+    // another screen in a machine look: the panels trace, and nothing there is called new
+    const next = turnOn(), other = drawHome(next)
+    moveAfterDraw(next, '', facts, quiet); moveAfterDraw(next, 'main/home', facts, quiet)
+    check('Layout movement: nothing traces when the page first opens', within(next).every(found => !/crew-trace/.test(found.attrs.class ?? '')))
+    other.arrive(); moveAfterDraw(next, 'main/inbox', facts, quiet)
+    const traced = within(next).filter(found => /crew-trace/.test(found.attrs.class ?? ''))
+    check('Layout movement: on a change of screen the outlines trace once each, and a change of screen is not taken for an arrival', traced.length === 3 && traced.every(piece => piece.kids.length === 4) && traced.map(piece => piece.parentNode.attrs.class).sort().join(' ') === 'crew-card crew-live crew-panel' && within(next).every(found => !/crew-new|crew-scan/.test(found.attrs.class ?? '')))
+    // movement is switched off while pieces are on the page: the next draw takes them all off, the marks stay
+    const live = turnOn(), busy = drawHome(live)
+    moveAfterDraw(live, 'main/home', facts, quiet); busy.arrive(); moveAfterDraw(live, 'main/home', facts, quiet)
+    page.setPrefs({ motion: false }); live.attrs['data-still'] = 'true'
+    moveAfterDraw(live, 'main/home', facts, { ...quiet, wait: never, frame: never })
+    check('Layout movement: switching movement off takes every moving piece off at the next draw and keeps the words', movingIn(live).length === 0 && live.querySelectorAll('.crew-new').length === 3 && busy.needs.textContent === '01')
+    // Layout goes back to Today: everything the movement put on the page is taken off again
+    page.setPrefs({ layout: 'next', motion: true }); delete live.attrs['data-still']
+    busy.working.textContent = '03'; moveAfterDraw(live, 'main/home', facts, quiet)
+    moveClear(live)
+    check("Layout movement: going back to Today takes off every piece, running number and 'new' mark", movingIn(live).length === 0 && live.querySelectorAll('.crew-new').length === 0)
+  }
+
+  // -- with Layout on Today the hook does nothing at all: the drawn page is the same, element for element
+  {
+    const untouched = today(), plainHome = drawHome(untouched); plainHome.arrive()
+    const crew = today(), home = drawHome(crew)
+    const first = written(crew)
+    moveAfterDraw(crew, 'main/home', facts, { frame: never, now: never, wait: never, clock: never })
+    check('Layout movement: with Today the first pass over a drawn page changes nothing', written(crew) === first)
+    home.arrive()
+    moveAfterDraw(crew, 'main/home', facts, { frame: never, now: never, wait: never, clock: never })
+    moveAfterDraw(crew, 'main/inbox', facts, { frame: never, now: never, wait: never, clock: never })
+    check('Layout movement: with Today, after something arrives and the screen changes, the page is the same as one the hook never saw', written(crew) === written(untouched) && !/crew-new|crew-move|data-count|crew-flash|crew-scan|crew-ring|crew-spark|crew-trace/.test(written(crew)))
+    const number = node('b', {}, '07'), host = node('g'), line = host.appendChild(node('line', { class: 'link on' }))
+    check('Layout movement: with Today no single piece can be started either', countTo(number, '03', '07', crew, { frame: never, now: never, wait: never }) === false && !('data-count' in number.attrs) && moveTemp(crew, host, 'crew-flash', 960, { wait: never }) === null && sparkOn(crew, line, { wait: never }) === null && ringOn(crew, host, '', 0, { wait: never }) === null && host.kids.length === 1)
+    // even on a frame that wrongly carried the marker, the saved choice decides
+    const marked = frameOf(), markedHome = drawHome(marked), start = written(marked)
+    moveAfterDraw(marked, 'main/home', facts, quiet); markedHome.arrive(); const arrived = written(marked); moveAfterDraw(marked, 'main/home', facts, quiet)
+    check('Layout movement: the saved Layout choice decides, not what the page frame says', start !== arrived && written(marked) === arrived)
+  }
+  // the page's own call: its first line leaves when the Layout is Today, before anything is read or made
+  const hook = /afterDraw\(\(\) => \{\n\s*if \(!improved\(\)\) return undefined\n/.test(source)
+  const firstLines = ['const moveAfterDraw = (crew, screen, facts = {}, tools = {}) => {\n    if (!improved() ||', 'const countTo = (el, from, to, crew, tools = {}) => {\n    if (!improved()) return false', "const moveTemp = (crew, host, name, ms, { kind, parts = 0, svg, wait = (fn, time) => setTimeout(fn, time) } = {}) => {\n    if (!improved() ||"]
+  check('Layout movement: the hook in the page and every piece of it leave on their first line when the Layout is Today', hook && firstLines.every(piece => source.includes(piece)) && (source.match(/afterDraw\(/g) ?? []).length === 1)
+  check('Layout movement: the script asks the same three things before it moves anything: Improved, the Movement switch, the computer', source.includes("const moveOn = crew => improved() && prefs.motion !== false && crew?.getAttribute?.('data-still') !== 'true' && !reducedMotion()") && source.includes("window.matchMedia?.('(prefers-reduced-motion: reduce)')"))
+
+  if (saved === undefined) store.delete(PREFS); else store.set(PREFS, saved)
+}
+
+
+// ==== T-238: pause, stop and resume are immediate owner actions. ====
+{
+  let page, active
+  let effects = []
+  const source = readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
+  globalThis.document = { hidden: false }
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = active.at++; if (!(at in active.hooks)) active.hooks[at] = { current: start }; return active.hooks[at] },
+    useEffect: (fn, deps) => { fn.deps = deps; effects.push(fn) }, useMemo: make => make() })) } }
+  new Function(source)()
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const buttons = tree => all(tree).filter(node => node.type === 'button')
+  const buttonBy = (tree, words) => buttons(tree).find(node => text(node) === words)
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; return Component(props) } }
+  const draw = node => {
+    if (!node || typeof node !== 'object') return node
+    if (typeof node.type === 'function') return draw(node.type({ ...node.props, children: node.children }))
+    return { ...node, children: (node.children ?? []).map(draw) }
+  }
+  const settle = () => new Promise(resolve => setTimeout(resolve, 20))
+  const runEffects = () => { const waiting = effects; effects = []; return waiting.map(fn => fn()).filter(cleanup => typeof cleanup === 'function') }
+  const { interpret, hearSpoken, asked, Page, CommandBar, QueenChat } = page
+  const base = { ...state, team: state.agents, approvals: [] }
+
+  // The exact short words, for the collective that is selected now. Typed or spoken.
+  for (const words of ['pause', 'pause work', 'pause the work', 'stop work', 'pause everything']) {
+    const got = interpret(words, base)
+    check(`T-238 "${words}" is the owner stop for this collective`, got?.kind === 'stopall' && !got.company && typeof got.say === 'string' && got.say.trim().length > 0, JSON.stringify(got))
+  }
+  for (const words of ['resume', 'resume work', 'resume everything', 'resume all', 'resume now', 'resume please']) {
+    const got = interpret(words, base)
+    check(`T-238 "${words}" is the owner resume, with the plain words`, got?.kind === 'resume' && !got.company && got.say === 'Let the Queen run again', JSON.stringify(got))
+  }
+  for (const words of ['pause the report', 'resume the report', 'resume writing the notes', 'stop Tester', 'carry on', 'continue']) {
+    const got = interpret(words, base)
+    check(`T-238 "${words}" is ordinary work, never a stop or a resume`, got?.kind === 'task' && !got.company, JSON.stringify(got))
+  }
+  for (const words of ['pause reverse works', 'resume reverse works']) {
+    const named = interpret(words, base)
+    check(`T-238 "${words}" does not target another collective`, named?.kind === 'task' && !named.company, JSON.stringify(named))
+  }
+
+  // Hands-free reaches exactly one owner action and never makes a task of it.
+  {
+    const calls = []
+    const stopWords = 'Stopped 1 run and kept 1 task from starting. Nothing was added to your project or removed.'
+    const resumeWords = 'Everything you stopped can carry on.'
+    const deps = { answer: async () => {}, run: async meaning => { calls.push(['run', meaning.kind]); return meaning.kind === 'resume' ? resumeWords : stopWords }, off: () => {} }
+    asked(null)
+    const spokenStop = await hearSpoken('pause work', base, deps)
+    check('T-238 spoken "pause work" runs exactly one stop and says the server words', JSON.stringify(calls) === JSON.stringify([['run', 'stopall']]) && spokenStop === stopWords, JSON.stringify({ calls, spokenStop }))
+    calls.length = 0
+    asked(null)
+    const spokenResume = await hearSpoken('resume work', base, deps)
+    check('T-238 spoken "resume work" runs exactly one resume and says the server words', JSON.stringify(calls) === JSON.stringify([['run', 'resume']]) && spokenResume === resumeWords, JSON.stringify({ calls, spokenResume }))
+    calls.length = 0
+    asked(null)
+    await hearSpoken('carry on', base, deps)
+    check('T-238 spoken "carry on" is not a hidden resume', calls.length === 0, JSON.stringify(calls))
+  }
+
+  // The page's own actions and the command bar, with only fetch faked, as a browser would use them.
+  const pageState = {
+    company: 'main', companies: [{ id: 'main', name: 'Main' }],
+    agents: [{ name: 'Manager', cli: 'dsh', running: [] }], team: [{ name: 'Manager', cli: 'dsh' }],
+    tasks: [], approvals: [], workers: [{ id: 'w1', status: 'running' }],
+    projects: [], goals: [], routines: [], statuses: ['todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'],
+    runners: [], rules: [], dsh: { models: [] }, modelBook: { models: [], uses: [] }, settings: {}, now: '2026-12-07T12:00:00.000Z', voice: { installed: false },
+  }
+  const calls = []
+  const stopWords = 'Stopped 1 run and kept 1 task from starting. Nothing was added to your project or removed. Comment on a task to let it carry on.'
+  const resumeWords = 'Everything you stopped can carry on.'
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options })
+    if (/\/crew\/api\/state\?/.test(url)) return { ok: true, json: async () => pageState }
+    if (/\/crew\/api\/stop-everything\?/.test(url)) return { ok: true, json: async () => ({ stopped: 1, held: 1, groups: [], words: stopWords }) }
+    if (/\/crew\/api\/resume\?/.test(url)) return { ok: true, json: async () => ({ resumed: 1, words: resumeWords }) }
+    return { ok: true, json: async () => ({}) }
+  }
+  const pageHooks = []
+  const renderPage = props => { active = { hooks: pageHooks, at: 0 }; effects = []; return Page(props) }
+  renderPage({})
+  const pageCleanups = runEffects()
+  await settle()
+  pageCleanups.forEach(cleanup => cleanup())
+  effects = []
+  const pageTree = renderPage({})
+  const homeNode = all(pageTree).find(node => node.type === page.Home)
+  check('T-238 the page gives the command bar its real actions', Boolean(homeNode?.props?.actions?.run), JSON.stringify({ found: Boolean(homeNode), type: homeNode?.type?.name }))
+  const bar = mount(CommandBar)
+  const barProps = { state: pageState, actions: homeNode.props.actions, big: true, focusRef: { current: null }, micRef: { current: null } }
+  const typeIn = (tree, label, value) => all(tree).find(node => (node.type === 'input' || node.type === 'textarea') && node.props['aria-label'] === label).props.onChange({ target: { value } })
+
+  calls.length = 0
+  typeIn(bar(barProps), 'Say or type what you want', 'pause work')
+  buttonBy(bar(barProps), 'Send').props.onClick()
+  await settle()
+  const pausePosts = calls.filter(call => call.options?.method === 'POST')
+  check('T-238 typed "pause work" posts the stop once, makes no task, and shows the server words',
+    pausePosts.length === 1 && /\/crew\/api\/stop-everything\?/.test(pausePosts[0].url) && !calls.some(call => /\/crew\/api\/tasks\?/.test(call.url) && call.options?.method === 'POST') && text(bar(barProps)).includes(stopWords),
+    JSON.stringify({ posts: pausePosts.map(call => call.url), shown: text(bar(barProps)) }))
+
+  calls.length = 0
+  typeIn(bar(barProps), 'Say or type what you want', 'resume work')
+  buttonBy(bar(barProps), 'Send').props.onClick()
+  await settle()
+  const resumePosts = calls.filter(call => call.options?.method === 'POST')
+  check('T-238 typed "resume work" posts the resume once, makes no task, and shows the server words',
+    resumePosts.length === 1 && /\/crew\/api\/resume\?/.test(resumePosts[0].url) && !calls.some(call => /\/crew\/api\/tasks\?/.test(call.url) && call.options?.method === 'POST') && text(bar(barProps)).includes(resumeWords),
+    JSON.stringify({ posts: resumePosts.map(call => call.url), shown: text(bar(barProps)) }))
+
+  // Queen chat sends these even while the Queen has no tool or model; ordinary questions wait for set-up.
+  const offChat = { queen: { off: true, settings: { cli: '', model: '' }, chat: [] } }
+  const chat = mount(QueenChat)
+  const ask = async words => {
+    let tree = draw(chat(offChat))
+    typeIn(tree, 'Your question for the Queen', words)
+    tree = draw(chat(offChat))
+    all(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+    await settle()
+  }
+  calls.length = 0
+  await ask('pause work')
+  const pauseChat = calls.filter(call => call.options?.method === 'POST')
+  check('T-238 Queen chat sends "pause work" even when the Queen is off, and sends no task',
+    pauseChat.length === 1 && /\/crew\/api\/queen\/chat\?/.test(pauseChat[0].url) && JSON.parse(pauseChat[0].options.body).text === 'pause work' && !calls.some(call => /\/crew\/api\/tasks\?/.test(call.url) && call.options?.method === 'POST'),
+    JSON.stringify(pauseChat.map(call => ({ url: call.url, body: call.options.body }))))
+  calls.length = 0
+  await ask('What is happening?')
+  check('T-238 Queen chat still sends no ordinary question while the Queen is off', calls.filter(call => call.options?.method === 'POST').length === 0, JSON.stringify(calls.map(call => call.url)))
+}
+
+// ==== T-242: pause and yes pass a waiting ordinary answer, and a late answer cannot hide the stop. ====
+{
+  let page, active
+  const source = readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
+  globalThis.document = { hidden: false }
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = active.at++; if (!(at in active.hooks)) active.hooks[at] = { current: start }; return active.hooks[at] },
+    useEffect() {}, useMemo: make => make() })) } }
+  new Function(source)()
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const buttons = tree => all(tree).filter(node => node.type === 'button')
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; return Component(props) } }
+  const draw = node => {
+    if (!node || typeof node !== 'object') return node
+    if (typeof node.type === 'function') return draw(node.type({ ...node.props, children: node.children }))
+    return { ...node, children: (node.children ?? []).map(draw) }
+  }
+  const settle = () => new Promise(resolve => setTimeout(resolve, 20))
+  const { QueenChat } = page
+
+  // An on Queen. The first ordinary question never answers on its own: only this test can release it.
+  const settings = { cli: 'chosen-tool', model: 'chosen-model' }
+  const ordinaryQuestion = 'What is happening?'
+  const warningWords = 'This would stop every running agent and hold every waiting task in this collective. Say yes to do it, or no to leave it.'
+  const stopWords = 'Stopped 2 runs and held 1 task. Nothing was added to your project or removed.'
+  const lateWords = 'The team is busy with the ordinary answer that must not hide the stop.'
+  const pauseChat = [{ from: 'you', text: ordinaryQuestion }, { from: 'Queen', text: warningWords }]
+  const pauseQueen = { settings, chat: pauseChat, confirming: true }
+  const yesChat = [...pauseChat, { from: 'you', text: 'yes' }, { from: 'Queen', text: stopWords }]
+  const yesQueen = { settings, chat: yesChat, confirming: false }
+  const lateQueen = { settings, chat: [{ from: 'Queen', text: lateWords }], confirming: false }
+  const calls = []
+  let releaseOrdinary
+  globalThis.fetch = (url, options) => {
+    calls.push({ url, options })
+    const body = options?.body ? JSON.parse(options.body) : {}
+    if (body.text === 'pause work') return Promise.resolve({ ok: true, json: async () => ({ queen: pauseQueen }) })
+    if (body.text === 'yes') return Promise.resolve({ ok: true, json: async () => ({ queen: yesQueen }) })
+    return new Promise(resolve => { releaseOrdinary = () => resolve({ ok: true, json: async () => ({ queen: lateQueen }) }) })
+  }
+
+  const onState = { queen: { settings: { ...settings }, chat: [] } }
+  const onProps = { state: onState }
+  const chat = mount(QueenChat)
+  const ask = words => {
+    let tree = draw(chat(onProps))
+    all(tree).find(node => node.type === 'textarea' && node.props['aria-label'] === 'Your question for the Queen').props.onChange({ target: { value: words } })
+    tree = draw(chat(onProps))
+    all(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+    return draw(chat(onProps))
+  }
+  const posts = () => calls.filter(call => call.options?.method === 'POST')
+  const bodyOf = call => JSON.parse(call.options.body)
+
+  let tree = ask(ordinaryQuestion)
+  await settle()
+  check('T-242 an ordinary question is one POST and the chat stays asking while it waits',
+    posts().length === 1 && /\/crew\/api\/queen\/chat\?/.test(posts()[0].url) && bodyOf(posts()[0]).text === ordinaryQuestion && buttons(tree).some(node => text(node) === 'Asking…') && buttons(tree).some(node => node.props.type === 'submit' && node.props.disabled === true), JSON.stringify({ posts: posts().map(call => ({ url: call.url, body: call.options.body })), shown: text(tree) }))
+
+  // Pause must go through while that ordinary answer is still outstanding.
+  tree = ask('pause work')
+  await settle()
+  tree = draw(chat(onProps))
+  check('T-242 Queen chat sends "pause work" while an ordinary answer is outstanding and makes no task',
+    posts().length === 2 && bodyOf(posts()[1]).text === 'pause work' && !calls.some(call => /\/crew\/api\/tasks\?/.test(call.url)),
+    JSON.stringify({ posts: posts().map(call => ({ url: call.url, body: call.options.body })), shown: text(tree) }))
+
+  check('T-242 the pause answer asks for a yes before anything stops', text(tree).includes('Say yes to do it'), text(tree))
+
+  // Yes must also go through while the ordinary answer is still outstanding.
+  tree = ask('yes')
+  await settle()
+  tree = draw(chat(onProps))
+  check('T-242 Queen chat sends "yes" while the ordinary answer is outstanding and makes no task',
+    posts().length === 3 && bodyOf(posts()[2]).text === 'yes' && !calls.some(call => /\/crew\/api\/tasks\?/.test(call.url)),
+    JSON.stringify({ posts: posts().map(call => ({ url: call.url, body: call.options.body })), shown: text(tree) }))
+  check('T-242 the stop result is shown before the ordinary answer returns', text(tree).includes(stopWords), text(tree))
+
+  // The ordinary answer now arrives late. It must not replace the stop the owner just made.
+  if (typeof releaseOrdinary === 'function') releaseOrdinary()
+  await settle()
+  await settle()
+  tree = draw(chat(onProps))
+  check('T-242 a late ordinary answer does not hide the stop result',
+    text(tree).includes(stopWords) && !text(tree).includes(lateWords) && text(tree).includes('Stopped 2 runs'),
+    JSON.stringify({ shown: text(tree), released: typeof releaseOrdinary === 'function' }))
+}
+
+// ==== T-250: a new Queen conversation keeps the returned history and cannot overlap chat requests. ====
+{
+  let page, active
+  const source = readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = active.at++; if (!(at in active.hooks)) active.hooks[at] = { current: start }; return active.hooks[at] },
+    useEffect() {}, useMemo: make => make() })) } }
+  new Function(source)()
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const buttons = tree => all(tree).filter(node => node.type === 'button')
+  const buttonBy = (tree, words) => buttons(tree).find(node => text(node) === words)
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; return Component(props) } }
+  const draw = node => {
+    if (!node || typeof node !== 'object') return node
+    if (typeof node.type === 'function') return draw(node.type({ ...node.props, children: node.children }))
+    return { ...node, children: (node.children ?? []).map(draw) }
+  }
+  const settle = () => new Promise(resolve => setTimeout(resolve, 20))
+  const settings = { cli: 'chosen-tool', model: 'chosen-model' }
+  const earlier = [{ from: 'you', text: 'Keep this question readable.' }, { from: 'Queen', text: 'Keep this answer readable.' }]
+  const ordinaryQueen = { settings, chat: [...earlier, { from: 'you', text: 'What is happening?' }, { from: 'Queen', text: 'The ordinary answer.' }] }
+  const freshQueen = { settings, chat: [...ordinaryQueen.chat, { from: 'Queen', text: 'This is a fresh tool session.' }] }
+  const calls = []
+  let releaseOrdinary, releaseNew
+  globalThis.fetch = (url, options) => {
+    calls.push({ url, options })
+    if (/\/crew\/api\/queen\/chat\/new\?/.test(url)) return new Promise(resolve => { releaseNew = () => resolve({ ok: true, json: async () => ({ queen: freshQueen }) }) })
+    return new Promise(resolve => { releaseOrdinary = () => resolve({ ok: true, json: async () => ({ queen: ordinaryQueen }) }) })
+  }
+  const props = { state: { queen: { settings, chat: earlier } } }
+  const chat = mount(page.QueenChat)
+  let tree = draw(chat(props))
+  const start = () => buttons(tree).find(node => text(node) === 'Start a new conversation' || text(node) === 'Starting…')
+  check('T-250 Queen chat has the exact plain-language new-conversation control', buttonBy(tree, 'Start a new conversation')?.props.type === 'button' && start()?.props.disabled === false, JSON.stringify(start()?.props))
+  check('T-250 the history reassurance is persistent plain language', text(tree).includes('Your earlier messages will still be here to read.'), text(tree))
+
+  all(tree).find(node => node.type === 'textarea' && node.props['aria-label'] === 'Your question for the Queen').props.onChange({ target: { value: 'What is happening?' } })
+  tree = draw(chat(props))
+  all(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  tree = draw(chat(props))
+  check('T-250 new conversation is disabled while a Queen question is in flight', start()?.props.disabled === true && calls.length === 1 && text(tree).includes('Keep this answer readable.'), JSON.stringify({ disabled: start()?.props.disabled, calls: calls.map(call => call.url) }))
+  start().props.onClick()
+  check('T-250 the in-flight guard sends no new-conversation request', calls.length === 1, JSON.stringify(calls.map(call => call.url)))
+
+  releaseOrdinary()
+  await settle()
+  tree = draw(chat(props))
+  check('T-250 new conversation becomes available after the Queen answer', start()?.props.disabled === false && text(tree).includes('The ordinary answer.'), text(tree))
+  let focused = 0
+  const questionField = all(tree).find(node => node.type === 'textarea' && node.props['aria-label'] === 'Your question for the Queen')
+  questionField.props.ref.current = { focus: () => { focused++ } }
+  start().props.onClick()
+  tree = draw(chat(props))
+  const newPosts = calls.filter(call => call.options?.method === 'POST' && /\/crew\/api\/queen\/chat\/new\?/.test(call.url))
+  check('T-250 the control sends POST queen/chat/new', newPosts.length === 1 && calls.length === 2, JSON.stringify(calls.map(call => ({ url: call.url, method: call.options?.method }))))
+  check('T-250 its own request shows Starting and disables the control without erasing visible messages', buttonBy(tree, 'Starting…')?.props.disabled === true && !buttonBy(tree, 'Start a new conversation') && earlier.every(entry => text(tree).includes(entry.text)) && text(tree).includes('Your earlier messages will still be here to read.'), text(tree))
+  start().props.onClick()
+  check('T-250 its own in-flight guard prevents a duplicate request', calls.filter(call => /\/crew\/api\/queen\/chat\/new\?/.test(call.url)).length === 1, JSON.stringify(calls.map(call => call.url)))
+
+  releaseNew()
+  await settle()
+  tree = draw(chat(props))
+  check('T-250 the returned Queen view keeps earlier messages and shows the fresh session', earlier.every(entry => text(tree).includes(entry.text)) && text(tree).includes('The ordinary answer.') && text(tree).includes('This is a fresh tool session.') && start()?.props.disabled === false && text(tree).includes('Your earlier messages will still be here to read.'), text(tree))
+  check('T-250 success focuses the existing question field', focused === 1 && buttonBy(tree, 'Start a new conversation')?.props.disabled === false, JSON.stringify({ focused, shown: text(tree) }))
+}
+
+// ==== T-272: typed or button yes/no finishes a confirmed resume, and only an explicit answer can finish it. ====
+{
+  let page, active, effects = []
+  const source = readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = { current: start }; return hooks[at] },
+    useEffect: (fn, deps) => { fn.deps = deps; effects.push(fn) }, useMemo: make => make() })) } }
+  new Function(source)()
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const buttons = tree => all(tree).filter(node => node.type === 'button')
+  const buttonBy = (tree, words) => buttons(tree).find(node => text(node) === words)
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; effects = []; return Component(props) } }
+  const settle = () => new Promise(resolve => setTimeout(resolve, 20))
+  const runEffects = () => { const waiting = effects; effects = []; return waiting.map(fn => fn()).filter(cleanup => typeof cleanup === 'function') }
+  const ok = value => ({ ok: true, json: async () => value })
+  const deferred = value => { let release; const promise = new Promise(resolve => { release = () => resolve(ok(value)) }); return { promise, release } }
+  const pageState = {
+    company: 'main', companies: [{ id: 'main', name: 'Main' }, { id: 'other', name: 'Other' }],
+    agents: [{ name: 'Manager', cli: 'dsh', running: [] }], team: [{ name: 'Manager', cli: 'dsh' }],
+    tasks: [], approvals: [], workers: [], projects: [], goals: [], routines: [], statuses: ['todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'],
+    runners: [], rules: [], dsh: { models: [] }, modelBook: { models: [], uses: [] }, settings: {}, now: '2026-12-08T12:00:00.000Z', voice: { installed: false },
+  }
+  const calls = []
+  let resumeReply = async () => ok({ confirming: false, words: 'The Queen can run again.' })
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options })
+    if (/\/crew\/api\/state\?/.test(url)) return ok(pageState)
+    if (/\/crew\/api\/resume\?/.test(url)) return resumeReply(url, options)
+    return ok({})
+  }
+  const pageHooks = []
+  const renderPage = props => { active = { hooks: pageHooks, at: 0 }; effects = []; return page.Page(props) }
+  renderPage({})
+  const pageCleanups = runEffects()
+  await settle()
+  pageCleanups.forEach(cleanup => cleanup())
+  effects = []
+  const pageTree = renderPage({})
+  const homeNode = all(pageTree).find(node => node.type === page.Home)
+  const actions = homeNode.props.actions
+  const makeBar = () => {
+    const bar = mount(page.CommandBar)
+    const props = { state: pageState, actions, big: true, focusRef: { current: null }, micRef: { current: null } }
+    let tree
+    const draw = (next = props) => { tree = bar(next); return tree }
+    const box = () => all(tree).find(node => node.type === 'textarea' && node.props['aria-label'] === 'Say or type what you want')
+    const type = words => { box().props.onChange({ target: { value: words } }); return draw() }
+    const enter = () => box().props.onKeyDown({ key: 'Enter', preventDefault() {}, target: { blur() {} } })
+    draw()
+    return { draw, type, enter, props, box: () => box() }
+  }
+  const resumes = () => calls.filter(call => /\/crew\/api\/resume\?/.test(call.url))
+  const bodies = () => resumes().map(call => call.options.body === undefined ? undefined : JSON.parse(call.options.body))
+  const noOtherAction = () => !calls.some(call => (/\/crew\/api\/tasks\?/.test(call.url) && call.options?.method === 'POST') || /\/crew\/api\/queen\/chat/.test(call.url))
+
+  const yesBar = makeBar()
+  const firstYes = deferred({ confirming: true, held: 2, words: 'This would let 2 held tasks start again. Some will wait for a free place. Send yes to release them, or no to leave them held.' })
+  resumeReply = () => firstYes.promise
+  calls.length = 0
+  yesBar.type('resume')
+  buttonBy(yesBar.draw(), 'Send').props.onClick()
+  buttonBy(yesBar.draw(), 'Send')?.props.onClick()
+  let tree = yesBar.draw()
+  check('T-272 resume starts once, with no request body, and shows a clear waiting state', resumes().length === 1 && bodies()[0] === undefined && text(tree).includes('Checking what is waiting to start…') && yesBar.box().props.disabled === true, JSON.stringify({ bodies: bodies(), shown: text(tree) }))
+  firstYes.release()
+  await settle()
+  tree = yesBar.draw()
+  const capacityWords = 'This would let 2 held tasks start again. Some will wait for a free place. Send yes to release them, or no to leave them held.'
+  check('T-272 the confirmation shows the combined count and the server capacity words without sending again', resumes().length === 1 && text(tree).includes('2 stopped tasks or paused agents') && text(tree).includes(capacityWords) && text(tree).includes('Choose yes or no.'), text(tree))
+  check('T-272 explicit yes and no controls and typed answers are offered while resume waits', buttonBy(tree, 'Yes, let them carry on')?.props.disabled === false && buttonBy(tree, 'No, leave them as they are')?.props.disabled === false && !buttonBy(tree, 'Send') && yesBar.box().props.disabled === false, JSON.stringify(buttons(tree).map(node => [text(node), node.props.disabled])))
+
+  yesBar.type('start a task')
+  yesBar.enter()
+  check('T-272 other input while the question waits sends no resume, task or Queen chat', resumes().length === 1 && noOtherAction(), JSON.stringify(calls.map(call => ({ url: call.url, body: call.options.body }))))
+  const confirmedYes = deferred({ confirming: false, released: 2, words: 'Released 2 held tasks and unpaused 0 agents. Some will wait for a free place.' })
+  resumeReply = () => confirmedYes.promise
+  yesBar.type('yes')
+  yesBar.enter()
+  tree = yesBar.draw()
+  yesBar.enter()
+  buttonBy(tree, 'Yes, let them carry on').props.onClick()
+  tree = yesBar.draw()
+  check('T-272 typed yes sends exactly one follow-up with exactly yes true despite typed and button duplicates', resumes().length === 2 && JSON.stringify(bodies()) === JSON.stringify([undefined, { yes: true }]), JSON.stringify(bodies()))
+  check('T-272 both answers and the input are disabled and the question stays clear while yes is sent', buttonBy(tree, 'Yes, let them carry on')?.props.disabled === true && buttonBy(tree, 'No, leave them as they are')?.props.disabled === true && yesBar.box().props.disabled === true && text(tree).includes('Starting them…') && text(tree).includes(capacityWords), text(tree))
+  confirmedYes.release()
+  await settle()
+  buttonBy(tree, 'Yes, let them carry on').props.onClick()
+  tree = yesBar.draw()
+  check('T-272 yes shows the final server words, closes the question and ignores an old button', resumes().length === 2 && text(tree).includes('Released 2 held tasks and unpaused 0 agents. Some will wait for a free place.') && !buttonBy(tree, 'Yes, let them carry on') && !buttonBy(tree, 'No, leave them as they are') && noOtherAction(), JSON.stringify({ shown: text(tree), calls: calls.map(call => call.url) }))
+  check('T-272 both resume requests stay in the same collective', resumes().every(call => /[?&]c=main$/.test(call.url)), JSON.stringify(resumes().map(call => call.url)))
+
+  const noBar = makeBar()
+  const firstNo = deferred({ confirming: true, held: 1, words: 'This would let 1 held task start again. Send yes to release it, or no to leave it held.' })
+  resumeReply = () => firstNo.promise
+  calls.length = 0
+  noBar.type('resume')
+  buttonBy(noBar.draw(), 'Send').props.onClick()
+  firstNo.release()
+  await settle()
+  tree = noBar.draw()
+  check('T-272 one held item uses the singular combined count and keeps the exact server words', text(tree).includes('1 stopped task or paused agent') && text(tree).includes('This would let 1 held task start again. Send yes to release it, or no to leave it held.'), text(tree))
+  const confirmedNo = deferred({ confirming: false, words: 'Left them held. The Queen can run again.' })
+  resumeReply = () => confirmedNo.promise
+  noBar.type('no')
+  noBar.enter()
+  tree = noBar.draw()
+  noBar.enter()
+  buttonBy(tree, 'No, leave them as they are').props.onClick()
+  check('T-272 typed no sends exactly one follow-up with exactly yes false despite typed and button duplicates', resumes().length === 2 && JSON.stringify(bodies()) === JSON.stringify([undefined, { yes: false }]), JSON.stringify(bodies()))
+  check('T-272 no uses the reviewed in-progress words', text(tree).includes('Leaving them as they are…'), text(tree))
+  confirmedNo.release()
+  await settle()
+  tree = noBar.draw()
+  check('T-272 no shows the server refusal words and makes no task or Queen chat request', text(tree).includes('Left them held. The Queen can run again.') && !buttonBy(tree, 'Yes, let them carry on') && noOtherAction(), JSON.stringify({ shown: text(tree), calls: calls.map(call => call.url) }))
+
+  const staleBar = makeBar()
+  const staleQuestion = deferred({ confirming: true, held: 3, words: 'This would let 3 held tasks start again.' })
+  resumeReply = () => staleQuestion.promise
+  calls.length = 0
+  staleBar.type('resume')
+  buttonBy(staleBar.draw(), 'Send').props.onClick()
+  staleQuestion.release()
+  await settle()
+  const staleYes = deferred({ confirming: false, words: 'This late answer must not be shown.' })
+  resumeReply = () => staleYes.promise
+  staleBar.type('yes')
+  staleBar.enter()
+  const otherProps = { ...staleBar.props, state: { ...pageState, company: 'other' } }
+  tree = staleBar.draw(otherProps)
+  staleYes.release()
+  await settle()
+  tree = staleBar.draw(otherProps)
+  check('T-272 a late confirmation from another collective is ignored', !text(tree).includes('This late answer must not be shown.') && !text(tree).includes('3 stopped tasks or paused agents') && !buttonBy(tree, 'Yes, let them carry on') && resumes().length === 2 && noOtherAction(), JSON.stringify({ shown: text(tree), calls: calls.map(call => call.url) }))
+
+  const modelBar = makeBar(), modelWords = '2 agents will start on First tool · Second model'
+  resumeReply = async () => ok({ confirming: true, held: 2, words: modelWords })
+  calls.length = 0
+  modelBar.type('resume')
+  buttonBy(modelBar.draw(), 'Send').props.onClick()
+  await settle()
+  const modelTree = modelBar.draw(), modelStatus = all(modelTree).find(node => node.type === 'span' && node.props.role === 'status')
+  check('T-289 Resume visibly renders the exact model-count warning with both owner choices', text(modelStatus).includes(`2 stopped tasks or paused agents — ${modelWords}`) && buttonBy(modelTree, 'Yes, let them carry on')?.props.disabled === false && buttonBy(modelTree, 'No, leave them as they are')?.props.disabled === false && resumes().length === 1, text(modelTree))
+}
+
+
+// ==== T-259: consecutive thinking folds in every run readout. ====
+{
+  let page, active
+  const source = readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = active.at++; if (!(at in active.hooks)) active.hooks[at] = { current: start }; return active.hooks[at] },
+    useEffect() {}, useMemo: make => make() })) } }
+  new Function(source)()
+  const { isThinking, activityGroups, visibleActivityCount, visibleLastLine, thinkingLineCount, ActivityEvents, setPrefs: setPagePrefs } = page
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const draw = node => {
+    if (!node || typeof node !== 'object') return node
+    if (typeof node.type === 'function') return draw(node.type({ ...node.props, children: node.children }))
+    return { ...node, children: (node.children ?? []).map(draw) }
+  }
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; return draw(Component(props)) } }
+  const event = (n, kind, words, more = {}) => ({ n, kind, text: words, at: `2026-12-08T12:00:${String(n).padStart(2, '0')}.000Z`, ...more })
+  const details = tree => all(tree).filter(node => node.type === 'details')
+  const thinkingOf = tree => details(tree).find(node => /crew-thinking/.test(node.props.className ?? ''))
+  const resultOf = tree => details(tree).find(node => /crew-result-fold/.test(node.props.className ?? ''))
+
+  check('T-259 new thinking and legacy notes fold, while every ordinary activity kind stays visible',
+    isThinking(event(1, 'thinking', 'a fragment')) && isThinking(event(1, 'thinking', 'Error: still a thinking event')) && isThinking(event(1, 'note', 'I should check the files'))
+    && ['say', 'tool', 'result', 'info', 'error'].every(kind => !isThinking(event(1, kind, 'Error: never infer thinking from another kind'))))
+  check('T-259 only the reviewed anchored legacy-note exceptions stay visible', [
+    'Error: 401 Unauthorized', 'Fatal: stopped', 'Exception: failed', 'Warning: check this', 'Warn: check this', 'warning: capitals do not matter',
+    'Traceback (most recent call last):', 'I cannot do that', "I can't do that", 'I can’t do that', 'I will not do that', "I won't do that", 'I won’t do that', 'I am unable to do that',
+    'Sorry, I cannot do that', "Sorry but I can't do that", "I'm sorry, but I won’t do that", 'I’m sorry I am unable to do that', 'I am sorry, but I will not do that',
+    'Session abc-123 was created under a different directory',
+  ].every(words => !isThinking(event(1, 'note', words))))
+  check('T-259 unconfirmed legacy-note shapes fold instead of becoming new exceptions', [
+    '[WARNING] bracketed', 'npm WARN unconfirmed', '401 Unauthorized', 'Warning without a colon', 'Traceback (most recent call last): extra',
+    'Refused: permission denied', 'Refusal: unsafe request', 'Failed: no space left', 'I decline to do that', 'Sorry, I refuse to do that', 'Session two words was created under a different directory',
+    'The error handling needs another look', 'ordinary side output without a clear owner',
+  ].every(words => isThinking(event(1, 'note', words))))
+
+  const sequence = [
+    event(1, 'say', 'answer'), event(2, 'thinking', 'one'), event(3, 'note', 'two'),
+    event(4, 'note', 'Error: visible'), event(5, 'note', 'Session old was created under a different directory'),
+    event(6, 'note', 'Warning: visible'), event(7, 'note', 'three'), event(8, 'tool', 'read files'),
+    event(9, 'result', 'files read'), event(10, 'info', 'finished'), event(11, 'error', 'visible failure'),
+  ]
+  const grouped = activityGroups(sequence)
+  const shape = grouped.map(group => group.thinking ? `thinking:${group.events.length}` : group.event.kind)
+  check('T-259 only consecutive thinking events join a group', JSON.stringify(shape) === JSON.stringify(['say', 'thinking:2', 'note', 'note', 'note', 'thinking:1', 'tool', 'result', 'info', 'error']), JSON.stringify(shape))
+  check('T-259 grouping preserves every event and its exact order', JSON.stringify(grouped.flatMap(group => group.thinking ? group.events : [group.event])) === JSON.stringify(sequence))
+  check('T-259 visible activity count ignores every folded fragment', visibleActivityCount(sequence) === sequence.length - 3 && visibleActivityCount([...sequence, event(12, 'thinking', 'four')]) === visibleActivityCount(sequence))
+  check('T-259 run summaries never expose a marked thought as the latest action',
+    visibleLastLine({ lastKind: 'thinking', lastLine: 'private fragment' }) === '' && visibleLastLine({ lastLineKind: 'note', lastLine: 'legacy fragment' }) === ''
+    && visibleLastLine({ lastKind: 'note', lastLine: 'Error: visible failure' }) === 'Error: visible failure' && visibleLastLine({ lastLine: 'Visible answer' }) === 'Visible answer')
+
+  const resultText = `Result begins ${'x'.repeat(180)} RESULT_TAIL`
+  const shown = [
+    event(1, 'say', 'A visible answer'), event(4, 'result', resultText), event(5, 'tool', 'read the files'),
+    event(6, 'info', 'Run started'), event(7, 'error', 'A visible failure'),
+    event(2, 'thinking', 'THOUGHT_ONE'), event(3, 'note', 'THOUGHT_TWO'),
+  ]
+  setPagePrefs({ mode: 'simple' })
+  const renderLog = mount(ActivityEvents)
+  let log = renderLog({ events: shown })
+  let thinking = thinkingOf(log), result = resultOf(log)
+  check('T-259 closed thinking is one quiet native disclosure with the exact line count',
+    details(log).length === 2 && thinking?.props.open === false && text(all(thinking).find(node => node.type === 'summary')) === 'Thinking · 2 lines' && !text(thinking).includes('THOUGHT_ONE') && !all(thinking).some(node => node.props?.className === 'crew-ev'), text(log))
+  const multiLineEvents = [event(20, 'thinking', 'first\n\nthird'), event(21, 'note', 'fourth\nfifth')]
+  const multiLineTree = mount(ActivityEvents)({ events: multiLineEvents })
+  check('T-259 fold labels count source lines, including blank lines and totals across events',
+    thinkingLineCount(multiLineEvents) === 5 && text(all(thinkingOf(multiLineTree)).find(node => node.type === 'summary')) === 'Thinking · 5 lines', text(multiLineTree))
+  const singularTree = mount(ActivityEvents)({ events: [event(22, 'note', 'one source line')] })
+  check('T-259 one source line uses the singular accessible label without extra toggle wording',
+    thinkingLineCount([event(22, 'note', 'one source line')]) === 1 && text(all(thinkingOf(singularTree)).find(node => node.type === 'summary')) === 'Thinking · 1 line', text(singularTree))
+  check('T-259 said, tool, info and error lines remain visible while Simple results start closed',
+    ['A visible answer', '▸ read the files', 'Run started', 'A visible failure'].every(words => text(log).includes(words)) && result?.props.open === false && !text(log).includes('RESULT_TAIL'), text(log))
+
+  const grown = [...shown, event(8, 'thinking', 'THOUGHT_THREE')]
+  const beforeVisible = visibleActivityCount(shown)
+  log = renderLog({ events: grown })
+  thinking = thinkingOf(log)
+  check('T-259 a growing final group updates its count without adding visible activity or hidden lines',
+    text(all(thinking).find(node => node.type === 'summary')) === 'Thinking · 3 lines' && visibleActivityCount(grown) === beforeVisible && !text(log).includes('THOUGHT_THREE'), text(log))
+  thinking.props.onToggle({ currentTarget: { open: true } })
+  log = renderLog({ events: grown })
+  const openedLines = all(all(log).find(node => node.props?.className === 'crew-thinking-lines')).filter(node => node.props?.className === 'crew-ev').map(node => text(all(node).find(child => child.type === 'span')))
+  check('T-259 opening the native disclosure renders every thought once and in order', JSON.stringify(openedLines) === JSON.stringify(['THOUGHT_ONE', 'THOUGHT_TWO', 'THOUGHT_THREE']), JSON.stringify(openedLines))
+
+  resultOf(log).props.onToggle({ currentTarget: { open: true } })
+  log = renderLog({ events: grown })
+  check('T-259 a Simple tool result opens on demand and keeps its whole text', resultOf(log).props.open === true && text(log).includes('RESULT_TAIL'))
+
+  setPagePrefs({ mode: 'full' })
+  const fullLog = mount(ActivityEvents)({ events: shown })
+  check('T-259 Full differs only in results starting open; thinking always starts closed',
+    resultOf(fullLog).props.open === true && thinkingOf(fullLog).props.open === false && text(fullLog).includes('RESULT_TAIL') && !text(fullLog).includes('THOUGHT_ONE'), text(fullLog))
+
+  setPagePrefs({ mode: 'simple' })
+  const feedEvents = [
+    event(1, 'say', 'Feed answer', { id: 'w1', key: 'w1:1', name: 'Tester' }),
+    event(2, 'thinking', 'FEED_THOUGHT_ONE', { id: 'w1', key: 'w1:2', name: 'Tester' }),
+    event(3, 'note', 'FEED_THOUGHT_TWO', { id: 'w1', key: 'w1:3', name: 'Tester' }),
+    event(4, 'result', 'Feed result', { id: 'w1', key: 'w1:4', name: 'Tester' }),
+  ]
+  const gone = [], renderFeed = mount(ActivityEvents)
+  const feedProps = { events: feedEvents, feed: true, go: to => gone.push(to), runOf: id => ({ id, taskId: 'T-3' }) }
+  let feed = renderFeed(feedProps)
+  check('T-259 Transmissions uses the same closed fold and keeps visible feed lines openable',
+    text(thinkingOf(feed)).startsWith('Thinking · 2 lines') && !text(feed).includes('FEED_THOUGHT_ONE') && all(feed).some(node => node.type === 'button' && text(node).includes('Feed answer')), text(feed))
+  thinkingOf(feed).props.onToggle({ currentTarget: { open: true } })
+  feed = renderFeed(feedProps)
+  const feedThoughts = all(all(feed).find(node => node.props?.className === 'crew-thinking-lines')).filter(node => node.type === 'button')
+  feedThoughts[0].props.onClick()
+  check('T-259 opened Transmissions thoughts preserve their run navigation', feedThoughts.length === 2 && JSON.stringify(gone) === JSON.stringify([{ tab: 'tasks', task: 'T-3' }]), JSON.stringify(gone))
+  resultOf(feed).props.onToggle({ currentTarget: { open: true } })
+  feed = renderFeed(feedProps)
+  all(feed).find(node => node.type === 'button' && text(node) === 'Open task').props.onClick()
+  check('T-259 an opened Transmissions result keeps its task navigation', gone.length === 2 && gone[1].task === 'T-3', JSON.stringify(gone))
+
+  const mixedRuns = [
+    event(30, 'thinking', 'RUN_ONE', { id: 'w1' }),
+    event(31, 'thinking', 'NO_RUN_ONE'),
+    event(32, 'note', 'NO_RUN_TWO', { id: null }),
+    event(33, 'thinking', 'RUN_ONE_AFTER_ID_LESS', { id: 'w1' }),
+    event(34, 'thinking', 'RUN_TWO', { id: 'w2' }),
+    event(35, 'note', 'RUN_TWO_AGAIN', { id: 'w2' }),
+  ]
+  const mixedGroups = activityGroups(mixedRuns)
+  check('T-264 mixed and different run ids stay apart, while id-less events and equal defined ids still join',
+    JSON.stringify(mixedGroups.map(group => group.events.length)) === JSON.stringify([1, 2, 1, 2])
+    && JSON.stringify(mixedGroups.flatMap(group => group.events)) === JSON.stringify(mixedRuns), JSON.stringify(mixedGroups))
+  const sameRunControl = activityGroups([
+    event(36, 'thinking', 'SAME_RUN_ONE', { id: 'w1' }),
+    event(37, 'note', 'SAME_RUN_TWO', { id: 'w1' }),
+  ])
+  check('T-264 adjacent thinking from the same defined run remains one group',
+    sameRunControl.length === 1 && sameRunControl[0].events.length === 2
+    && JSON.stringify(sameRunControl[0].events.map(item => item.text)) === JSON.stringify(['SAME_RUN_ONE', 'SAME_RUN_TWO']), JSON.stringify(sameRunControl))
+
+  const separateRuns = [
+    event(40, 'thinking', 'W1_THOUGHT_ONE', { id: 'w1', key: 'w1:40', name: 'Worker One' }),
+    event(41, 'note', 'W1_THOUGHT_TWO', { id: 'w1', key: 'w1:41', name: 'Worker One' }),
+    event(42, 'thinking', 'W2_THOUGHT_ONE', { id: 'w2', key: 'w2:42', name: 'Worker Two' }),
+    event(43, 'note', 'W2_THOUGHT_TWO', { id: 'w2', key: 'w2:43', name: 'Worker Two' }),
+  ]
+  const separateGone = [], renderSeparateRuns = mount(ActivityEvents)
+  const separateProps = { events: separateRuns, feed: true, go: to => separateGone.push(to), runOf: id => ({ id }) }
+  let separateFeed = renderSeparateRuns(separateProps)
+  let separateFolds = details(separateFeed).filter(node => /crew-thinking/.test(node.props.className ?? ''))
+  check('T-264 Transmissions counts consecutive w1 and w2 thoughts as two separate two-line groups',
+    separateFolds.length === 2 && separateFolds.every(fold => text(all(fold).find(node => node.type === 'summary')) === 'Thinking · 2 lines'), text(separateFeed))
+  separateFolds[0].props.onToggle({ currentTarget: { open: true } })
+  separateFeed = renderSeparateRuns(separateProps)
+  separateFolds = details(separateFeed).filter(node => /crew-thinking/.test(node.props.className ?? ''))
+  const w1Thoughts = all(separateFolds[0]).filter(node => node.type === 'button')
+  w1Thoughts[0].props.onClick()
+  check('T-264 the first Transmissions fold retains only w1 events and opens w1',
+    JSON.stringify(w1Thoughts.map(node => node.props.title)) === JSON.stringify(['W1_THOUGHT_ONE', 'W1_THOUGHT_TWO'])
+    && JSON.stringify(separateGone) === JSON.stringify([{ tab: 'runs', run: 'w1' }]), JSON.stringify({ lines: w1Thoughts.map(node => node.props.title), gone: separateGone }))
+  separateFolds[1].props.onToggle({ currentTarget: { open: true } })
+  separateFeed = renderSeparateRuns(separateProps)
+  separateFolds = details(separateFeed).filter(node => /crew-thinking/.test(node.props.className ?? ''))
+  const w2Thoughts = all(separateFolds[1]).filter(node => node.type === 'button')
+  w2Thoughts[1].props.onClick()
+  check('T-264 the second Transmissions fold retains only w2 events and opens w2',
+    JSON.stringify(w2Thoughts.map(node => node.props.title)) === JSON.stringify(['W2_THOUGHT_ONE', 'W2_THOUGHT_TWO'])
+    && JSON.stringify(separateGone) === JSON.stringify([{ tab: 'runs', run: 'w1' }, { tab: 'runs', run: 'w2' }]), JSON.stringify({ lines: w2Thoughts.map(node => node.props.title), gone: separateGone }))
+
+  const many = Array.from({ length: 1000 }, (_, index) => event(index + 1, 'thinking', `FRAGMENT_${index}`))
+  const manyTree = mount(ActivityEvents)({ events: many })
+  check('T-259 a thousand closed fragments produce one summary and no individual line nodes',
+    activityGroups(many).length === 1 && text(thinkingOf(manyTree)) === 'Thinking · 1000 lines' && !all(manyTree).some(node => node.props?.className === 'crew-ev'), text(manyTree))
+  check('T-259 all three surfaces use the shared renderer and only visible activity triggers automatic scrolling',
+    ['h(ActivityEvents, { events: data.events })', 'h(ActivityEvents, { events })', 'h(ActivityEvents, { events: feed, feed: true, go, runOf })',
+      '[visibleActivityCount(data.events)]', '[visibleActivityCount(events)]', '[visibleActivityCount(feed)]'].every(piece => source.includes(piece)))
+}
+
+// ==== T-279: owner-chosen shared model steps, agent bounds, move counts and bulk-start warning. ====
+{
+  let page, active, effects = []
+  const source = readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
+  const calls = []
+  let answer = async () => ({ ok: true, json: async () => ({ saved: true }) })
+  globalThis.fetch = async (url, options) => { calls.push({ url, options }); return answer(url, options) }
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = { current: start }; return hooks[at] },
+    useEffect: fn => { effects.push(fn) }, useMemo: make => make() })) } }
+  new Function(source)()
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const buttons = tree => all(tree).filter(node => node.type === 'button')
+  const inputs = tree => all(tree).filter(node => node.type === 'input')
+  const selects = tree => all(tree).filter(node => node.type === 'select')
+  const options = tree => all(tree).filter(node => node.type === 'option')
+  const buttonBy = (tree, words) => buttons(tree).find(node => text(node) === words)
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+  const settle = () => new Promise(resolve => setTimeout(resolve, 10))
+  const expand = node => {
+    if (!node || typeof node !== 'object') return node
+    if (typeof node.type === 'function') return expand(node.type({ ...node.props, children: node.children }))
+    return { ...node, children: (node.children ?? []).map(expand) }
+  }
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; effects = []; return expand(Component(props)) } }
+  const runEffects = async () => { const waiting = effects; effects = []; for (const effect of waiting) await effect() }
+  const runners = [{ id: 'first-tool', label: 'First tool', found: true }, { id: 'second-tool', label: 'Second tool', found: true }]
+  const modelBook = { models: [
+    { cli: 'first-tool', model: 'first-model', label: 'First model' },
+    { cli: 'first-tool', model: 'second-model', label: 'Second model' },
+    { cli: 'second-tool', model: 'third-model', label: 'Third model' },
+  ], uses: [] }
+  const ladder = [{ cli: 'first-tool', model: 'first-model' }, { cli: 'first-tool', model: 'second-model' }, { cli: 'second-tool', model: 'third-model' }]
+  const escalation = { hive: ladder, override: ladder.slice(0, 2), cap: 1, effective: ladder.slice(0, 2) }
+  const base = { company: 'main', companies: [{ id: 'main', name: 'Main' }], runners, modelBook, dsh: { models: [] }, escalation }
+
+  const gotState = page.escalationOf(base)
+  check('T-279 current-collective state keeps hive, override, cap and effective ladders', same(gotState, escalation), JSON.stringify(gotState))
+  check('T-279 missing or malformed ladder state is safe and means no escalation', same(page.escalationOf({}), { hive: [], override: null, cap: null, effective: [] }) && same(page.escalationOf({ escalation: { hive: {}, override: 'bad', cap: 2.5, effective: null } }), { hive: [], override: null, cap: null, effective: [] }))
+
+  const boundsState = { ...base, escalation: { ...escalation, cap: null, effective: ladder } }
+  check('T-279 agent start and highest step default to first and highest permitted', same(page.agentStepBounds(boundsState, {}), { start: 0, max: 2, highest: 2 }), JSON.stringify(page.agentStepBounds(boundsState, {})))
+  check('T-279 agent start and highest step retain valid owner choices', same(page.agentStepBounds(boundsState, { startStep: 1, maxStep: 1 }), { start: 1, max: 1, highest: 2 }))
+  check('T-279 negative and too-large steps are bounded', same(page.agentStepBounds(boundsState, { startStep: -4, maxStep: 99 }), { start: 0, max: 2, highest: 2 }) && same(page.agentStepBounds(boundsState, { startStep: 99, maxStep: 99 }), { start: 2, max: 2, highest: 2 }))
+  check('T-279 a start cannot be above the agent highest step', same(page.agentStepBounds(boundsState, { startStep: 2, maxStep: 0 }), { start: 0, max: 0, highest: 2 }))
+  check('T-279 the collective cap is already reflected in effective bounds', same(page.agentStepBounds(base, {}), { start: 0, max: 1, highest: 1 }))
+  check('T-279 the lower collective cap wins even if a response also lists later effective entries', same(page.agentStepBounds({ ...boundsState, escalation: { ...boundsState.escalation, cap: 0 } }, { startStep: 2, maxStep: 2 }), { start: 0, max: 0, highest: 0 }))
+  check('T-279 the lower agent cap wins over the collective cap', same(page.agentStepBounds(boundsState, { startStep: 2, maxStep: 1 }), { start: 1, max: 1, highest: 2 }))
+  check('T-279 move counts are visible plain words and safe at zero', page.escalationMoveWords({ escalationCount: 3 }) === 'Model moves: 3' && page.escalationMoveWords({}) === 'Model moves: 0' && page.escalationMoveWords({ escalationCount: -2 }) === 'Model moves: 0')
+
+  // Dynamic choices come from available runners, the model book, DSH choices and the tool's own list.
+  let dynamicPage, dynamicActive, dynamicEffects = []
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { dynamicPage = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = dynamicActive.at++, hooks = dynamicActive.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = dynamicActive.at++, hooks = dynamicActive.hooks; if (!(at in hooks)) hooks[at] = { current: start }; return hooks[at] },
+    useEffect: fn => { dynamicEffects.push(fn) }, useMemo: make => make() })) } }
+  new Function(source)()
+  const mountDynamic = Component => { const hooks = []; return props => { dynamicActive = { hooks, at: 0 }; dynamicEffects = []; return expand(Component(props)) } }
+  const runDynamicEffects = async () => { const waiting = dynamicEffects; dynamicEffects = []; for (const effect of waiting) await effect() }
+  calls.length = 0
+  answer = async () => ({ ok: true, json: async () => ({ models: [{ value: 'listed-model', label: 'Listed model' }] }) })
+  const dynamicState = { ...base, runners: [{ ...runners[0], lists: true }, { ...runners[1], lists: true }, { id: 'missing-tool', found: false }], dsh: { models: [{ value: 'dsh-choice', label: 'DSH choice' }] } }
+  const renderDynamic = mountDynamic(dynamicPage.ModelLadderFields), dynamicProps = { state: dynamicState, ladder: [{ cli: 'first-tool', model: 'first-model' }], onChange: () => {} }
+  let dynamic = renderDynamic(dynamicProps)
+  await runDynamicEffects(); await settle()
+  dynamic = renderDynamic(dynamicProps)
+  const dynamicTool = selects(dynamic)[0], dynamicModel = selects(dynamic)[1]
+  check('T-279 ladder tools are available server choices, never hardcoded', same(options(dynamicTool).map(node => node.props.value), ['', 'first-tool', 'second-tool']), JSON.stringify(options(dynamicTool).map(node => node.props.value)))
+  check('T-279 ladder models combine saved choices with the tool list', options(dynamicModel).some(node => node.props.value === 'first-model') && options(dynamicModel).some(node => node.props.value === 'listed-model') && calls.some(call => /\/crew\/api\/tools\/first-tool\/models\?/.test(call.url)), JSON.stringify({ options: options(dynamicModel).map(node => node.props.value), calls }))
+  const dshDynamic = dynamicPage.QueenToolModelFields({ state: { ...dynamicState, runners: [{ id: 'dsh', label: 'DSH itself', found: true }] }, cli: 'dsh', model: '', onChange: () => {} })
+  check('T-279 ladder model choices also include DSH choices', options(dshDynamic).some(node => node.props.value === 'dsh-choice'))
+  check('T-279 generalized fields keep Queen wording by default', text(dynamicPage.QueenToolModelFields({ state: dynamicState, cli: '', model: '', onChange: () => {} })).includes('Queen tool') && text(dynamicPage.QueenToolModelFields({ state: dynamicState, cli: '', model: '', onChange: () => {} })).includes('Queen model'))
+
+  // The real settings component sends the shared, override-removal and cap contracts.
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = { current: start }; return hooks[at] },
+    useEffect() {}, useMemo: make => make() })) } }
+  new Function(source)()
+  answer = async () => ({ ok: true, json: async () => ({ saved: true }) })
+  const renderSettings = mount(page.EscalationSettings)
+  let settings = renderSettings({ state: base, refresh: () => {} })
+  check('T-279 settings use the exact plain explanation', text(settings).includes('Later choices usually cost more. You choose every entry.'), text(settings))
+  check('T-279 settings show the current effective steps and collective cap', text(settings).includes('Step 1: First tool · First model') && text(settings).includes('Step 2: First tool · Second model') && selects(settings).some(node => node.props.value === 1), text(settings))
+  calls.length = 0
+  buttonBy(settings, 'Save shared ladder').props.onClick(); await settle()
+  check('T-279 saving the shared ladder sends the exact hive PUT', calls.length === 1 && /\/crew\/api\/escalation\?/.test(calls[0].url) && calls[0].options.method === 'PUT' && same(JSON.parse(calls[0].options.body), { scope: 'hive', ladder }), JSON.stringify(calls))
+  calls.length = 0
+  buttonBy(settings, 'Save this collective’s ladder').props.onClick(); await settle()
+  check('T-279 saving a collective ladder sends its override', calls.length === 1 && same(JSON.parse(calls[0].options.body), { scope: 'collective', ladder: ladder.slice(0, 2) }), JSON.stringify(calls))
+  calls.length = 0
+  buttonBy(settings, 'Remove this collective’s ladder').props.onClick(); await settle()
+  check('T-279 removing an override sends a null collective ladder', calls.length === 1 && same(JSON.parse(calls[0].options.body), { scope: 'collective', ladder: null }), JSON.stringify(calls))
+  const noOverride = mount(page.EscalationSettings)({ state: { ...base, escalation: { ...escalation, override: null, cap: null } }, refresh: () => {} })
+  check('T-279 no override says the shared ladder is used and offers a different one', text(noOverride).includes('This collective uses the shared ladder.') && Boolean(buttonBy(noOverride, 'Use a different ladder for this collective')), text(noOverride))
+  check('T-279 a non-empty override replaces rather than appends to the shared ladder', text(settings).includes('It replaces the shared ladder.'), text(settings))
+  const emptyOverride = mount(page.EscalationSettings)({ state: { ...base, escalation: { hive: ladder, override: [], cap: null, effective: [] } }, refresh: () => {} })
+  check('T-279 an explicitly empty override disables escalation without falling back to the shared ladder', text(emptyOverride).includes('This collective has no steps, so agents stay on their starting model. The shared ladder is not used.') && buttonBy(emptyOverride, 'Save this collective’s ladder')?.props.disabled === false, text(emptyOverride))
+  calls.length = 0; buttonBy(emptyOverride, 'Save this collective’s ladder').props.onClick(); await settle()
+  check('T-279 an empty override saves as an empty collective ladder', calls.length === 1 && same(JSON.parse(calls[0].options.body), { scope: 'collective', ladder: [] }), JSON.stringify(calls))
+  const capped = mount(page.EscalationSettings)({ state: { ...base, escalation: { hive: ladder, override: null, cap: 0, effective: ladder.slice(0, 1) } }, refresh: () => {} })
+  check('T-279 cap choices use the full collective ladder, not only its currently effective part', options(selects(capped).find(node => node.props.value === 0)).length === 4)
+  // Use one persistent mount for the cap edit so its value reaches the request.
+  const renderCap = mount(page.EscalationSettings), capProps = { state: { ...base, escalation: { ...escalation, override: null, cap: null } }, refresh: () => {} }
+  let capTree = renderCap(capProps)
+  selects(capTree).find(node => node.props.value === '' && options(node).some(option => option.props.value === 0)).props.onChange({ target: { value: '0' } })
+  capTree = renderCap(capProps); calls.length = 0
+  buttonBy(capTree, 'Save highest step').props.onClick(); await settle()
+  check('T-279 cap save sends zero-based cap without replacing the ladder', calls.length === 1 && same(JSON.parse(calls[0].options.body), { scope: 'collective', ladder: null, cap: 0 }), JSON.stringify(calls))
+  const topCap = mount(page.EscalationSettings)({ state: { ...base, escalation: { ...escalation, cap: null } }, refresh: () => {} })
+  calls.length = 0; buttonBy(topCap, 'Save highest step').props.onClick(); await settle()
+  check('T-279 top-step cap sends null', calls.length === 1 && same(JSON.parse(calls[0].options.body), { scope: 'collective', ladder: ladder.slice(0, 2), cap: null }), JSON.stringify(calls))
+  calls.length = 0; buttonBy(settings, 'Remove shared ladder')?.props.onClick(); await settle()
+  check('T-279 shared ladder removal sends an empty hive ladder', calls.length === 1 && same(JSON.parse(calls[0].options.body), { scope: 'hive', ladder: [] }), JSON.stringify(calls))
+
+  // Agent controls use the effective ladder, save through the existing team PUT and keep move counts on every agent view.
+  const legacySteps = [
+    { cli: 'first-tool', model: 'legacy-model', extraArgs: ['--keep'], note: 'Keep this note' },
+    { cli: '', model: 'kept-without-a-tool', extraArgs: 'unchanged' },
+    { cli: 'first-tool', model: 'first-model' },
+  ]
+  const otherLegacySteps = [{ cli: 'legacy-tool', model: 'other-legacy', extraArgs: ['--other'], kept: { exactly: true } }]
+  const agent = { name: 'Alpha', role: 'Builds', reportsTo: '', cli: 'first-tool', model: 'first-model', extraArgs: [], stepUp: legacySteps, instructions: '', running: [], paused: false, escalationCount: 4 }
+  const other = { name: 'Beta', role: 'Checks', reportsTo: 'Alpha', cli: 'first-tool', model: 'first-model', extraArgs: [], stepUp: otherLegacySteps, instructions: '', running: [], paused: false, escalationCount: 0 }
+  const agentState = { ...base, agents: [agent, other], team: [agent, other], tasks: [], approvals: [], workers: [], clis: ['first-tool'], rules: [], goals: [], projects: [], statuses: [], now: '2026-12-09T12:00:00.000Z', sessions: [] }
+  const renderAgent = mount(page.AgentPanel), agentProps = { name: 'Alpha', state: boundsStateFor(agentState, ladder), go: () => {}, refresh: () => {} }
+  function boundsStateFor(value, effective) { return { ...value, escalation: { ...value.escalation, cap: null, effective } } }
+  let agentTree = renderAgent(agentProps)
+  const startControl = selects(agentTree).find(node => node.props['aria-label'] === 'Starts on'), maxControl = selects(agentTree).find(node => node.props['aria-label'] === 'May go up to')
+  check('T-279 agent form defaults start and highest step from the effective ladder', startControl?.props.value === 0 && maxControl?.props.value === 2 && options(startControl).length === 3 && options(maxControl).length === 3, JSON.stringify({ start: startControl?.props, max: maxControl?.props }))
+  check('T-279 people see one-based step numbers while the control values stay zero-based', same(options(startControl).map(text), ['1', '2', '3']) && same(options(startControl).map(node => node.props.value), [0, 1, 2]) && same(options(maxControl).map(text), ['1', '2', '3']), JSON.stringify({ shown: options(startControl).map(text), values: options(startControl).map(node => node.props.value) }))
+  check('T-279 agent detail shows its move count', text(agentTree).includes('Model moves: 4'), text(agentTree).slice(0, 500))
+  check('T-293 legacy step-up controls, score warnings and movement promises are gone', !/If it gets stuck|By your own scores|when its run fails|sent back|stronger one is then used/.test(text(agentTree)) && !all(agentTree).some(node => /^Step \d+ (runs on|model|extra flags)$/.test(String(node.props?.['aria-label'] ?? ''))) && !buttons(agentTree).some(node => text(node) === 'remove'), text(agentTree))
+  startControl.props.onChange({ target: { value: '1' } }); agentTree = renderAgent(agentProps)
+  all(agentTree).find(node => node.type === 'input' && node.props.value === 'Builds').props.onChange({ target: { value: 'Builds and reviews' } }); agentTree = renderAgent(agentProps)
+  calls.length = 0; buttonBy(agentTree, 'Save').props.onClick(); await settle()
+  const savedTeam = calls.length === 1 ? JSON.parse(calls[0].options.body).team : []
+  check('T-279 start and highest step save through one team PUT', calls.length === 1 && calls[0].options.method === 'PUT' && /\/crew\/api\/team\?/.test(calls[0].url) && savedTeam[0]?.startStep === 1 && savedTeam[0]?.maxStep === 2, JSON.stringify(calls))
+  check('T-293 an unrelated edit preserves every legacy step object for the edited agent and other members', savedTeam[0]?.role === 'Builds and reviews' && JSON.stringify(savedTeam[0]?.stepUp) === JSON.stringify(legacySteps) && JSON.stringify(savedTeam[1]?.stepUp) === JSON.stringify(otherLegacySteps), JSON.stringify(savedTeam))
+  const boundedAgent = mount(page.AgentPanel)({ ...agentProps, state: { ...agentProps.state, agents: [{ ...agent, startStep: 99, maxStep: -2 }, other], team: [{ ...agent, startStep: 99, maxStep: -2 }, other] } })
+  check('T-279 loaded out-of-bounds agent values are shown within bounds', selects(boundedAgent).find(node => node.props['aria-label'] === 'Starts on')?.props.value === 0 && selects(boundedAgent).find(node => node.props['aria-label'] === 'May go up to')?.props.value === 0)
+  const org = mount(page.OrgTab)({ state: agentState, nav: {}, go: () => {}, refresh: () => {} })
+  check('T-279 Agents list shows every move count', text(org).includes('Model moves: 4') && text(org).includes('Model moves: 0'), text(org))
+  const live = mount(page.LiveTab)({ state: agentState, go: () => {} })
+  check('T-279 live agent view includes its move count without changing map text rows', all(live).filter(node => node.type === 'title').some(node => text(node).includes('Model moves: 4')) && !all(live).filter(node => node.type === 'text').some(node => text(node).includes('Model moves:')), text(live))
+
+  // Several attempts: the server returns the exact batch to approve; only that reply can lead to one confirmation and one retry.
+  const project = { id: 'P-own', name: 'Own copies', cwd: '/project', isolate: true }
+  const taskState = team => ({ ...agentState, team, agents: team, projects: [project], goals: [], escalation: { ...escalation, cap: null, effective: ladder } })
+  const setTitle = tree => all(tree).find(node => node.type === 'input' && node.props['aria-label'] === 'Title').props.onChange({ target: { value: 'Try several ways' } })
+  const several = tree => all(tree).find(node => node.type === 'input' && node.props.type === 'radio' && !node.props.checked).props.onChange()
+  const tick = (tree, name) => all(tree).find(node => node.type === 'label' && text(node).includes(name) && all(node).some(child => child?.type === 'input' && child.props.type === 'checkbox'))?.children.find(child => child?.type === 'input').props.onChange({ target: { checked: true } })
+  const confirmations = []
+  globalThis.window.confirm = words => { confirmations.push(words); return true }
+  const raisedTeam = [{ ...agent, startStep: 1, maxStep: 2 }, { ...other, startStep: 2, maxStep: 2 }]
+  const raisedBatch = 'server-owned-batch'
+  const raisedWent = []
+  const renderRaised = mount(page.NewTask), raisedProps = { state: taskState(raisedTeam), go: to => raisedWent.push(to), presetFor: 'P-own' }
+  let raised = renderRaised(raisedProps); setTitle(raised); raised = renderRaised(raisedProps); several(raised); raised = renderRaised(raisedProps); tick(raised, 'Alpha'); raised = renderRaised(raisedProps); tick(raised, 'Beta'); raised = renderRaised(raisedProps)
+  const expectedWarning = '2 agents will start above the first step: 1 on First tool · Second model; 1 on Second tool · Third model'
+  check('T-279 a mixed batch names each choice with its count', page.escalationStartWarning(taskState(raisedTeam), ['Alpha', 'Beta']) === expectedWarning, page.escalationStartWarning(taskState(raisedTeam), ['Alpha', 'Beta']))
+  check('T-279 queued agents above the first step are included', page.escalationStartWarning(taskState(raisedTeam.map(member => ({ ...member, waiting: 'Waiting for a free place' }))), ['Alpha', 'Beta']) === expectedWarning)
+  check('T-279 one raised agent in a proposed batch is not many and needs no warning', page.escalationStartWarning(taskState([raisedTeam[0], { ...other, startStep: 0, maxStep: 2 }]), ['Alpha', 'Beta']) === '')
+  const sixteen = Array.from({ length: 16 }, (_entry, index) => ({ name: `Agent ${index + 1}`, startStep: 1, maxStep: 2 }))
+  check('T-279 the same-choice warning is the exact count-and-choice line', page.escalationStartWarning(taskState(sixteen), sixteen.map(member => member.name)) === '16 agents will start on First tool · Second model')
+  const grouped = [...raisedTeam, { ...other, name: 'Gamma', startStep: 1, maxStep: 2 }]
+  check('T-279 a mixed batch groups equal choices and counts each group', page.escalationStartWarning(taskState(grouped), ['Alpha', 'Beta', 'Gamma']) === '3 agents will start above the first step: 2 on First tool · Second model; 1 on Second tool · Third model')
+  let raisedPosts = 0, finishRaised
+  const serverWarning = '1 agent will start on first-tool · second-model, and 1 agent will start on second-tool · third-model.'
+  answer = async () => {
+    raisedPosts++
+    if (raisedPosts === 1) return { ok: false, status: 409, json: async () => ({ error: 'Starting these agents above the first step needs your confirmation. Nothing was created.', confirmation: true, token: 'one-use-token', batch: raisedBatch, words: serverWarning }) }
+    return new Promise(resolve => { finishRaised = () => resolve({ ok: true, json: async () => ({ id: 'T-raised', status: 'in_progress' }) }) })
+  }
+  calls.length = 0; buttonBy(raised, 'Start 2 attempts').props.onClick(); buttonBy(raised, 'Start 2 attempts').props.onClick()
+  check('T-297 the unapproved request is sent before any confirmation', calls.length === 1 && confirmations.length === 0 && JSON.parse(calls[0].options.body).bulkApproval === undefined, JSON.stringify({ confirmations, calls }))
+  await settle()
+  check('T-297 one bulk action shows the server words exactly once even with two raised agents and a double press', raisedPosts === 2 && confirmations.length === 1 && confirmations[0] === serverWarning && confirmations[0] !== expectedWarning, JSON.stringify(confirmations))
+  raised = renderRaised(raisedProps)
+  check('T-297 Start stays disabled during the approval retry', buttonBy(raised, 'Starting…')?.props.disabled === true, buttons(raised).map(text).join(' | '))
+  buttonBy(raised, 'Starting…').props.onClick(); await settle()
+  check('T-297 a press during the second phase sends no third request', raisedPosts === 2 && confirmations.length === 1, JSON.stringify({ raisedPosts, confirmations, calls }))
+  finishRaised(); await settle()
+  const raisedCalls = calls.filter(call => call.options?.method === 'POST' && /\/crew\/api\/tasks\?/.test(call.url))
+  const firstRaisedBody = raisedCalls.length ? JSON.parse(raisedCalls[0].options.body) : {}, secondRaisedBody = raisedCalls.length > 1 ? JSON.parse(raisedCalls[1].options.body) : {}
+  const { bulkApproval: raisedApproval, ...retriedRaisedBody } = secondRaisedBody
+  check('T-293 an accepted warning retries the matching 409 once with only bulkApproval added', raisedCalls.length === 2 && raisedApproval === 'one-use-token' && same(firstRaisedBody, retriedRaisedBody) && firstRaisedBody.bulkApproval === undefined, JSON.stringify(raisedCalls))
+  check('T-293 the approval retry creates and opens only one batch', raisedPosts === 2 && same(raisedWent, [{ tab: 'tasks', task: 'T-raised' }]), JSON.stringify({ raisedPosts, raisedWent, calls }))
+  answer = async () => ({ ok: true, json: async () => ({ saved: true }) })
+
+  const warnedForm = (go = () => {}) => {
+    const render = mount(page.NewTask), props = { state: taskState(raisedTeam), go, presetFor: 'P-own' }
+    let tree = render(props); setTitle(tree); tree = render(props); several(tree); tree = render(props); tick(tree, 'Alpha'); tree = render(props); tick(tree, 'Beta'); tree = render(props)
+    return { render, props, tree }
+  }
+  const staleWent = [], staleForm = warnedForm(to => staleWent.push(to))
+  let stalePosts = 0
+  answer = async () => {
+    stalePosts++
+    if (stalePosts === 1) return { ok: false, status: 409, json: async () => ({ error: 'Confirmation is needed.', confirmation: true, token: 'stale-token', batch: raisedBatch, words: 'Two agents need confirmation.' }) }
+    return { ok: false, status: 409, json: async () => ({ error: 'This approval is stale or the batch changed. Nothing was created.', confirmation: true, token: 'new-token', batch: raisedBatch, words: 'Two agents need confirmation.' }) }
+  }
+  confirmations.length = 0; calls.length = 0; buttonBy(staleForm.tree, 'Start 2 attempts').props.onClick(); await settle()
+  const staleAfter = staleForm.render(staleForm.props), staleCalls = calls.filter(call => call.options?.method === 'POST' && /\/crew\/api\/tasks\?/.test(call.url))
+  check('T-293 a stale or changed retry refusal stops after two requests and one prompt', staleCalls.length === 2 && confirmations.length === 1 && JSON.parse(staleCalls[1].options.body).bulkApproval === 'stale-token' && staleWent.length === 0, JSON.stringify({ confirmations, staleCalls, staleWent }))
+  check('T-293 the second refusal shows the plain server error through the existing action error', all(staleAfter).some(node => node.props?.className === 'crew-error' && text(node) === 'This approval is stale or the batch changed. Nothing was created.'), text(staleAfter))
+
+  const changedWent = [], changedForm = warnedForm(to => changedWent.push(to))
+  let changedPosts = 0
+  answer = async () => {
+    changedPosts++
+    if (changedPosts === 1) return { ok: false, status: 409, json: async () => ({ error: 'Confirmation is needed.', confirmation: true, token: 'changed-batch-token', batch: 'batch-before', words: 'Two agents need confirmation.' }) }
+    return { ok: false, status: 409, json: async () => ({ error: 'The batch changed. Nothing was created.', confirmation: true, token: 'replacement-token', batch: 'batch-after', words: 'Two different agents need confirmation.' }) }
+  }
+  confirmations.length = 0; calls.length = 0; buttonBy(changedForm.tree, 'Start 2 attempts').props.onClick(); await settle()
+  const changedAfter = changedForm.render(changedForm.props), changedCalls = calls.filter(call => call.options?.method === 'POST' && /\/crew\/api\/tasks\?/.test(call.url))
+  check('T-293 a changed-batch refusal on the retry stops after two requests and one prompt', changedCalls.length === 2 && confirmations.length === 1 && JSON.parse(changedCalls[1].options.body).bulkApproval === 'changed-batch-token' && changedWent.length === 0, JSON.stringify({ confirmations, changedCalls, changedWent }))
+  check('T-293 the changed-batch server error is shown without a third request', changedPosts === 2 && all(changedAfter).some(node => node.props?.className === 'crew-error' && text(node) === 'The batch changed. Nothing was created.'), text(changedAfter))
+
+  const ordinaryForm = warnedForm()
+  answer = async () => ({ ok: false, status: 500, json: async () => ({ error: 'The task could not be created.' }) })
+  confirmations.length = 0; calls.length = 0; buttonBy(ordinaryForm.tree, 'Start 2 attempts').props.onClick(); await settle()
+  const ordinaryAfter = ordinaryForm.render(ordinaryForm.props)
+  check('T-297 an ordinary error is displayed without a prompt or retry', calls.length === 1 && confirmations.length === 0 && all(ordinaryAfter).some(node => node.props?.className === 'crew-error' && text(node) === 'The task could not be created.'), JSON.stringify({ confirmations, calls, words: text(ordinaryAfter) }))
+  const validConfirmation = { confirmation: true, token: 'documented-token', batch: raisedBatch, words: 'The documented server warning.' }
+  const incompleteConfirmations = [
+    ['a different status', 400, validConfirmation],
+    ['confirmation not true', 409, { ...validConfirmation, confirmation: false }],
+    ['an empty token', 409, { ...validConfirmation, token: '' }],
+    ['no batch', 409, { confirmation: true, token: 'documented-token', words: 'The documented server warning.' }],
+    ['empty words', 409, { ...validConfirmation, words: '' }],
+  ]
+  for (const [label, status, details] of incompleteConfirmations) {
+    const refusal = `Server refusal: ${label}.`
+    answer = async () => ({ ok: false, status, json: async () => ({ error: refusal, ...details }) })
+    confirmations.length = 0; calls.length = 0; buttonBy(ordinaryForm.tree, 'Start 2 attempts').props.onClick(); await settle()
+    const after = ordinaryForm.render(ordinaryForm.props)
+    check(`T-297 ${label} cannot trigger confirmation or a retry`, calls.length === 1 && confirmations.length === 0 && all(after).some(node => node.props?.className === 'crew-error' && text(node) === refusal), JSON.stringify({ confirmations, calls, words: text(after) }))
+  }
+  answer = async () => ({ ok: true, json: async () => ({ saved: true }) })
+
+  confirmations.length = 0; globalThis.window.confirm = words => { confirmations.push(words); return false }
+  const hardTeam = [{ ...agent, startStep: 0, maxStep: 2 }, { ...other, startStep: 0, maxStep: 2 }, { ...other, name: 'Gamma', startStep: 0, maxStep: 2 }]
+  const hardWent = []
+  const renderHard = mount(page.NewTask), hardProps = { state: taskState(hardTeam), go: to => hardWent.push(to), presetFor: 'P-own' }
+  let hard = renderHard(hardProps); setTitle(hard); hard = renderHard(hardProps); several(hard); hard = renderHard(hardProps); tick(hard, 'Alpha'); hard = renderHard(hardProps); tick(hard, 'Beta'); hard = renderHard(hardProps)
+  const hardBox = all(hard).find(node => node.type === 'label' && text(node).includes('This is a hard one'))?.children.find(node => node?.type === 'input' && node.props.type === 'checkbox')
+  hardBox.props.onChange({ target: { checked: true } }); hard = renderHard(hardProps)
+  const hardWarning = 'The server says these two top-step agents need approval.'
+  let hardPosts = 0
+  answer = async () => {
+    hardPosts++
+    const count = hardPosts === 1 ? 2 : 3
+    return { ok: false, status: 409, json: async () => ({ error: 'Confirmation is needed. Nothing was created.', confirmation: true, token: `hard-token-${count}`, batch: `hard-batch-${count}`, words: hardPosts === 1 ? hardWarning : 'The server now says three top-step agents need approval.' }) }
+  }
+  calls.length = 0; buttonBy(hard, 'Start 2 attempts').props.onClick(); await settle()
+  const hardAfter = renderHard(hardProps), hardFirstBody = calls.length === 1 ? JSON.parse(calls[0].options.body) : {}
+  check('T-297 Cancel after the first 409 sends one unapproved request and no approved retry', hardPosts === 1 && calls.length === 1 && hardFirstBody.bulkApproval === undefined && hardFirstBody.hard === true && confirmations.length === 1 && confirmations[0] === hardWarning, JSON.stringify({ confirmations, calls }))
+  check('T-297 Cancel creates and opens nothing and leaves no technical error', hardWent.length === 0 && !all(hardAfter).some(node => node.props?.className === 'crew-error'), `${JSON.stringify(hardWent)} ${text(hardAfter)}`)
+  tick(hard, 'Gamma'); hard = renderHard(hardProps)
+  buttonBy(hard, 'Start 3 attempts').props.onClick(); await settle()
+  check('T-297 a changed batch after Cancel gets a fresh server prompt and still sends no approval', hardPosts === 2 && calls.length === 2 && confirmations.length === 2 && confirmations[1] === 'The server now says three top-step agents need approval.' && calls.every(call => JSON.parse(call.options.body).bulkApproval === undefined) && hardWent.length === 0, JSON.stringify({ confirmations, calls, hardWent }))
+
+  const legacyOnlyTeam = [{ ...agent, startStep: 0, maxStep: 0 }, { ...other, startStep: 0, maxStep: 0 }]
+  const legacySingle = mount(page.NewTask)({ state: taskState(legacyOnlyTeam), go: () => {}, preset: 'Alpha' })
+  const renderLegacyBatch = mount(page.NewTask), legacyBatchProps = { state: taskState(legacyOnlyTeam), go: () => {}, presetFor: 'P-own' }
+  let legacyBatch = renderLegacyBatch(legacyBatchProps); several(legacyBatch); legacyBatch = renderLegacyBatch(legacyBatchProps); tick(legacyBatch, 'Alpha'); legacyBatch = renderLegacyBatch(legacyBatchProps); tick(legacyBatch, 'Beta'); legacyBatch = renderLegacyBatch(legacyBatchProps)
+  check('T-293 legacy steps alone never enable a hard single task or batch', !text(legacySingle).includes('This is a hard one') && !text(legacyBatch).includes('This is a hard one'), `${text(legacySingle)} ${text(legacyBatch)}`)
+
+  const zeroTeam = [{ ...agent, startStep: 0, maxStep: 2 }, { ...other, startStep: 0, maxStep: 2 }]
+  check('T-279 no warning is needed when every effective start is zero', page.escalationStartWarning(taskState(zeroTeam), ['Alpha', 'Beta']) === '' && page.escalationStartWarning(taskState(zeroTeam), ['Alpha', 'Beta'], false) === '')
+  check('T-279 no ladder never produces a warning', page.escalationStartWarning({ team: raisedTeam }, ['Alpha', 'Beta']) === '')
+  const zeroWent = []
+  const renderZero = mount(page.NewTask), zeroProps = { state: taskState(zeroTeam), go: to => zeroWent.push(to), presetFor: 'P-own' }
+  let zero = renderZero(zeroProps); setTitle(zero); zero = renderZero(zeroProps); several(zero); zero = renderZero(zeroProps); tick(zero, 'Alpha'); zero = renderZero(zeroProps); tick(zero, 'Beta'); zero = renderZero(zeroProps)
+  answer = async () => ({ ok: true, json: async () => ({ id: 'T-zero', status: 'in_progress' }) })
+  confirmations.length = 0; calls.length = 0; buttonBy(zero, 'Start 2 attempts').props.onClick(); await settle()
+  check('T-297 a successful first request for an unraised batch needs no prompt and opens its task once', confirmations.length === 0 && calls.filter(call => call.options?.method === 'POST').length === 1 && same(zeroWent, [{ tab: 'tasks', task: 'T-zero' }]), JSON.stringify({ confirmations, calls, zeroWent }))
+
+  const renderSingle = mount(page.NewTask), singleProps = { state: taskState(raisedTeam), go: () => {}, preset: 'Alpha' }
+  let single = renderSingle(singleProps); setTitle(single); single = renderSingle(singleProps)
+  confirmations.length = 0; calls.length = 0; buttonBy(single, 'Create task').props.onClick(); await settle()
+  check('T-297 ordinary single-task starts never show the bulk warning', confirmations.length === 0 && calls.filter(call => call.options?.method === 'POST').length === 1 && JSON.parse(calls.find(call => call.options?.method === 'POST').options.body).assignee === 'Alpha', JSON.stringify({ confirmations, calls }))
+  const singleRefusalWent = []
+  const renderSingleRefusal = mount(page.NewTask), singleRefusalProps = { state: taskState(raisedTeam), go: to => singleRefusalWent.push(to), preset: 'Alpha' }
+  let singleRefusal = renderSingleRefusal(singleRefusalProps); setTitle(singleRefusal); singleRefusal = renderSingleRefusal(singleRefusalProps)
+  answer = async () => ({ ok: false, status: 409, json: async () => ({ error: 'This single task was not created.', confirmation: true, token: 'not-for-a-single-task', batch: raisedBatch, words: 'This must not become a bulk prompt.' }) })
+  confirmations.length = 0; calls.length = 0; buttonBy(singleRefusal, 'Create task').props.onClick(); await settle()
+  singleRefusal = renderSingleRefusal(singleRefusalProps)
+  check('T-297 a single task never enters confirmation even for a qualifying 409', calls.length === 1 && confirmations.length === 0 && singleRefusalWent.length === 0 && all(singleRefusal).some(node => node.props?.className === 'crew-error' && text(node) === 'This single task was not created.'), JSON.stringify({ confirmations, calls, singleRefusalWent, words: text(singleRefusal) }))
+  answer = async () => ({ ok: true, json: async () => ({ saved: true }) })
+
+  // ---- T-285: adjacent ladder moves and one shared-ladder warning for Builder first tasks.
+  const renderReorder = mount(page.EscalationSettings), reorderProps = { state: base, refresh: () => {} }
+  let reorder = renderReorder(reorderProps)
+  const earlier = buttons(reorder).filter(node => text(node) === 'Move earlier'), later = buttons(reorder).filter(node => text(node) === 'Move later')
+  check('T-285 ladder move controls are disabled only at the shared ladder ends', earlier.length === 5 && later.length === 5 && earlier[0].props.disabled === true && later[2].props.disabled === true && earlier[1].props.disabled === false && later[1].props.disabled === false, JSON.stringify({ earlier: earlier.map(node => node.props.disabled), later: later.map(node => node.props.disabled) }))
+  earlier[1].props.onClick()
+  reorder = renderReorder(reorderProps)
+  const reordered = [ladder[1], ladder[0], ladder[2]]
+  check('T-285 moving a step earlier swaps whole choices without losing either', selects(reorder)[1]?.props.value === 'second-model' && selects(reorder)[3]?.props.value === 'first-model', JSON.stringify(selects(reorder).slice(0, 4).map(node => node.props.value)))
+  buttons(reorder).filter(node => text(node) === 'Move later')[0].props.onClick()
+  reorder = renderReorder(reorderProps)
+  check('T-285 moving a step later swaps the adjacent choices back', selects(reorder)[1]?.props.value === 'first-model' && selects(reorder)[3]?.props.value === 'second-model', JSON.stringify(selects(reorder).slice(0, 4).map(node => node.props.value)))
+  buttons(reorder).filter(node => text(node) === 'Move earlier')[1].props.onClick()
+  reorder = renderReorder(reorderProps)
+  calls.length = 0
+  buttonBy(reorder, 'Save shared ladder').props.onClick(); await settle()
+  check('T-285 saving after a move sends the reordered shared ladder', calls.length === 1 && same(JSON.parse(calls[0].options.body), { scope: 'hive', ladder: reordered }), JSON.stringify(calls))
+
+  const planned = [
+    { name: 'Alpha', role: 'Builds', runsOn: 'first-tool', model: 'second-model', startStep: 1, maxStep: 2 },
+    { name: 'Beta', role: 'Checks', runsOn: 'second-tool', model: 'third-model', startStep: 2, maxStep: 2 },
+  ]
+  const mixedPlan = {
+    name: 'Planned team', agents: planned,
+    firstTasks: [
+      { title: 'One', assignee: 'Alpha' }, { title: 'Two', assignee: 'Alpha' }, { title: 'Three', assignee: 'Beta' },
+      { title: 'Unassigned' }, { title: 'Unknown', assignee: 'Nobody' },
+    ],
+  }
+  const builderPropsFor = (plan, hive = ladder) => ({
+    state: {
+      ...base,
+      team: [{ name: 'Current agent', cli: 'first-tool', startStep: 2, maxStep: 2 }],
+      escalation: { hive, override: [ladder[0]], cap: 0, effective: [ladder[0]] },
+      builder: { messages: [], busy: false, plan },
+    },
+    refresh: () => {}, change: () => {},
+  })
+  const expectedMixed = '2 agents will start above the first step: 1 on First tool · Second model; 1 on Second tool · Third model'
+  check('T-285 Builder warning uses only the shared ladder and counts duplicate task assignments once', page.builderStartWarning(builderPropsFor(mixedPlan).state, mixedPlan) === expectedMixed, page.builderStartWarning(builderPropsFor(mixedPlan).state, mixedPlan))
+  const sameChoicePlan = { ...mixedPlan, agents: planned.map(agent => ({ ...agent, startStep: 1 })) }
+  check('T-285 Builder same-choice warning exactly matches New task wording', page.builderStartWarning(builderPropsFor(sameChoicePlan).state, sameChoicePlan) === '2 agents will start on First tool · Second model')
+  const boundedPlan = { ...mixedPlan, agents: planned.map(agent => ({ ...agent, startStep: 99, maxStep: 99 })) }
+  check('T-285 Builder plan bounds use the shared ladder rather than the collective cap', page.builderStartWarning(builderPropsFor(boundedPlan).state, boundedPlan) === '2 agents will start on Second tool · Third model')
+  const oneAffected = { ...mixedPlan, firstTasks: [{ title: 'Only one', assignee: 'Alpha' }] }
+  const zeroPlan = { ...mixedPlan, agents: planned.map(agent => ({ ...agent, startStep: 0, maxStep: 2 })) }
+  check('T-285 Builder warning helper covers all no-warning conditions', page.builderStartWarning(builderPropsFor(oneAffected).state, oneAffected) === '' && page.builderStartWarning(builderPropsFor(mixedPlan, []).state, mixedPlan) === '' && page.builderStartWarning(builderPropsFor(zeroPlan).state, zeroPlan) === '')
+
+  answer = async () => ({ ok: true, json: async () => ({ created: true }) })
+  const builderPosts = () => calls.filter(call => call.options?.method === 'POST' && /\/crew\/api\/builder\/create\?/.test(call.url))
+  confirmations.length = 0; globalThis.window.confirm = words => { confirmations.push(words); return true }
+  let createProps = builderPropsFor(mixedPlan)
+  const renderCreate = mount(page.BuilderTab)
+  let createTree = renderCreate(createProps)
+  const startChoice = tree => all(tree).find(node => node.type === 'input' && node.props.type === 'checkbox')
+  startChoice(createTree).props.onChange({ target: { checked: true } }); createTree = renderCreate(createProps)
+  calls.length = 0
+  buttonBy(createTree, 'Create this collective').props.onClick(); buttonBy(createTree, 'Create this collective').props.onClick(); await settle()
+  check('T-285 one Builder action asks once and a rapid double press creates once', confirmations.length === 1 && confirmations[0] === expectedMixed && builderPosts().length === 1, JSON.stringify({ confirmations, calls }))
+  check('T-285 accepted Builder creation keeps the T-168 startTasks request', JSON.parse(builderPosts()[0].options.body).startTasks === true, JSON.stringify(builderPosts()))
+
+  createTree = renderCreate(createProps); buttonBy(createTree, 'Create this collective').props.onClick(); await settle()
+  check('T-285 approval is not cached across Create clicks', confirmations.length === 2 && builderPosts().length === 2, JSON.stringify({ confirmations, calls: builderPosts() }))
+  startChoice(createTree).props.onChange({ target: { checked: false } }); createTree = renderCreate(createProps)
+  buttonBy(createTree, 'Create this collective').props.onClick(); await settle()
+  check('T-285 changing startTasks off needs no warning and still creates once', confirmations.length === 2 && builderPosts().length === 3 && JSON.parse(builderPosts().at(-1).options.body).startTasks === false, JSON.stringify({ confirmations, calls: builderPosts() }))
+  startChoice(createTree).props.onChange({ target: { checked: true } }); createTree = renderCreate(createProps)
+  buttonBy(createTree, 'Create this collective').props.onClick(); await settle()
+  check('T-285 changing startTasks back on requires fresh confirmation', confirmations.length === 3 && builderPosts().length === 4, JSON.stringify({ confirmations, calls: builderPosts() }))
+  createTree = renderCreate(createProps)
+  const changedPlan = { ...mixedPlan, name: 'A changed plan' }
+  createProps = builderPropsFor(changedPlan)
+  createTree = renderCreate(createProps)
+  buttonBy(createTree, 'Create this collective').props.onClick(); await settle()
+  check('T-285 a changed plan requires fresh confirmation', confirmations.length === 4 && builderPosts().length === 5, JSON.stringify({ confirmations, calls: builderPosts() }))
+
+  confirmations.length = 0; globalThis.window.confirm = words => { confirmations.push(words); return false }
+  const cancelProps = builderPropsFor(mixedPlan), renderCancel = mount(page.BuilderTab)
+  let cancelTree = renderCancel(cancelProps)
+  startChoice(cancelTree).props.onChange({ target: { checked: true } }); cancelTree = renderCancel(cancelProps)
+  calls.length = 0
+  buttonBy(cancelTree, 'Create this collective').props.onClick(); await settle()
+  check('T-285 cancelling the Builder warning sends no create request', confirmations.length === 1 && builderPosts().length === 0, JSON.stringify({ confirmations, calls }))
+
+  globalThis.window.confirm = words => { confirmations.push(words); return true }
+  for (const [name, plan, hive, start] of [
+    ['startTasks off', mixedPlan, ladder, false],
+    ['fewer than two affected agents', oneAffected, ladder, true],
+    ['no shared ladder', mixedPlan, [], true],
+    ['all starts at zero', zeroPlan, ladder, true],
+  ]) {
+    const props = builderPropsFor(plan, hive), render = mount(page.BuilderTab)
+    let tree = render(props)
+    if (start) { startChoice(tree).props.onChange({ target: { checked: true } }); tree = render(props) }
+    calls.length = 0; confirmations.length = 0
+    buttonBy(tree, 'Create this collective').props.onClick(); await settle()
+    check(`T-285 Builder has no warning with ${name}`, confirmations.length === 0 && builderPosts().length === 1, JSON.stringify({ confirmations, calls }))
+  }
+
+  let finishCreate
+  answer = () => new Promise(resolve => { finishCreate = () => resolve({ ok: true, json: async () => ({ created: true }) }) })
+  const pendingProps = builderPropsFor(mixedPlan), renderPending = mount(page.BuilderTab)
+  let pendingTree = renderPending(pendingProps)
+  startChoice(pendingTree).props.onChange({ target: { checked: true } }); pendingTree = renderPending(pendingProps)
+  calls.length = 0; confirmations.length = 0
+  buttonBy(pendingTree, 'Create this collective').props.onClick(); buttonBy(pendingTree, 'Create this collective').props.onClick()
+  pendingTree = renderPending(pendingProps)
+  check('T-285 an in-flight Builder create disables the button and duplicates neither confirmation nor request', buttonBy(pendingTree, 'Create this collective').props.disabled === true && confirmations.length === 1 && builderPosts().length === 1, JSON.stringify({ confirmations, calls }))
+  finishCreate(); await settle()
+  answer = async () => ({ ok: true, json: async () => ({ saved: true }) })
+}
+
+// ==== T-289: the owner approves a suggested model move on the task itself. ====
+{
+  let page, active, effects = [], currentTask
+  const calls = []
+  const ok = (value = {}) => ({ ok: true, json: async () => value })
+  let postReply = async () => ok({ moved: true })
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options })
+    if (/\/crew\/api\/tasks\/T-289\?/.test(url)) return ok(currentTask)
+    if (/\/crew\/api\/tasks\/T-289\/escalation\?/.test(url)) return postReply()
+    return ok({})
+  }
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = active.at++; if (!(at in active.hooks)) active.hooks[at] = { current: start }; return active.hooks[at] },
+    useEffect: fn => { effects.push(fn) }, useMemo: make => make() })) } }
+  new Function(readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8'))()
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const buttons = tree => all(tree).filter(node => node.type === 'button')
+  const buttonBy = (tree, words) => buttons(tree).find(node => text(node) === words)
+  const cards = tree => all(tree).filter(node => node.props['data-escalation-proposal'] === 'true')
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; effects = []; return Component(props) } }
+  const runEffects = () => { const waiting = effects; effects = []; return waiting.map(fn => fn()).filter(cleanup => typeof cleanup === 'function') }
+  const settle = () => new Promise(resolve => setTimeout(resolve, 10))
+  const posts = () => calls.filter(call => call.options?.method === 'POST' && /\/crew\/api\/tasks\/T-289\/escalation\?/.test(call.url))
+  const gets = () => calls.filter(call => call.options?.method === 'GET' && /\/crew\/api\/tasks\/T-289\?/.test(call.url))
+  page.setPrefs({ mode: 'full' })
+
+  const reason = 'The first choice could not finish the JSON repair after two tries.'
+  const proposal = { member: 'Builder', reason, from: 0, to: 1, fromStep: { cli: 'first-tool', model: 'first-model' }, toStep: { cli: 'first-tool', model: 'second-model' } }
+  const proposalTask = { id: 'T-289', title: 'Repair the file', status: 'blocked', assignee: 'Builder', createdBy: 'you', createdAt: '2026-12-09T12:00:00.000Z', thread: [], subtasks: [], escalationProposal: proposal }
+  const detailState = {
+    company: 'main', tasks: [proposalTask], approvals: [], statuses: ['todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'],
+    team: [{ name: 'Builder', cli: 'first-tool' }], projects: [], goals: [], now: '2026-12-09T12:05:00.000Z',
+    runners: [{ id: 'first-tool', label: 'First tool' }],
+    modelBook: { models: [{ cli: 'first-tool', model: 'first-model', label: 'First model' }, { cli: 'first-tool', model: 'second-model', label: 'Second model' }] },
+    escalation: { hive: [], override: null, cap: null, effective: [{ cli: 'first-tool', model: 'first-model' }, { cli: 'first-tool', model: 'second-model' }] },
+  }
+  const open = async task => {
+    currentTask = task
+    const render = mount(page.TaskDetail), gone = [], props = { id: task.id, state: detailState, go: to => gone.push(to), whole: false }
+    render(props)
+    const cleanups = runEffects()
+    await settle()
+    const tree = render(props)
+    effects = []
+    cleanups.forEach(cleanup => cleanup())
+    return { render, props, gone, tree }
+  }
+
+  const ordinary = { ...proposalTask, escalationProposal: undefined }
+  const noProposal = await open(ordinary)
+  check('T-289 no proposal renders no owner approval card', cards(noProposal.tree).length === 0 && !buttonBy(noProposal.tree, 'Move on the next run'), text(noProposal.tree))
+
+  const approved = await open(proposalTask), card = cards(approved.tree)[0]
+  const approvedMoveWords = `Move Builder from Step 1: First tool · First model to Step 2: First tool · Second model because ${reason}`
+  check('T-289 the proposal uses the one approved sentence with the member, dynamic choices and verbatim reason', cards(approved.tree).length === 1 && all(card).some(node => node.type === 'h3' && text(node) === 'Suggested model move') && all(card).some(node => node.type === 'p' && text(node) === approvedMoveWords) && !all(card).some(node => node.type === 'p' && text(node) === reason), text(card))
+  check('T-291 numeric Board indexes choose both effective steps instead of indexing with step objects', text(card).includes('Step 1: First tool · First model') && text(card).includes('Step 2: First tool · Second model') && !text(card).includes('Step NaN') && !text(card).includes('not chosen'), text(card))
+  check('T-289 the nothing-changed, next-run and cost explanation is exact', all(card).some(node => node.type === 'p' && text(node) === 'Nothing has changed yet. If you choose this move, it will happen on the next run and may cost more.'), text(card))
+  const bareReason = 'The first choice needs more context'
+  const bareReasonTree = (await open({ ...proposalTask, escalationProposal: { ...proposal, reason: bareReason } })).tree
+  const bareReasonWords = `Move Builder from Step 1: First tool · First model to Step 2: First tool · Second model because ${bareReason}.`
+  check('T-289 a reason without punctuation gets one full stop', all(bareReasonTree).some(node => node.type === 'p' && text(node) === bareReasonWords), text(bareReasonTree))
+  check('T-289 the card offers exactly one Move on the next run button', buttons(card).length === 1 && buttons(card).filter(node => text(node) === 'Move on the next run').length === 1, JSON.stringify(buttons(card).map(text)))
+
+  let finishMove
+  postReply = () => new Promise(resolve => { finishMove = () => resolve(ok({ moved: true })) })
+  calls.length = 0
+  const move = buttonBy(approved.tree, 'Move on the next run')
+  move.props.onClick(); move.props.onClick()
+  const waitingTree = approved.render(approved.props)
+  effects = []
+  check('T-289 one press sends one bodyless POST and an in-flight duplicate is prevented', posts().length === 1 && posts()[0].options.body === undefined && buttonBy(waitingTree, 'Move on the next run')?.props.disabled === true, JSON.stringify(posts()))
+  currentTask = ordinary
+  finishMove(); await settle()
+  check('T-289 success reopens the same task', JSON.stringify(approved.gone) === JSON.stringify([{ tab: 'tasks', task: 'T-289' }]), JSON.stringify(approved.gone))
+  approved.render(approved.props)
+  const refreshedCleanups = runEffects()
+  await settle()
+  refreshedCleanups.forEach(cleanup => cleanup())
+  const refreshedTree = approved.render(approved.props)
+  effects = []
+  check('T-289 success refreshes TaskDetail through its own bump and shows the refreshed task', gets().length === 1 && cards(refreshedTree).length === 0, JSON.stringify(calls.map(call => `${call.options?.method} ${call.url}`)))
+
+  const running = await open({ ...proposalTask, running: 'w-current' })
+  calls.length = 0
+  const runningMove = buttonBy(running.tree, 'Move on the next run')
+  runningMove.props.onClick()
+  check('T-289 running work cannot be moved and the current run must stop first', runningMove.props.disabled === true && all(cards(running.tree)[0]).some(node => node.type === 'p' && text(node) === 'Stop the current run first. Then you can choose this move for the next run.') && posts().length === 0, text(running.tree))
+
+  postReply = async () => ({ ok: false, status: 409, json: async () => ({ error: 'The move could not be saved. Try again.' }) })
+  const failed = await open(proposalTask)
+  calls.length = 0
+  buttonBy(failed.tree, 'Move on the next run').props.onClick()
+  await settle()
+  const failedTree = failed.render(failed.props)
+  effects = []
+  check('T-289 failure keeps the proposal and shows the existing plain error without navigating', cards(failedTree).length === 1 && Boolean(buttonBy(failedTree, 'Move on the next run')) && all(failedTree).some(node => node.type === 'p' && node.props.className === 'crew-error' && text(node) === 'The move could not be saved. Try again.') && failed.gone.length === 0 && gets().length === 0, text(failedTree))
 }
 
 if (!process.exitCode) console.log(`${passed} checks passed`)

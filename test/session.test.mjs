@@ -1,5 +1,6 @@
 // A DSH session's choice of collective: remembered across a restart of DSH, and lockable.
 // Run with: node test/session.test.mjs
+import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'

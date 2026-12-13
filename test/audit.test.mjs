@@ -1,8 +1,9 @@
 // The holes an audit of this project found, each pinned by a check that fails if the hole comes back.
 // Run with: node test/audit.test.mjs
+import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -151,30 +152,51 @@ const make = (script = 'date +%N >> "$CREW_AGENT.txt"; echo report') => {
   ok('a program left running by a DSH that died is stopped at the next start')
 }
 
-{ // ---- stepping up: a task starts on the agent's first choice and moves up its list only when that was not enough
+{ // ---- stepping up: two signals earn one step on the owner's ladder, and only between runs
   const crew = new Crew({ stateDir: mkdtempSync(join(tmpdir(), 'audit-step-')) }), board = new Board(crew)
   // each "tool" writes its own name where it ran; the weak one fails, says it is stuck, or does poor work, as told by the title
   const tool = name => ({ id: name, bin: 'sh', argv: ['-c', `case "$1" in *FAILS*) [ ${name} = weak ] && exit 3;; *STUCK*) [ ${name} = weak ] && "$CREW_BIN" status blocked --note "too hard for me";; esac; echo report`, 'sh', '{prompt}'] })
-  for (const name of ['weak', 'mid', 'strong']) crew.addRunner(tool(name))
+  for (const name of ['weak', 'mid', 'strong', 'last']) crew.addRunner(tool(name))
   crew.setTeam([{ name: 'Boss', cli: 'weak' }, { name: 'W1', cli: 'weak', reportsTo: 'Boss', stepUp: [{ cli: 'mid' }, { cli: 'strong', model: 'big', extraArgs: '--x' }, { cli: '' }] }, { name: 'W2', cli: 'weak', reportsTo: 'Boss' }])
   assert.deepEqual(crew.member('W1').stepUp, [{ cli: 'mid', model: undefined, extraArgs: undefined }, { cli: 'strong', model: 'big', extraArgs: ['--x'] }])
+  board.setEscalation({ scope: 'hive', ladder: [{ cli: 'weak', model: '' }, { cli: 'mid', model: '' }, { cli: 'strong', model: 'big' }, { cli: 'last', model: '' }] })
+  board.setEscalation({ scope: 'collective', ladder: null, cap: 2 })
+  assert.equal(board.escalationView().override, null); assert.equal(board.escalationView().cap, 2); assert.equal(board.escalationView().effective.length, 4)
+  const otherCrew = new Crew({ stateDir: mkdtempSync(join(tmpdir(), 'audit-step-other-')), hiveDir: crew.hiveDir }), otherBoard = new Board(otherCrew)
+  assert.deepEqual(otherBoard.escalationView().hive, board.escalationView().hive); otherBoard.stop()
+  crew.setTeam(crew.team.map(member => member.name === 'W1' ? { ...member, startStep: 5, maxStep: 1 } : member))
+  assert.deepEqual(board.stepRange(crew.member('W1')), { start: 1, max: 1, top: 2 })
+  crew.setTeam(crew.team.map(member => member.name === 'W1' ? { ...member, startStep: 0, maxStep: null } : member))
   const ranOn = task => task.runs.map(id => crew.get(id).cli)
   const settle = async task => { await until(() => !task.activeRun && !task.pendingWake, `${task.id} to settle`); await quiet(crew) }
 
   const easy = board.create({ title: 'easy', assignee: 'W1', by: 'you' }); await settle(easy)
   assert.deepEqual(ranOn(easy), ['weak']); assert.equal(board.summary(easy).on, undefined)
-  ok('a task that goes well stays on the first choice')
+  board.comment(easy.id, { by: 'W1', text: 'I cannot do this' })
+  assert.equal(easy.escalation?.outcomes ?? 0, 0)
+  ok('a task that goes well stays on the first choice, and comment prose is not a capability outcome')
 
   const fails = board.create({ title: 'this FAILS on weak', assignee: 'W1', by: 'you' }); await settle(fails)
-  assert.deepEqual(ranOn(fails), ['weak', 'mid']); assert.equal(fails.status, 'in_review'); assert.equal(board.summary(fails).on, 'mid')
-  assert.ok(fails.thread.some(entry => /steps up to mid for this task: its run failed/.test(entry.text)))
-  ok('a failed run moves the task one step up and tries again by itself')
+  assert.deepEqual(ranOn(fails), ['weak']); assert.equal(fails.status, 'blocked'); assert.equal(fails.escalation.outcomes, 0)
+  assert.throws(() => board.recordRunOutcome(fails, { run: 'not-this-task', kind: 'failed', capability: true }), /belongs to this task/)
+  board.recordRunOutcome(fails, { run: fails.runs[0], kind: 'failed', capability: true })
+  board.update(fails.id, { by: 'you', status: 'in_progress' }); await settle(fails)
+  assert.deepEqual(ranOn(fails), ['weak', 'weak']); assert.equal(fails.status, 'blocked'); assert.equal(fails.escalation.outcomes, 1)
+  board.recordRunOutcome(fails, { run: fails.runs[1], kind: 'failed', capability: true }); await settle(fails)
+  assert.deepEqual(ranOn(fails), ['weak', 'weak', 'mid']); assert.equal(fails.status, 'in_review'); assert.equal(board.summary(fails).on, 'mid')
+  assert.ok(fails.thread.some(entry => /Moved from weak to mid because .*twice/.test(entry.text)))
+  ok('ordinary failures do not count; two explicit capability outcomes move one step and try again')
 
   board.update(fails.id, { by: 'you', status: 'in_progress' }); await settle(fails)
-  assert.deepEqual(ranOn(fails), ['weak', 'mid', 'strong']); assert.equal(crew.get(fails.runs.at(-1)).model, 'big')
+  assert.deepEqual(ranOn(fails), ['weak', 'weak', 'mid', 'mid'])
+  board.recordRunOutcome(fails, { run: fails.runs[3], kind: 'cannot-do', capability: true })
   board.update(fails.id, { by: 'you', status: 'in_progress' }); await settle(fails)
-  assert.deepEqual(ranOn(fails), ['weak', 'mid', 'strong', 'strong'])
-  ok('work that is sent back moves up again, and stays at the top when there is nowhere further')
+  assert.deepEqual(ranOn(fails), ['weak', 'weak', 'mid', 'mid', 'strong']); assert.equal(crew.get(fails.runs.at(-1)).model, 'big')
+  assert.equal(fails.escalation.outcomes, 1, 'a send-back move does not consume the separate outcome counter')
+  board.update(fails.id, { by: 'you', status: 'in_progress' }); await settle(fails)
+  assert.deepEqual(ranOn(fails), ['weak', 'weak', 'mid', 'mid', 'strong', 'strong'])
+  assert.equal(crew.member('W1').escalationCount, 2)
+  ok('two send-backs move up again, and one more send-back stays at the top')
 
   const again = board.create({ title: 'another easy one', assignee: 'W1', by: 'you' }); await settle(again)
   assert.deepEqual(ranOn(again), ['weak'])
@@ -182,26 +204,36 @@ const make = (script = 'date +%N >> "$CREW_AGENT.txt"; echo report') => {
 
   const hard = board.create({ title: 'hard', assignee: 'W1', by: 'you', hard: true }); await settle(hard)
   assert.deepEqual(ranOn(hard), ['strong'])
-  ok('a task marked hard starts on the last step')
+  hard.queued = true
+  const preview = board.bulkStartView()
+  assert.equal(preview.aboveStart, 1); assert.deepEqual(preview.batch, [{ id: hard.id, step: 2, on: 'strong · big' }])
+  crew.member('W1').paused = true; crew.member('W1').pausedWhy = 'budget'; crew.member('W1').maxRunsMonth = 1
+  assert.deepEqual(board.bulkStartView().batch, [])
+  delete crew.member('W1').paused; delete crew.member('W1').pausedWhy; delete crew.member('W1').maxRunsMonth
+  delete hard.queued
+  ok('a task marked hard starts on the last step, and a queued hard task appears in the exact bulk-start batch')
 
-  crew.addRunner({ id: 'slow', bin: 'sh', argv: ['-c', 'sleep 0.4; echo gave up', 'sh', '{prompt}'] })
-  crew.setTeam(crew.team.map(member => member.name === 'W2' ? { ...member, cli: 'slow', stepUp: [{ cli: 'mid' }] } : member))
   const stuck = board.create({ title: 'a question for the boss', assignee: 'W2', by: 'Boss' })
   board.update(stuck.id, { by: 'W2', status: 'blocked', note: 'which of the two do you want?' }); await settle(stuck)
-  assert.deepEqual(ranOn(stuck), ['slow']); assert.equal(stuck.status, 'blocked')
-  ok('an agent that sets blocked is asking its boss something: it is not run again on a dearer model')
-  // work sent back while the run that handed it in is still going: the new tool must not be given the old tool's conversation
+  assert.deepEqual(ranOn(stuck), ['weak']); assert.equal(stuck.status, 'blocked')
+  ok('an agent that sets blocked is asking its boss something: it is not run again on another choice')
+  // two send-backs while the run that handed the work in is still going: move at its end and do not reuse the old conversation
   const live = board.create({ title: 'sent back early', assignee: 'W2', by: 'Boss' })
-  board.update(live.id, { by: 'W2', status: 'in_review' }); crew.get(live.activeRun).sessionId = 'conversation-of-slow'
-  board.update(live.id, { by: 'Boss', status: 'in_progress', note: 'not yet' }); await settle(live)
-  assert.deepEqual(ranOn(live), ['slow', 'mid']); assert.equal(live.sessions.W2, undefined)
-  ok('a step up during a run does not hand the old tool\'s conversation to the new one')
-  assert.throws(() => crew.start({ as: 'W2', prompt: 'p', step: { cli: 'strong' } }, { kind: 'board', id: 'board' }), /not one of the steps/)
-  crew.setTeam(crew.team.map(member => member.name === 'W2' ? { ...member, cli: 'weak', stepUp: [] } : member))
+  board.update(live.id, { by: 'W2', status: 'in_review' }); crew.get(live.activeRun).sessionId = 'conversation-of-weak'
+  board.update(live.id, { by: 'you', status: 'in_progress', note: 'not yet' })
+  board.update(live.id, { by: 'W2', status: 'in_review' })
+  board.update(live.id, { by: 'you', status: 'in_progress', note: 'still not yet' }); await settle(live)
+  assert.deepEqual(ranOn(live), ['weak', 'mid']); assert.equal(live.sessions.W2, undefined)
+  ok('two send-backs during a run move at its end and drop the old tool conversation')
+  assert.throws(() => crew.start({ as: 'W2', prompt: 'p', ladder: board.effectiveLadder(), step: { cli: 'other', model: '' } }, { kind: 'board', id: 'board' }), /not on the ladder/)
+  board.setEscalation({ scope: 'hive', ladder: null })
 
-  const none = board.create({ title: 'this FAILS on weak too', assignee: 'W2', by: 'you' }); await settle(none)
-  assert.deepEqual(ranOn(none), ['weak']); assert.equal(none.status, 'blocked')
-  ok('an agent with no list behaves as before')
+  const none = board.create({ title: 'this FAILS on weak too', assignee: 'W1', by: 'you' }); await settle(none)
+  board.recordRunOutcome(none, { run: none.runs[0], kind: 'failed', capability: true })
+  board.update(none.id, { by: 'you', status: 'in_progress' }); await settle(none)
+  board.recordRunOutcome(none, { run: none.runs[1], kind: 'failed', capability: true }); await settle(none)
+  assert.deepEqual(ranOn(none), ['weak', 'weak']); assert.equal(none.status, 'blocked')
+  ok('an old per-agent list without a current ladder cannot escalate, even with two explicit outcomes')
   board.stop()
 }
 
@@ -739,6 +771,201 @@ esac
   assert.match(worker.stopWhy, /round in circles/)
   ok('a run stops exactly when the repeated-command count reaches the owner\'s limit, and says why')
   board.stop(); crew.stopAll()
+}
+
+{ // ---- a finished part of a finished part can be reopened: its copy comes back even though its branch is gone
+  const { repo } = newRepo()
+  const { crew, board } = make()
+  crew.setTeam([{ name: 'Boss', cli: 'fake' }, { name: 'Lead', cli: 'fake', reportsTo: 'Boss' }, { name: 'Hand', cli: 'fake', reportsTo: 'Lead' }])
+  const project = board.saveProject({ name: 'deep', cwd: repo, isolate: true })
+  const top = board.create({ title: 'top', assignee: 'Boss', by: 'you', project: project.id })
+  const mid = board.create({ title: 'mid', assignee: 'Lead', by: 'Boss', parent: top.id })
+  const low = board.create({ title: 'low', assignee: 'Hand', by: 'Lead', parent: mid.id })
+  await until(() => low.status === 'in_review', 'the lowest part to be handed in'); await quiet(crew)
+  board.merge(low.id, 'Lead', { agent: true }); board.update(low.id, { by: 'Lead', status: 'done' })
+  await quiet(crew); await until(() => mid.status === 'in_review', 'the middle part to be handed in'); await quiet(crew)
+  board.merge(mid.id, 'Boss', { agent: true }); board.update(mid.id, { by: 'Boss', status: 'done' })
+  await quiet(crew)
+  assert.equal(existsSync(low.copy.dir), false); assert.equal(existsSync(mid.copy.dir), false)
+  board.comment(mid.id, { by: 'Boss', text: 'one correction' }); await quiet(crew)   // the middle copy is made afresh: the lowest part's branch is not in it
+  board.comment(low.id, { by: 'Lead', text: 'the correction is yours' }); await quiet(crew)
+  assert.notEqual(low.status, 'blocked', low.waiting)
+  assert.equal(low.waiting, undefined, 'it did not stay waiting for a copy')
+  assert.ok(existsSync(join(low.copy.dir, 'Hand.txt')), 'the copy came back with the work that was merged')
+  assert.ok(low.runs.length >= 2, 'and the agent really ran again')
+  assert.ok(low.thread.some(entry => /made again from (its saved work|where its merged work stands now)/.test(entry.text)), 'this is the case where the branch was gone from the folder it was merged into')
+  ok('a finished part under a finished part can be reopened: its copy is made again from where its work was merged')
+
+  // and when a copy truly cannot be made, the task says so and its boss is told, not left waiting in silence
+  const other = board.create({ title: 'other', assignee: 'Hand', by: 'Lead', parent: mid.id })
+  await until(() => other.status === 'in_review', 'another part to be handed in'); await quiet(crew)
+  board.merge(other.id, 'Lead', { agent: true }); board.update(other.id, { by: 'Lead', status: 'done' }); await quiet(crew)
+  const midRuns = mid.runs.length, needsBefore = board.needsCount()
+  other.copy.into = join(crew.stateDir, 'no-such-folder')
+  board.comment(other.id, { by: 'you', text: 'again please' }); await quiet(crew)
+  assert.equal(other.status, 'blocked')
+  assert.match(other.thread.map(entry => entry.text).join('\n'), /It could not start\./)
+  assert.equal(other.waiting, undefined, 'it does not try again by itself')
+  assert.equal(mid.runs.length, midRuns, 'its boss is not woken: an agent cannot mend this, and waking it invites an endless retry')
+  assert.equal(board.withBoss(other), false); assert.equal(board.needsCount(), needsBefore + 1, 'it is the owner who is told, once')
+  crew.setTeam(crew.team); await quiet(crew)   // a settings change wakes what is waiting: this one is not waiting
+  assert.equal(mid.runs.length, midRuns); assert.equal(other.status, 'blocked')
+  ok('a task whose copy cannot be made is marked stuck and goes to the owner, with no retry by itself')
+
+  // work that was never merged is looked for up the chain, and is never left out by starting afresh
+  const lost = board.create({ title: 'lost', assignee: 'Hand', by: 'Lead', parent: mid.id })
+  await until(() => lost.status === 'in_review', 'a part with unmerged work'); await quiet(crew)
+  const gitIn = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim()
+  const kept = gitIn(lost.copy.dir, 'rev-parse', 'HEAD')
+  gitIn(repo, 'fetch', '-q', lost.copy.dir, `${lost.copy.branch}:${lost.copy.branch}`)   // as tidying carries it: saved in the project only
+  rmSync(lost.copy.dir, { recursive: true, force: true })
+  board.comment(lost.id, { by: 'you', text: 'carry on' }); await quiet(crew)
+  assert.notEqual(lost.status, 'blocked', lost.thread.at(-1)?.text)
+  assert.equal(gitIn(lost.copy.dir, 'merge-base', '--is-ancestor', kept, 'HEAD') , '', 'its unmerged work is in the copy that was made again')
+  const gone = board.create({ title: 'gone', assignee: 'Hand', by: 'Lead', parent: mid.id })
+  await until(() => gone.status === 'in_review', 'another part with unmerged work'); await quiet(crew)
+  rmSync(gone.copy.dir, { recursive: true, force: true })
+  board.comment(gone.id, { by: 'you', text: 'carry on' }); await quiet(crew)
+  assert.equal(gone.status, 'blocked'); assert.match(gone.thread.map(entry => entry.text).join('\n'), /was never merged, so its copy was not made again/)
+  crew.stopAll(); await quiet(crew); board.stop()
+  ok('unmerged work is found again up the chain, and a copy is never started afresh without it')
+}
+
+{ // ---- a run's own scratch folder: on the collective's disk, used for temporary files, gone when the run ends
+  const { crew, board } = make('echo keep > "$TMPDIR/big.tmp"; test "$TMPDIR" = "$CREW_SCRATCH" && ls "$CREW_SCRATCH" > seen.txt; pwd > where.txt; echo "$CREW_SCRATCH" >> where.txt; echo report')
+  const dir = mkdtempSync(join(tmpdir(), 'audit-scratch-'))
+  const off = board.create({ title: 'without', assignee: 'W1', by: 'you', cwd: dir })
+  await until(() => off.status === 'in_review', 'the run without a scratch folder'); await quiet(crew)
+  assert.equal(existsSync(join(crew.stateDir, 'scratch')), false, 'off unless the owner turns it on')
+  board.setSettings({ ownScratch: true })
+  const on = board.create({ title: 'with', assignee: 'W2', by: 'you', cwd: dir })
+  await until(() => on.status === 'in_review', 'the run with a scratch folder'); await quiet(crew)
+  const scratch = readFileSync(join(dir, 'where.txt'), 'utf8').trim().split('\n')[1]
+  assert.ok(scratch.startsWith(join(crew.stateDir, 'scratch')), scratch)
+  assert.equal(readFileSync(join(dir, 'seen.txt'), 'utf8').trim(), 'big.tmp', 'temporary files went into it')
+  assert.equal(existsSync(scratch), false, 'and it was removed when the run ended')
+  mkdirSync(join(crew.stateDir, 'scratch', 'w-left-behind'), { recursive: true }); writeFileSync(join(crew.stateDir, 'scratch', 'w-left-behind', 'x'), 'x')
+  assert.equal(crew.sweepScratch(), 1); assert.equal(existsSync(join(crew.stateDir, 'scratch', 'w-left-behind')), false)
+  // a link is never followed: not one planted inside, not the scratch folder itself replaced by one
+  const outside = mkdtempSync(join(tmpdir(), 'audit-outside-')); writeFileSync(join(outside, 'precious.txt'), 'keep me')
+  symlinkSync(outside, join(crew.stateDir, 'scratch', 'w-link'))
+  assert.equal(crew.sweepScratch(), 1); assert.equal(existsSync(join(outside, 'precious.txt')), true, 'a planted link is unlinked, its target untouched')
+  assert.equal(crew.removeScratch('../logs'), false); assert.equal(crew.removeScratch('a/b'), false); assert.equal(crew.removeScratch('..'), false)
+  assert.ok(existsSync(join(crew.stateDir, 'logs')), 'a name with dots or slashes removes nothing')
+  rmSync(join(crew.stateDir, 'scratch'), { recursive: true, force: true }); symlinkSync(outside, join(crew.stateDir, 'scratch'))
+  mkdirSync(join(outside, 'w-other')); writeFileSync(join(outside, 'w-other', 'y'), 'y')
+  assert.equal(crew.scratchRoot(), undefined); assert.equal(crew.sweepScratch(), 0); assert.equal(crew.removeScratch('w-other'), false)
+  assert.ok(existsSync(join(outside, 'w-other', 'y')) && existsSync(join(outside, 'precious.txt')), 'with the scratch folder swapped for a link, nothing behind it is removed')
+  const linked = board.create({ title: 'linked', assignee: 'W1', by: 'you', cwd: dir })
+  await until(() => linked.status === 'in_review', 'a run while the scratch folder is a link'); await quiet(crew)
+  assert.deepEqual(readdirSync(outside).sort(), ['precious.txt', 'w-other'], 'and no run folder is made behind the link: the run uses the usual temporary folder')
+  crew.stopAll(); await quiet(crew); board.stop()
+  ok('with the setting on, a run keeps its temporary files in its own scratch folder, which is removed when it ends')
+}
+
+{ // ---- a big project is copied in the background: nothing waits for it, the copy borrows the project's history, work still comes back
+  process.env.COLLECTIVE_BIG_REPO_BYTES = '-1' // every project counts as big for this block
+  try {
+    const { repo, git } = newRepo()
+    git('gc', '-q') // packed, as a project with history is
+    const { crew, board } = make()
+    const project = board.saveProject({ name: 'p', cwd: repo, isolate: true })
+    const top = board.create({ title: 'top', assignee: 'Boss', by: 'you', project: project.id })
+    assert.match(top.waiting ?? '', /copy of the project is being made/, 'the task says what it is waiting for instead of holding everything up')
+    assert.equal(top.copy, undefined); assert.equal(crew.running().length, 0)
+    const other = board.create({ title: 'no project, starts at once', assignee: 'W2', by: 'you' })
+    assert.ok(other.activeRun, 'other work starts while the copy is being made')
+    await until(() => top.copy && existsSync(top.copy.dir), 'the copy to be ready')
+    assert.equal(existsSync(`${top.copy.dir}.making`), false, 'the half-made folder is gone once the copy is whole')
+    assert.match(readFileSync(join(top.copy.dir, '.git', 'objects', 'info', 'alternates'), 'utf8'), new RegExp(repo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'the copy borrows the history of the project')
+    await until(() => top.status === 'in_review', 'the task to be handed in'); await quiet(crew)
+    const part = board.create({ title: 'part', assignee: 'W1', by: 'Boss', parent: top.id })
+    await until(() => part.status === 'in_review', 'the part, copied from its boss in the background, to be handed in'); await quiet(crew)
+    assert.match(readFileSync(join(part.copy.dir, '.git', 'objects', 'info', 'alternates'), 'utf8'), /audit-repo-/, 'a part borrows from the project too, never from a copy that may be taken away')
+    board.merge(part.id, 'Boss', { agent: true })
+    assert.ok(existsSync(join(top.copy.dir, 'W1.txt')), "the part's work came back into its boss's copy")
+    board.merge(top.id, 'you')
+    assert.ok(existsSync(join(repo, 'Boss.txt')) && existsSync(join(repo, 'W1.txt')), 'and all of it into the project')
+    // a copy that cannot be made in the background is not tried in the background again: the usual path reports why
+    const failing = board.create({ title: 'will fail', assignee: 'Boss', by: 'you', project: project.id })
+    assert.ok(board.making.has(failing.id))
+    board.stop(); crew.stopAll(); await quiet(crew)
+  } finally { delete process.env.COLLECTIVE_BIG_REPO_BYTES }
+  ok('a big project is copied in the background and its copies borrow its history')
+}
+
+{ // ---- fifth audit 1: a scratch root swapped after its real-directory check deletes nothing outside the collective's state
+  const state = mkdtempSync(join(tmpdir(), 'audit-swap-'))
+  const crew = new Crew({ stateDir: state })
+  mkdirSync(join(state, 'scratch', 'w-race'), { recursive: true })
+  writeFileSync(join(state, 'scratch', 'w-race', 'inside.txt'), 'inside')
+  const outside = mkdtempSync(join(tmpdir(), 'audit-swap-outside-'))
+  mkdirSync(join(outside, 'w-race'))
+  writeFileSync(join(outside, 'w-race', 'sentinel.txt'), 'keep me')
+  // The deterministic seam: let the real check pass, then swap the root before the removal happens. A path-based
+  // removal follows the new link; a check anchored to the opened real folder cannot.
+  const check = crew.scratchRoot.bind(crew)
+  let swapped = false
+  crew.scratchRoot = (...args) => {
+    const root = check(...args)
+    const where = typeof root === 'string' ? root : root?.path ?? root?.dir
+    if (!swapped && where) {
+      swapped = true
+      renameSync(where, `${where}-held`)
+      symlinkSync(outside, where)
+    }
+    return root
+  }
+  crew.removeScratch('w-race')
+  assert.ok(existsSync(join(outside, 'w-race', 'sentinel.txt')), 'the swap deleted nothing outside the collective\'s own state')
+  rmSync(state, { recursive: true, force: true })
+  ok('a scratch root swapped after its check is refused: the file outside the collective\'s state survives')
+}
+
+{ // ---- fifth audit 6: delayed scratch removal waits for a TERM-ignoring child; an escaped child is swept later
+  const dir = mkdtempSync(join(tmpdir(), 'audit-writer-'))
+  const writer = 'echo report; ( trap "" TERM; while :; do mkdir -p "$CREW_SCRATCH"; date +%s%N > "$CREW_SCRATCH/child.txt"; sleep 0.1; done ) & sleep 0.4'
+  const { crew, board } = make(writer)
+  board.setSettings({ ownScratch: true })
+  const task = board.create({ title: 'a writer that ignores the first stop', assignee: 'W1', by: 'you', cwd: dir })
+  const run = task.activeRun
+  const scratch = crew.get(run).scratch
+  assert.ok(scratch && existsSync(scratch), 'the run got its own scratch folder')
+  writeFileSync(join(scratch, 'owner-marker.txt'), 'keep me')
+  try {
+    await until(() => crew.get(run)?.status !== 'running', 'the run to be called over', 10000)
+    await new Promise(resolve => setTimeout(resolve, 800))
+    assert.ok(existsSync(join(scratch, 'owner-marker.txt')), 'the folder is kept while a child in the run\'s group is still alive')
+    await until(() => !existsSync(scratch), 'the folder to be removed once the group is gone', 20000)
+    ok('a temporary folder is kept while a child that ignores the stop signal is alive, and removed once it is gone')
+
+    // A child that made its own session escapes the group's stop. It puts the folder back after the removal; a later
+    // sweep takes it away once the child has been stopped.
+    const escapedDir = mkdtempSync(join(tmpdir(), 'audit-escaped-'))
+    const escape = "echo report; setsid sh -c 'trap \"\" TERM; mkdir -p \"$CREW_SCRATCH\"; echo $$ > \"$CREW_SCRATCH/../escaped.pid\"; while :; do mkdir -p \"$CREW_SCRATCH\"; date +%s%N > \"$CREW_SCRATCH/escaped.txt\"; sleep 0.1; done' >/dev/null 2>&1 & sleep 0.4"
+    const other = make(escape)
+    other.board.setSettings({ ownScratch: true })
+    const part = other.board.create({ title: 'a child that escaped', assignee: 'W1', by: 'you', cwd: escapedDir })
+    const partRun = part.activeRun
+    const partScratch = other.crew.get(partRun).scratch
+    assert.ok(partScratch && existsSync(partScratch), 'the second run got its own scratch folder')
+    try {
+      await until(() => other.crew.get(partRun)?.status !== 'running', 'the second run to be called over', 10000)
+      const pidFile = join(other.crew.stateDir, 'scratch', 'escaped.pid')
+      await until(() => existsSync(pidFile), 'the escaped child to write down its number', 4000)
+      const pid = Number(readFileSync(pidFile, 'utf8').trim())
+      await until(() => existsSync(partScratch) && existsSync(join(partScratch, 'escaped.txt')), 'the escaped child to put its folder back', 4000)
+      try { process.kill(-pid, 'SIGKILL') } catch { try { process.kill(pid, 'SIGKILL') } catch { /* already gone */ } }
+      await new Promise(resolve => setTimeout(resolve, 300))
+      other.crew.sweepScratch()
+      assert.equal(existsSync(partScratch), false, 'a later sweep removes the folder the escaped child recreated')
+      ok('an escaped child\'s recreated temporary folder is removed by a later sweep')
+    } finally {
+      other.crew.stopAll(); try { await quiet(other.crew) } catch { /* it is stopping */ }; other.board.stop()
+    }
+  } finally {
+    crew.stopAll(); try { await quiet(crew) } catch { /* it is stopping */ }; board.stop()
+  }
 }
 
 console.log(`${passed} checks passed`)

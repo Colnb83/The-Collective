@@ -2,6 +2,7 @@
 // as text. Runs the real speech model on this computer; nothing leaves it. Skips when voice is not set up
 // (./add-voice.sh) or when espeak-ng / ffmpeg are missing.
 // Run with: node test/voice.test.mjs
+import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'

@@ -1,7 +1,9 @@
 // The /crew/api door, driven with a stand-in for DSH: who may do what. The agents are a tiny shell command that
 // writes its pass to a file and waits, so nothing real is started and the live state is never touched.
 // Run with: node test/api.test.mjs
+import './tidy.mjs'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -48,7 +50,7 @@ for (const name of ['Boss', 'W1', 'W2']) {
 { // ---- an agent stays inside the chain of command
   assert.equal((await good('POST', `tasks/${w1Task.id}/comments`, { as: pass.W1, body: { text: 'halfway' } })).id, w1Task.id)
   const refused = await ask('POST', `tasks/${w2Task.id}/comments`, { as: pass.W1, body: { text: 'hello' } })
-  assert.equal(refused.status, 400); assert.match(refused.value.error, /not yours to change/)
+  assert.equal(refused.status, 403); assert.match(refused.value.error, /not yours to change/)
   assert.match((await ask('PATCH', `tasks/${w2Task.id}`, { as: pass.W1, body: { status: 'done' } })).value.error, /not yours to change/)
   assert.match((await ask('PATCH', `tasks/${bossTask.id}`, { as: pass.W1, body: { status: 'cancelled' } })).value.error, /not yours to change/)
   ok('an agent cannot comment on or change a task outside its own command')
@@ -66,7 +68,7 @@ for (const name of ['Boss', 'W1', 'W2']) {
     const other = await good('POST', 'tasks', { as: 'page', body: { title: 'the owner\'s private errand' } })
     assert.equal((await ask('GET', `tasks/${other.id}`, { as: pass.W1 })).status, 403) // P08 / F7 detail
     const intruded = await ask('POST', 'tasks', { as: pass.W2, body: { title: 'intrude', parent: other.id } })
-    assert.equal(intruded.status, 400); assert.match(intruded.value.error, /not yours to change/) // P11
+    assert.equal(intruded.status, 403); assert.match(intruded.value.error, /not yours to change/) // P11
     for (const as of [pass.W1, pass.Boss]) {
       const list = (await good('GET', 'tasks', { as })).tasks, seen = await good('GET', 'state', { as })
       assert.equal(list.some(task => task.id === other.id), false); assert.equal(seen.tasks.some(task => task.id === other.id), false)
@@ -370,6 +372,899 @@ for (const name of ['Boss', 'W1', 'W2']) {
   assert.equal(pageVersion(join(dir, 'never-existed.txt')), undefined)
   ok('state carries a steady page version and a changed temporary file gets a new one')
   ok('a missing page file returns the last known version, or undefined if none is known')
+}
+
+{ // ---- several attempts over the API: owner only, payloads, stop, drop and keep
+  const gitIn = (repo, ...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim()
+  const newRepo = () => {
+    const repo = mkdtempSync(join(tmpdir(), 'api-attempts-repo-'))
+    gitIn(repo, 'init', '-q', '-b', 'main'); writeFileSync(join(repo, 'readme.txt'), 'start\n')
+    gitIn(repo, 'add', '-A'); gitIn(repo, 'commit', '-q', '-m', 'start')
+    return repo
+  }
+  const groupView = id => good('GET', `tasks/${id}/attempts`, { as: 'page' })
+  const waitView = async (id, state) => { await until(async () => (await groupView(id)).state === state, `${id} to be ${state}`); return groupView(id) }
+  const runningFor = async ids => { const { workers } = await good('GET', 'state', { as: 'page' }); return ids.every(id => workers.some(worker => worker.taskId === id && worker.status === 'running')) }
+  // Free every place left by the earlier checks, so these attempts start together.
+  for (const worker of (await good('GET', 'state', { as: 'page' })).workers.filter(entry => entry.status === 'running')) await good('POST', `workers/${worker.id}/stop`, { as: 'page' })
+  await until(async () => (await good('GET', 'state', { as: 'page' })).workers.every(worker => worker.status !== 'running'), 'every earlier run to stop')
+  await good('PUT', 'settings', { as: 'page', body: { maxRunning: 30 } })
+  const runner = async (id, argv) => good('POST', 'runners', { as: 'page', body: { id, bin: 'sh', argv } })
+  await runner('quick', ['-c', 'echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report', '{prompt}'])
+  await runner('steady', ['-c', 'sleep 0.6; echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report', '{prompt}'])
+  await runner('slow', ['-c', 'echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; sleep 30', '{prompt}'])
+  await runner('hold', ['-c', `echo "$CREW_TICKET" > "${dir}/$CREW_AGENT.ticket"; sleep 120`, '{prompt}'])
+  await runner('clash', ['-c', 'echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo "$CREW_AGENT was here" > readme.txt; echo report', '{prompt}'])
+  // A live agent's pass, kept alive while the attempt groups use other tools.
+  await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'quick' }, { name: 'W1', cli: 'hold', reportsTo: 'Boss' }, { name: 'W2', cli: 'quick', reportsTo: 'Boss' }] } })
+  rmSync(join(dir, 'W1.ticket'), { force: true })
+  await good('POST', 'tasks', { as: 'page', body: { title: 'a run for an agent pass', assignee: 'W1' } })
+  await until(() => existsSync(join(dir, 'W1.ticket')) && readFileSync(join(dir, 'W1.ticket'), 'utf8').trim(), "W1's new run to start")
+  const agentPass = readFileSync(join(dir, 'W1.ticket'), 'utf8').trim()
+  const ownerOnly = [
+    ['GET', 'attempt-agents', undefined], ['GET', 'tasks/T-1/attempts', undefined],
+    ['POST', 'tasks/T-1/attempts/stop', {}], ['POST', 'tasks/T-1/attempts/drop', {}], ['POST', 'tasks/T-1/attempts/keep', { attempt: 'T-2' }],
+  ]
+  for (const [method, path, body] of ownerOnly) {
+    const refused = await ask(method, path, { as: agentPass, body })
+    assert.equal(refused.status, 403, `${method} ${path} is refused to an agent`)
+    assert.match(refused.value.error, /Only the owner/)
+  }
+  assert.equal((await ask('GET', 'attempt-agents')).status, 403)
+  ok('every attempts route and choose agents for me are refused to an agent\'s pass or an anonymous caller')
+  const repo = newRepo()
+  const project = await good('POST', 'projects', { as: 'page', body: { name: 'attempts app', cwd: repo, isolate: true } })
+  const choices = await good('GET', 'attempt-agents', { as: 'page' })
+  assert.deepEqual(choices.agents, ['Boss', 'W2'])
+  const beforeTasks = (await good('GET', 'tasks', { as: 'page' })).tasks.length
+  const beforeWorkers = (await good('GET', 'state', { as: 'page' })).workers.filter(worker => worker.status === 'running').length
+  await good('GET', 'attempt-agents', { as: 'page' })
+  assert.equal((await good('GET', 'tasks', { as: 'page' })).tasks.length, beforeTasks)
+  assert.equal((await good('GET', 'state', { as: 'page' })).workers.filter(worker => worker.status === 'running').length, beforeWorkers)
+  ok('choose agents for me is allowed from the owner page, picks ready agents and starts nothing')
+  await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'steady' }, { name: 'W1', cli: 'hold', reportsTo: 'Boss' }, { name: 'W2', cli: 'steady', reportsTo: 'Boss' }] } })
+  const made = await good('POST', 'tasks', { as: 'page', body: { title: 'compare these', description: 'same details', project: project.id, hard: true, attempts: ['Boss', 'W2'], attemptKey: 'api-press-1' } })
+  assert.equal(made.status, 'in_progress'); assert.equal(made.assignee, undefined); assert.equal(made.attemptOf, undefined)
+  assert.equal(made.group.attempts.length, 2); assert.equal(made.group.state, 'running')
+  const ids = made.group.attempts
+  const shape = await groupView(made.id)
+  assert.deepEqual(Object.keys(shape).sort(), ['attempts', 'id', 'state', 'title', 'words'])
+  assert.equal(shape.id, made.id); assert.equal(shape.state, 'running')
+  for (const card of shape.attempts) {
+    for (const key of ['id', 'agent', 'state', 'reason', 'ms', 'costUsd', 'files', 'canKeep']) assert.ok(key in card, key)
+    assert.equal(card.state, 'working'); assert.equal(card.canKeep, false); assert.equal(card.costUsd, null)
+    assert.equal(Array.isArray(card.files), true)
+  }
+  const list = (await good('GET', 'tasks', { as: 'page' })).tasks
+  assert.deepEqual(list.find(task => task.id === made.id).group.attempts, ids)
+  assert.equal(list.filter(task => ids.includes(task.id)).every(task => task.attemptOf === made.id && task.group === undefined), true)
+  assert.deepEqual((await good('GET', `tasks/${made.id}`, { as: 'page' })).group.attempts, ids)
+  ok('the creation reply and task summaries carry the group and attemptOf, and the group detail has the plain card fields')
+  const notOwner = await ask('POST', 'tasks', { as: agentPass, body: { title: 'x', project: project.id, attempts: ['Boss', 'W2'] } })
+  assert.equal(notOwner.status, 403); assert.match(notOwner.value.error, /Only the owner/)
+  ok('starting a group with an agent\'s pass is refused')
+  const ended = await waitView(made.id, 'ended')
+  assert.equal(ended.kept, undefined)
+  assert.equal(ended.attempts.every(card => card.state === 'finished' && card.canKeep === true && card.says.text === 'report' && card.costUsd === null && Array.isArray(card.files)), true)
+  const kept = await good('POST', `tasks/${made.id}/attempts/keep`, { as: 'page', body: { attempt: ids[0] } })
+  assert.equal(kept.state, 'kept'); assert.equal(kept.kept, ids[0])
+  assert.equal(kept.attempts.find(card => card.id === ids[0]).kept, true)
+  assert.equal(kept.attempts.find(card => card.id === ids[1]).kept, false)
+  assert.equal(kept.attempts.every(card => card.canKeep === false), true)
+  const afterTasks = (await good('GET', 'tasks', { as: 'page' })).tasks
+  assert.equal(afterTasks.find(task => task.id === made.id).status, 'done')
+  assert.equal(afterTasks.find(task => task.id === ids[0]).status, 'done')
+  assert.equal(afterTasks.find(task => task.id === ids[1]).status, 'cancelled')
+  assert.equal(ids.every(id => !existsSync(join(dir, 'copies', id))), true)
+  assert.equal(readFileSync(join(repo, 'Boss.txt'), 'utf8'), 'by Boss\n')
+  assert.equal(existsSync(join(repo, 'W2.txt')), false)
+  const branches = gitIn(repo, 'branch', '--list', '--format=%(refname:short)').split('\n').filter(Boolean)
+  const otherBranch = branches.find(branch => branch.endsWith(`/${ids[1]}`))
+  assert.ok(otherBranch, 'the unkept attempt keeps its own branch')
+  assert.equal(gitIn(repo, 'show', `${otherBranch}:W2.txt`), 'by W2')
+  const again = await ask('POST', `tasks/${made.id}/attempts/keep`, { as: 'page', body: { attempt: ids[0] } })
+  assert.equal(again.status, 400); assert.match(again.value.error, /already kept/)
+  ok('keep after every attempt ended brings in exactly one, marks it and the starting task done, cancels the rest and refuses a second keep')
+  await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'slow' }, { name: 'W1', cli: 'hold', reportsTo: 'Boss' }, { name: 'W2', cli: 'slow', reportsTo: 'Boss' }] } })
+  const stoppable = await good('POST', 'tasks', { as: 'page', body: { title: 'stop these', project: project.id, attempts: ['Boss', 'W2'], attemptKey: 'api-stop-1' } })
+  const stopIds = stoppable.group.attempts
+  await until(async () => runningFor(stopIds), 'the attempts to be working')
+  const head = gitIn(repo, 'rev-parse', 'HEAD')
+  const stopped = await good('POST', `tasks/${stoppable.id}/attempts/stop`, { as: 'page', body: {} })
+  assert.ok(['running', 'none_finished'].includes(stopped.state))
+  const stoppedView = await waitView(stoppable.id, 'none_finished')
+  assert.equal(stoppedView.attempts.every(card => card.state === 'stopped' && card.canKeep === false), true)
+  assert.equal(stopIds.every(id => existsSync(join(dir, 'copies', id))), true)
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), head)
+  assert.equal(existsSync(join(repo, 'W2.txt')), false)
+  ok('stop all is allowed from the owner page, stops the attempts and removes no copy or project file')
+  const droppable = await good('POST', 'tasks', { as: 'page', body: { title: 'drop these', project: project.id, attempts: ['Boss', 'W2'], attemptKey: 'api-drop-1' } })
+  const dropIds = droppable.group.attempts
+  await until(async () => runningFor(dropIds), 'the attempts to be working')
+  const dropped = await good('POST', `tasks/${droppable.id}/attempts/drop`, { as: 'page', body: {} })
+  assert.equal(dropped.state, 'dropped')
+  await until(() => dropIds.every(id => !existsSync(join(dir, 'copies', id))), 'the dropped copies to be removed')
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), head)
+  assert.equal(existsSync(join(repo, 'W2.txt')), false)
+  assert.equal((await good('GET', 'tasks', { as: 'page' })).tasks.find(task => task.id === droppable.id).status, 'cancelled')
+  for (const [action, body] of [['stop', {}], ['drop', {}], ['keep', { attempt: dropIds[0] }]]) {
+    const repeat = await ask('POST', `tasks/${droppable.id}/attempts/${action}`, { as: 'page', body })
+    assert.equal(repeat.status, 400, `${action} after drop is refused`)
+    assert.match(repeat.value.error, /were dropped/)
+  }
+  ok('drop all is allowed from the owner page, cancels and removes the copies, and a repeat is refused')
+  const repo2 = newRepo()
+  const project2 = await good('POST', 'projects', { as: 'page', body: { name: 'clash app', cwd: repo2, isolate: true } })
+  await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'clash' }, { name: 'W1', cli: 'hold', reportsTo: 'Boss' }, { name: 'W2', cli: 'clash', reportsTo: 'Boss' }] } })
+  const clash = await good('POST', 'tasks', { as: 'page', body: { title: 'a clash', project: project2.id, attempts: ['Boss', 'W2'], attemptKey: 'api-clash-1' } })
+  const clashIds = clash.group.attempts
+  await waitView(clash.id, 'ended')
+  writeFileSync(join(repo2, 'readme.txt'), 'the owner changed this line\n'); gitIn(repo2, 'add', '-A'); gitIn(repo2, 'commit', '-q', '-m', 'owner moved on')
+  const clashHead = gitIn(repo2, 'rev-parse', 'HEAD')
+  const refusedKeep = await ask('POST', `tasks/${clash.id}/attempts/keep`, { as: 'page', body: { attempt: clashIds[0] } })
+  assert.equal(refusedKeep.status, 400); assert.match(refusedKeep.value.error, /clashes with other work in: readme.txt/)
+  const afterClash = await groupView(clash.id)
+  assert.equal(afterClash.state, 'ended'); assert.equal(afterClash.kept, undefined)
+  assert.equal(afterClash.attempts.every(card => card.state === 'finished' && card.canKeep === true), true)
+  assert.equal(clashIds.every(id => existsSync(join(dir, 'copies', id))), true)
+  assert.equal(gitIn(repo2, 'rev-parse', 'HEAD'), clashHead)
+  assert.equal(gitIn(repo2, 'status', '--porcelain'), '')
+  assert.deepEqual((await good('GET', 'tasks', { as: 'page' })).tasks.filter(task => clashIds.includes(task.id)).map(task => task.status), ['in_review', 'in_review'])
+  assert.equal(existsSync(join(repo2, 'Boss.txt')), false); assert.equal(existsSync(join(repo2, 'W2.txt')), false)
+  assert.equal(readFileSync(join(repo2, 'readme.txt'), 'utf8'), 'the owner changed this line\n')
+  ok('a keep whose merge clashes returns an error and leaves every attempt, copy and project file as before')
+  assert.equal((await good('POST', `tasks/${clash.id}/attempts/drop`, { as: 'page', body: {} })).state, 'dropped')
+  await until(() => clashIds.every(id => !existsSync(join(dir, 'copies', id))), 'the refused group to be dropped')
+  ok('a group whose keep was refused can still be dropped')
+
+  // ---- T-61: reproductions of attempts-audit findings 2 and 10, each seen failing before its fix
+  const failures = []
+  const regression = async (name, body) => { try { await body(); ok(name) } catch (error) { failures.push(name); console.log(`FAIL ${name}\n     ${String(error?.message ?? error).split('\n')[0]}`) } }
+  await regression('M3: a competing attempt answers 403 for a comment, a cancel, a new part and a merge, while board validation still answers 400', async () => {
+    await runner('m3hold', ['-c', `echo "$CREW_TICKET" > "${dir}/m3-$CREW_TASK_ID.ticket"; sleep 120`, '{prompt}'])
+    await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'm3hold' }, { name: 'W1', cli: 'hold', reportsTo: 'Boss' }, { name: 'W2', cli: 'm3hold', reportsTo: 'Boss' }] } })
+    const repo = newRepo()
+    const project = await good('POST', 'projects', { as: 'page', body: { name: 'm3 refusals app', cwd: repo, isolate: true } })
+    const group = await good('POST', 'tasks', { as: 'page', body: { title: 'M3 refusals', project: project.id, attempts: ['Boss', 'W2'], attemptKey: 'api-m3-refusals' } })
+    const [mine, rival] = group.group.attempts
+    const passOf = async id => { const file = join(dir, `m3-${id}.ticket`); await until(() => existsSync(file) && readFileSync(file, 'utf8').trim(), `${id}'s run to start`); return readFileSync(file, 'utf8').trim() }
+    const bossPass = await passOf(mine)
+    await passOf(rival) // the rival's agent has a valid pass too; the writing agent is its rival
+    try {
+      const head = gitIn(repo, 'rev-parse', 'HEAD')
+      const before = await good('GET', `tasks/${rival}`, { as: 'page' })
+      const beforeTasks = (await good('GET', 'tasks', { as: 'page' })).tasks.length
+      const writes = [
+        ['comment', 'POST', `tasks/${rival}/comments`, { text: 'M3 must not appear' }],
+        ['cancel', 'PATCH', `tasks/${rival}`, { status: 'cancelled' }],
+        ['new part', 'POST', 'tasks', { title: 'M3 must not appear as a part', parent: rival }],
+        ['merge', 'POST', `tasks/${rival}/merge`, {}],
+      ]
+      for (const [what, method, path, body] of writes) {
+        const refused = await ask(method, path, { as: bossPass, body })
+        assert.equal(refused.status, 403, `${what} on a competing attempt must be 403, not ${refused.status}`)
+        assert.match(refused.value.error, /not yours to change/)
+      }
+      const after = await good('GET', `tasks/${rival}`, { as: 'page' })
+      assert.equal(after.status, before.status, 'the rival is not cancelled')
+      assert.equal(after.thread.length, before.thread.length, 'no comment was added')
+      assert.equal(JSON.stringify(after.thread).includes('M3 must not appear'), false, 'the comment text is absent')
+      assert.equal(after.subtasks.length, before.subtasks.length, 'no part was added beneath the rival')
+      assert.equal((await good('GET', 'tasks', { as: 'page' })).tasks.length, beforeTasks, 'no task was made')
+      const view = await groupView(group.id)
+      assert.equal(view.state, 'running'); assert.equal(view.kept, undefined, 'the rival was not merged')
+      assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), head, 'the project was not changed')
+      assert.equal(gitIn(repo, 'status', '--porcelain'), '')
+      // A write the caller is allowed to make, refused by the board's own rules, is still a 400.
+      const invalid = await ask('PATCH', `tasks/${mine}`, { as: bossPass, body: { status: 'not_a_status' } })
+      assert.equal(invalid.status, 400, 'a board validation refusal stays 400')
+      assert.match(invalid.value.error, /Status is one of/)
+    } finally {
+      try { await good('POST', `tasks/${group.id}/attempts/drop`, { as: 'page', body: {} }) } catch { /* already gone */ }
+      try { await until(() => group.group.attempts.every(id => !existsSync(join(dir, 'copies', id))), 'the M3 copies to be removed') } catch { /* nothing left to remove */ }
+      for (const id of group.group.attempts) rmSync(join(dir, `m3-${id}.ticket`), { force: true })
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+  await runner('hold2', ['-c', `echo "secret by $CREW_AGENT" > "$CREW_AGENT.txt"; echo "$CREW_TICKET" > "${dir}/task-$CREW_TASK_ID.ticket"; sleep 120`, '{prompt}'])
+  const ticketOf = async id => { const file = join(dir, `task-${id}.ticket`); await until(() => existsSync(file) && readFileSync(file, 'utf8').trim(), `${id}'s run to start`); return readFileSync(file, 'utf8').trim() }
+  await regression('F2: a commanding agent cannot read or change a competing attempt by its report', async () => {
+    await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'hold2' }, { name: 'W1', cli: 'hold', reportsTo: 'Boss' }, { name: 'W2', cli: 'hold2', reportsTo: 'Boss' }] } })
+    const repo3 = newRepo()
+    const project3 = await good('POST', 'projects', { as: 'page', body: { name: 'private app', cwd: repo3, isolate: true } })
+    const group = await good('POST', 'tasks', { as: 'page', body: { title: 'private rivals', project: project3.id, attempts: ['Boss', 'W2'], attemptKey: 'api-private-1' } })
+    const [mine, rival] = group.group.attempts
+    const bossPass = await ticketOf(mine)
+    await ticketOf(rival)
+    const errand = await good('POST', 'tasks', { as: 'page', body: { title: 'an ordinary errand for Boss', assignee: 'Boss', cwd: dir } })
+    const errandPass = await ticketOf(errand.id)
+    await good('POST', `tasks/${rival}/comments`, { as: 'page', body: { text: 'PRIVATEMARKERRIVAL thinking', quiet: true } })
+    assert.equal((await ask('GET', `tasks/${mine}`, { as: bossPass })).status, 200, 'its own attempt is readable')
+    for (const as of [bossPass, errandPass]) {
+      assert.equal((await ask('GET', `tasks/${rival}`, { as })).status, 403, 'detail')
+      assert.equal((await ask('GET', `tasks/${rival}/changes`, { as })).status, 403, 'changes')
+      assert.equal((await good('GET', 'tasks', { as })).tasks.some(task => task.id === rival), false, 'list')
+      assert.equal((await good('GET', 'state', { as })).tasks.some(task => task.id === rival), false, 'state')
+      assert.equal((await good('GET', 'search?q=PRIVATEMARKERRIVAL', { as })).hits.some(hit => hit.id === rival), false, 'search')
+      const runs = (await good('GET', `tasks/${rival}`, { as: 'page' })).runs.length
+      assert.notEqual((await ask('POST', `tasks/${rival}/comments`, { as, body: { text: 'stop that' } })).status, 200, 'comment')
+      assert.notEqual((await ask('PATCH', `tasks/${rival}`, { as, body: { status: 'cancelled' } })).status, 200, 'patch')
+      const after = await good('GET', `tasks/${rival}`, { as: 'page' })
+      assert.equal(after.status, 'in_progress'); assert.equal(after.runs.length, runs)
+      assert.equal(JSON.stringify(after.thread).includes('stop that'), false)
+    }
+    await good('POST', `tasks/${group.id}/attempts/drop`, { as: 'page', body: {} })
+    await good('PATCH', `tasks/${errand.id}`, { as: 'page', body: { status: 'cancelled' } })
+  })
+  await regression('F10: the owner\'s stop everything holds queued attempts first, so nothing starts after it', async () => {
+    await good('POST', 'stop-everything', { as: 'page', body: {} })
+    await until(async () => (await good('GET', 'state', { as: 'page' })).workers.every(worker => worker.status !== 'running'), 'the earlier checks to stop')
+    await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'slow' }, { name: 'W1', cli: 'hold', reportsTo: 'Boss' }, { name: 'W2', cli: 'slow', reportsTo: 'Boss' }, { name: 'W3', cli: 'slow', reportsTo: 'Boss' }] } })
+    await good('PUT', 'settings', { as: 'page', body: { maxRunning: 1 } })
+    const repo4 = newRepo()
+    const project4 = await good('POST', 'projects', { as: 'page', body: { name: 'brake app', cwd: repo4, isolate: true } })
+    const group = await good('POST', 'tasks', { as: 'page', body: { title: 'three for one place', project: project4.id, attempts: ['Boss', 'W2', 'W3'], attemptKey: 'api-brake-1' } })
+    const errand = await good('POST', 'tasks', { as: 'page', body: { title: 'an ordinary queued task', assignee: 'W1' } })
+    await until(async () => {
+      const { workers } = await good('GET', 'state', { as: 'page' })
+      return workers.some(worker => worker.taskId === group.group.attempts[0] && worker.status === 'running')
+    }, 'the first attempt to run with the other work queued behind it')
+    for (const as of [agentPass, undefined]) assert.equal((await ask('POST', 'stop-everything', { as, body: {} })).status, 403)
+    const reply = await good('POST', 'stop-everything', { as: 'page', body: {} })
+    assert.equal(reply.stopped, 1)
+    assert.deepEqual(reply.held, [...group.group.attempts.slice(1), errand.id])
+    assert.deepEqual(reply.groups, [group.id])
+    assert.equal(reply.words, 'Stopped 1 run and kept 3 tasks from starting. Nothing was added to your project or removed. Comment on a task to let it carry on.')
+    await until(async () => (await good('GET', 'state', { as: 'page' })).workers.every(worker => worker.status !== 'running'), 'every run to stop', 4000)
+    await new Promise(resolve => setTimeout(resolve, 400))
+    const { workers } = await good('GET', 'state', { as: 'page' })
+    assert.equal(workers.some(worker => worker.status === 'running'), false, 'nothing started after the stop')
+    assert.equal(workers.some(worker => group.group.attempts.includes(worker.taskId) && worker.status === 'running'), false, 'no attempt restarted after the stop')
+    assert.notEqual((await groupView(group.id)).state, 'running')
+    await good('PATCH', `tasks/${errand.id}`, { as: 'page', body: { status: 'cancelled' } })
+    await good('PUT', 'settings', { as: 'page', body: { maxRunning: 30 } })
+  })
+  await regression('F19: Drop keeps the work of every attempt and every part three levels down', async () => {
+    await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'quick' }, { name: 'W2', cli: 'quick' }, { name: 'W3', cli: 'quick', reportsTo: 'Boss' }, { name: 'W1', cli: 'quick', reportsTo: 'Boss' }, { name: 'X1', cli: 'quick', reportsTo: 'W1' }] } })
+    const repo5 = newRepo()
+    const project5 = await good('POST', 'projects', { as: 'page', body: { name: 'whole tree drop app', cwd: repo5, isolate: true } })
+    const group = await good('POST', 'tasks', { as: 'page', body: { title: 'every branch of a drop', description: 'the same details', project: project5.id, attempts: ['Boss', 'W2'], attemptKey: 'api-f19-drop-tree' } })
+    const [boss, other] = group.group.attempts
+    await waitView(group.id, 'ended')
+    const part = await good('POST', 'tasks', { as: 'page', body: { title: 'a part under Boss', assignee: 'W1', parent: boss } })
+    const deep = await good('POST', 'tasks', { as: 'page', body: { title: 'a part under W1', assignee: 'X1', parent: part.id } })
+    const otherPart = await good('POST', 'tasks', { as: 'page', body: { title: 'a part under W2', assignee: 'W1', parent: other } })
+    const otherDeep = await good('POST', 'tasks', { as: 'page', body: { title: 'a part under the other W1', assignee: 'X1', parent: otherPart.id } })
+    const tree = [boss, other, part.id, deep.id, otherPart.id, otherDeep.id]
+    await until(async () => {
+      const { tasks } = await good('GET', 'tasks', { as: 'page' })
+      return tasks.filter(task => tree.includes(task.id)).every(task => task.status === 'in_review')
+    }, 'every part to hand in')
+    await until(async () => (await groupView(group.id)).state === 'ended', 'the whole tree to end')
+    const head = gitIn(repo5, 'rev-parse', 'HEAD')
+    await good('POST', `tasks/${group.id}/attempts/drop`, { as: 'page', body: {} })
+    const branches = gitIn(repo5, 'branch', '--list', '--format=%(refname:short)').split('\n').filter(Boolean)
+    for (const [id, agent] of [[boss, 'Boss'], [other, 'W2'], [part.id, 'W1'], [deep.id, 'X1'], [otherPart.id, 'W1'], [otherDeep.id, 'X1']]) {
+      const branch = branches.find(entry => entry.endsWith(`/${id}`))
+      assert.ok(branch, `${id} kept a branch in the project`)
+      assert.equal(gitIn(repo5, 'show', `${branch}:${agent}.txt`), `by ${agent}`, `${id}'s work is still saved in the project`)
+    }
+    assert.equal(gitIn(repo5, 'rev-parse', 'HEAD'), head, 'the project itself was not changed')
+    assert.equal(gitIn(repo5, 'status', '--porcelain'), '')
+    assert.equal(existsSync(join(repo5, 'Boss.txt')), false)
+    await until(() => tree.every(id => !existsSync(join(dir, 'copies', id))), 'every dropped copy to be removed')
+  })
+  await regression('F19: a failed attempt keeps the raw error it printed in its thread', async () => {
+    await runner('rawfail', ['-c', 'if [ "$CREW_AGENT" = Boss ]; then echo "RAW-API-MARKER: permission denied for /tmp/private" >&2; exit 1; else echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report; fi', '{prompt}'])
+    await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'rawfail' }, { name: 'W2', cli: 'rawfail' }, { name: 'W1', cli: 'quick', reportsTo: 'Boss' }, { name: 'W3', cli: 'quick', reportsTo: 'Boss' }] } })
+    const repo6 = newRepo()
+    const project6 = await good('POST', 'projects', { as: 'page', body: { name: 'failure evidence app', cwd: repo6, isolate: true } })
+    const group = await good('POST', 'tasks', { as: 'page', body: { title: 'keep the failure evidence', project: project6.id, attempts: ['Boss', 'W2'], attemptKey: 'api-f19-raw-error' } })
+    await waitView(group.id, 'ended')
+    const list = (await good('GET', 'tasks', { as: 'page' })).tasks
+    const failedId = group.group.attempts.find(id => list.find(task => task.id === id)?.assignee === 'Boss')
+    const detail = await good('GET', `tasks/${failedId}`, { as: 'page' })
+    assert.equal(detail.failed?.why, 'unknown')
+    const runLine = detail.thread.filter(entry => entry.kind === 'run' && /run failed/.test(entry.text)).at(-1)
+    assert.ok(runLine, 'the failed run is on the thread')
+    assert.match(runLine.text, /RAW-API-MARKER: permission denied for \/tmp\/private/, runLine.text)
+    await good('POST', `tasks/${group.id}/attempts/drop`, { as: 'page', body: {} })
+  })
+  await regression('F19: a real ended group is exactly one item waiting for the owner', async () => {
+    await runner('f19quick', ['-c', 'echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report', '{prompt}'])
+    await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'f19quick' }, { name: 'W2', cli: 'f19quick' }, { name: 'W1', cli: 'quick', reportsTo: 'Boss' }, { name: 'W3', cli: 'quick', reportsTo: 'Boss' }] } })
+    const repo7 = newRepo()
+    const project7 = await good('POST', 'projects', { as: 'page', body: { name: 'one owner item app', cwd: repo7, isolate: true } })
+    const before = await good('GET', 'state', { as: 'page' })
+    const beforeNeeds = before.companies.find(entry => entry.id === before.company).needs
+    const group = await good('POST', 'tasks', { as: 'page', body: { title: 'one owner item', project: project7.id, attempts: ['Boss', 'W2'], attemptKey: 'api-f19-one-item' } })
+    await waitView(group.id, 'ended')
+    const after = await good('GET', 'state', { as: 'page' })
+    assert.equal(after.companies.find(entry => entry.id === after.company).needs, beforeNeeds + 1, 'the group adds exactly one thing needing the owner')
+    const start = after.tasks.find(task => task.id === group.id)
+    assert.equal(start.status, 'in_review'); assert.equal(start.group.state, 'ended')
+    assert.deepEqual(start.group.attempts, group.group.attempts)
+    const attempts = after.tasks.filter(task => group.group.attempts.includes(task.id))
+    assert.equal(attempts.length, 2); assert.equal(attempts.every(task => task.attemptOf === group.id), true)
+    assert.equal(after.tasks.filter(task => !task.attemptOf && task.group && ['ended', 'none_finished'].includes(task.group.state) && task.id === group.id).length, 1)
+    await good('POST', `tasks/${group.id}/attempts/drop`, { as: 'page', body: {} })
+  })
+  await regression('F19: a part running under an attempt keeps the group open, and Stop all stops it', async () => {
+    await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'quick' }, { name: 'W2', cli: 'quick' }, { name: 'W3', cli: 'quick', reportsTo: 'Boss' }, { name: 'W1', cli: 'slow', reportsTo: 'Boss' }] } })
+    const repo8 = newRepo()
+    const project8 = await good('POST', 'projects', { as: 'page', body: { name: 'nested running part app', cwd: repo8, isolate: true } })
+    const group = await good('POST', 'tasks', { as: 'page', body: { title: 'a part still running', project: project8.id, attempts: ['Boss', 'W2'], attemptKey: 'api-f19-tree-stop' } })
+    const [boss] = group.group.attempts
+    await waitView(group.id, 'ended')
+    const part = await good('POST', 'tasks', { as: 'page', body: { title: 'a slow part under the attempt', assignee: 'W1', parent: boss } })
+    await until(async () => {
+      const { workers } = await good('GET', 'state', { as: 'page' })
+      return workers.some(worker => worker.taskId === part.id && worker.status === 'running')
+    }, 'the part under the attempt to run', 5000)
+    assert.equal((await groupView(group.id)).state, 'running', 'a running part keeps the group going')
+    const refused = await ask('POST', `tasks/${group.id}/attempts/keep`, { as: 'page', body: { attempt: boss } })
+    assert.equal(refused.status, 400); assert.match(refused.value.error, /still going/)
+    await good('POST', `tasks/${group.id}/attempts/stop`, { as: 'page', body: {} })
+    await until(async () => {
+      const { workers } = await good('GET', 'state', { as: 'page' })
+      return workers.every(worker => !(worker.taskId === part.id && worker.status === 'running'))
+    }, 'the part to stop', 5000)
+    await until(async () => (await groupView(group.id)).state !== 'running', 'the group to end')
+    const { tasks } = await good('GET', 'tasks', { as: 'page' })
+    assert.notEqual(tasks.find(task => task.id === part.id).status, 'in_progress')
+    assert.notEqual((await good('GET', `tasks/${group.id}`, { as: 'page' })).status, 'in_progress')
+    await good('POST', `tasks/${group.id}/attempts/drop`, { as: 'page', body: {} })
+  })
+  await regression('T-70 F2: an agent on a part inside an attempt keeps its normal reach there, and the competing attempt stays closed', async () => {
+    await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'hold2' }, { name: 'W2', cli: 'hold2' }, { name: 'W1', cli: 'hold2', reportsTo: 'Boss' }, { name: 'W3', cli: 'hold2', reportsTo: 'W2' }] } })
+    const repo9 = newRepo()
+    const project9 = await good('POST', 'projects', { as: 'page', body: { name: 'reach inside an attempt app', cwd: repo9, isolate: true } })
+    const group = await good('POST', 'tasks', { as: 'page', body: { title: 'reach inside an attempt', project: project9.id, attempts: ['Boss', 'W2'], attemptKey: 'api-t70-reach' } })
+    const [mine, rival] = group.group.attempts
+    const bossPass = await ticketOf(mine), rivalPass = await ticketOf(rival)
+    const part = await good('POST', 'tasks', { as: bossPass, body: { title: 'my part of the attempt', assignee: 'W1', parent: mine } })
+    const rivalPart = await good('POST', 'tasks', { as: rivalPass, body: { title: 'a part of the other attempt', assignee: 'W3', parent: rival } })
+    assert.equal(part.parent, mine); assert.equal(rivalPart.parent, rival)
+    const partPass = await ticketOf(part.id)
+    await ticketOf(rivalPart.id)
+    // the agent on the part, with its own pass
+    assert.equal((await ask('GET', `tasks/${part.id}`, { as: partPass })).status, 200, 'its own part')
+    assert.equal((await ask('GET', `tasks/${mine}`, { as: partPass })).status, 200, 'the attempt above it')
+    assert.equal((await ask('GET', `tasks/${part.id}/changes`, { as: partPass })).status, 200, 'the changes of its own part')
+    assert.equal((await ask('GET', `tasks/${mine}/changes`, { as: partPass })).status, 200, 'the changes of the attempt above it, as its detail')
+    assert.equal((await good('POST', `tasks/${part.id}/comments`, { as: partPass, body: { text: 'halfway through my part' } })).id, part.id)
+    assert.equal((await good('PATCH', `tasks/${part.id}`, { as: partPass, body: { status: 'in_review', note: 'my part is done' } })).status, 'in_review')
+    // the attempt's agent, over the part below it
+    assert.equal((await ask('GET', `tasks/${part.id}`, { as: bossPass })).status, 200, 'the part below the attempt')
+    assert.equal((await ask('GET', `tasks/${part.id}/changes`, { as: bossPass })).status, 200, 'the changes of the part below')
+    assert.equal((await good('PATCH', `tasks/${part.id}`, { as: bossPass, body: { status: 'in_progress', note: 'one more pass, please' } })).status, 'in_progress')
+    // the competing attempt and its part stay closed to both
+    for (const as of [partPass, bossPass]) {
+      for (const id of [rival, rivalPart.id]) {
+        assert.equal((await ask('GET', `tasks/${id}`, { as })).status, 403, `detail of ${id}`)
+        assert.equal((await ask('GET', `tasks/${id}/changes`, { as })).status, 403, `changes of ${id}`)
+        const before = await good('GET', `tasks/${id}`, { as: 'page' })
+        assert.notEqual((await ask('POST', `tasks/${id}/comments`, { as, body: { text: 'CROSSING OVER' } })).status, 200, `comment on ${id}`)
+        assert.notEqual((await ask('PATCH', `tasks/${id}`, { as, body: { status: 'cancelled' } })).status, 200, `change of ${id}`)
+        const after = await good('GET', `tasks/${id}`, { as: 'page' })
+        assert.equal(after.status, before.status); assert.equal(after.runs.length, before.runs.length); assert.equal(after.thread.length, before.thread.length)
+      }
+    }
+    await good('POST', `tasks/${group.id}/attempts/drop`, { as: 'page', body: {} })
+  })
+  // ---- T-86: findings 19 and 2 proven against real groups over HTTP
+  const taskCount = async () => (await good('GET', 'tasks', { as: 'page' })).tasks.length
+  const looks = async (group, ids) => {
+    const view = await groupView(group)
+    const tasks = []
+    for (const id of ids) { const detail = await good('GET', `tasks/${id}`, { as: 'page' }); tasks.push({ id, status: detail.status, runs: detail.runs.length }) }
+    return { state: view.state, tasks, count: await taskCount() }
+  }
+  await regression('T-86 F19: no pass, an attempt\'s own pass and an unrelated pass are all refused on a real open group, and nothing moves', async () => {
+    await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'hold2' }, { name: 'W2', cli: 'hold2' }, { name: 'W1', cli: 'hold', reportsTo: 'Boss' }, { name: 'W3', cli: 'hold2' }] } })
+    const repo10 = newRepo()
+    const project10 = await good('POST', 'projects', { as: 'page', body: { name: 'refusals on a real group app', cwd: repo10, isolate: true } })
+    const group = await good('POST', 'tasks', { as: 'page', body: { title: 'a real open group', project: project10.id, attempts: ['Boss', 'W2'], attemptKey: 'api-t86-refusals' } })
+    const ids = group.group.attempts
+    const ownPass = await ticketOf(ids[0])
+    await ticketOf(ids[1])
+    const errand = await good('POST', 'tasks', { as: 'page', body: { title: 'an unrelated errand for W3', assignee: 'W3', cwd: dir } })
+    const unrelatedPass = await ticketOf(errand.id)
+    await until(async () => runningFor(ids), 'both attempts to be working')
+    const before = await looks(group.id, ids)
+    assert.equal(before.state, 'running')
+    const calls = [
+      ['GET', `tasks/${group.id}/attempts`, undefined],
+      ['POST', `tasks/${group.id}/attempts/stop`, {}],
+      ['POST', `tasks/${group.id}/attempts/drop`, {}],
+      ['POST', `tasks/${group.id}/attempts/keep`, { attempt: ids[0] }],
+      ['POST', 'tasks', { title: 'a second group', project: project10.id, attempts: ['Boss', 'W2'], attemptKey: 'api-t86-sneak' }],
+    ]
+    for (const [label, as] of [['no pass', undefined], ['the attempt\'s own pass', ownPass], ['an unrelated pass', unrelatedPass]]) {
+      for (const [method, path, body] of calls) {
+        const got = await ask(method, path, { as, body })
+        assert.equal(got.status, 403, `${label}: ${method} ${path} gave ${got.status} ${JSON.stringify(got.value)}`)
+      }
+    }
+    assert.deepEqual(await looks(group.id, ids), before, 'group state, attempt status and runs, and task count are unchanged')
+    // Drop while both attempts are still working: each attempt's work is saved on its own branch, the project is untouched
+    const head = gitIn(repo10, 'rev-parse', 'HEAD')
+    assert.ok(await runningFor(ids), 'still working when dropped')
+    assert.equal((await good('POST', `tasks/${group.id}/attempts/drop`, { as: 'page', body: {} })).state, 'dropped')
+    // a run still stopping has its copy saved and tidied once it has ended
+    await until(() => ids.every(id => !existsSync(join(dir, 'copies', id))), 'the dropped running copies to be saved and removed', 15000)
+    const branches = gitIn(repo10, 'branch', '--list', '--format=%(refname:short)').split('\n').filter(Boolean)
+    for (const [id, agent] of [[ids[0], 'Boss'], [ids[1], 'W2']]) {
+      const branch = branches.find(entry => entry.endsWith(`/${id}`))
+      assert.ok(branch, `${id} kept a branch in the project (branches: ${branches.join(', ')})`)
+      assert.equal(gitIn(repo10, 'show', `${branch}:${agent}.txt`), `secret by ${agent}`, `${id}'s file is readable from its branch`)
+    }
+    assert.equal(gitIn(repo10, 'rev-parse', 'HEAD'), head, 'the project HEAD is unchanged')
+    assert.equal(existsSync(join(repo10, 'Boss.txt')) || existsSync(join(repo10, 'W2.txt')), false)
+    await good('PATCH', `tasks/${errand.id}`, { as: 'page', body: { status: 'cancelled' } })
+  })
+  // The privacy checks for one task in the other attempt, used with one pass.
+  const staysPrivate = async (id, word, as) => {
+    assert.equal((await ask('GET', `tasks/${id}`, { as })).status, 403, `detail of ${id}`)
+    assert.equal((await ask('GET', `tasks/${id}/changes`, { as })).status, 403, `changes of ${id}`)
+    const before = await good('GET', `tasks/${id}`, { as: 'page' })
+    const comment = await ask('POST', `tasks/${id}/comments`, { as, body: { text: 'CROSSING OVER' } })
+    assert.notEqual(comment.status, 200, `comment on ${id}: ${JSON.stringify(comment.value)}`)
+    const patch = await ask('PATCH', `tasks/${id}`, { as, body: { status: 'cancelled' } })
+    assert.notEqual(patch.status, 200, `cancel of ${id}: ${JSON.stringify(patch.value)}`)
+    const after = await good('GET', `tasks/${id}`, { as: 'page' })
+    assert.equal(after.status, before.status); assert.equal(after.runs.length, before.runs.length); assert.equal(after.thread.length, before.thread.length)
+    assert.equal((await good('GET', 'tasks', { as })).tasks.some(task => task.id === id), false, `${id} in the task list`)
+    assert.equal((await good('GET', 'state', { as })).tasks.some(task => task.id === id), false, `${id} in the state`)
+    assert.ok((await good('GET', `search?q=${word}`, { as: 'page' })).hits.some(hit => hit.id === id), `the owner finds ${id} by ${word}`)
+    assert.equal((await good('GET', `search?q=${word}`, { as })).hits.some(hit => hit.id === id), false, `${id} in search`)
+  }
+  await regression('T-86 F2: the competing attempt stays private when its part\'s agent reports to me, or I made a task inside it, and a part three levels down reads only its own side', async () => {
+    await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'hold2' }, { name: 'W2', cli: 'hold2' }, { name: 'W3', cli: 'hold2', reportsTo: 'Boss' }, { name: 'W1', cli: 'hold2', reportsTo: 'Boss' }, { name: 'X1', cli: 'hold2', reportsTo: 'W1' }, { name: 'Y1', cli: 'hold2', reportsTo: 'X1' }] } })
+    const repo11 = newRepo()
+    const project11 = await good('POST', 'projects', { as: 'page', body: { name: 'privacy reach app', cwd: repo11, isolate: true } })
+    const group = await good('POST', 'tasks', { as: 'page', body: { title: 'privacy between rivals', project: project11.id, attempts: ['Boss', 'W2'], attemptKey: 'api-t86-privacy' } })
+    const [mine, rival] = group.group.attempts
+    const bossPass = await ticketOf(mine)
+    await ticketOf(rival)
+    // (1) the rival's part is done by W3, who reports to Boss
+    const rivalPart = await good('POST', 'tasks', { as: 'page', body: { title: 'RIVALREPORTWORD part for W3', assignee: 'W3', parent: rival } })
+    await ticketOf(rivalPart.id)
+    assert.equal((await good('GET', `tasks/${rivalPart.id}`, { as: 'page' })).assignee, 'W3')
+    await staysPrivate(rivalPart.id, 'RIVALREPORTWORD', bossPass)
+    // (2) Boss is the creator of a task inside the rival: it is given a part there, and hands out a part from that run
+    const bossInRival = await good('POST', 'tasks', { as: 'page', body: { title: 'a part of the rival for Boss', assignee: 'Boss', parent: rival } })
+    const bossInRivalPass = await ticketOf(bossInRival.id)
+    const made = await good('POST', 'tasks', { as: bossInRivalPass, body: { title: 'RIVALMADEWORD made by Boss', parent: bossInRival.id } })
+    assert.equal((await good('GET', `tasks/${made.id}`, { as: 'page' })).createdBy, 'Boss')
+    await staysPrivate(made.id, 'RIVALMADEWORD', bossPass)
+    // (3) a part three levels down under the first attempt reads up its own side only
+    const one = await good('POST', 'tasks', { as: 'page', body: { title: 'level one', assignee: 'W1', parent: mine } })
+    const two = await good('POST', 'tasks', { as: 'page', body: { title: 'level two', assignee: 'X1', parent: one.id } })
+    const three = await good('POST', 'tasks', { as: 'page', body: { title: 'level three', assignee: 'Y1', parent: two.id } })
+    const deepPass = await ticketOf(three.id)
+    assert.equal((await ask('GET', `tasks/${mine}`, { as: deepPass })).status, 200, 'the attempt above it')
+    assert.equal((await ask('GET', `tasks/${mine}/changes`, { as: deepPass })).status, 200, 'the changes of the attempt above it')
+    assert.equal((await ask('GET', `tasks/${rival}`, { as: deepPass })).status, 403, 'the rival detail')
+    assert.equal((await ask('GET', `tasks/${rival}/changes`, { as: deepPass })).status, 403, 'the rival changes')
+    await good('POST', `tasks/${group.id}/attempts/drop`, { as: 'page', body: {} })
+  })
+  await regression('T-99 R3: a person\'s Stop on one run holds its task when a delegated part finishes afterwards', async () => {
+    const go = join(dir, 'r3-part-may-finish')
+    await runner('r3wait', ['-c', `while [ ! -f "${go}" ]; do sleep 0.1; done; echo report`, '{prompt}'])
+    await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'hold2' }, { name: 'W2', cli: 'hold2' }, { name: 'W3', cli: 'hold2', reportsTo: 'Boss' }, { name: 'W1', cli: 'hold2', reportsTo: 'Boss' }, { name: 'X1', cli: 'hold2', reportsTo: 'W1' }, { name: 'Y1', cli: 'hold2', reportsTo: 'X1' }, { name: 'R3', cli: 'r3wait', reportsTo: 'Boss' }] } })
+    const repo12 = newRepo()
+    try {
+      const project12 = await good('POST', 'projects', { as: 'page', body: { name: 'single stop app', cwd: repo12, isolate: true } })
+      const group = await good('POST', 'tasks', { as: 'page', body: { title: 'one stop holds', project: project12.id, attempts: ['Boss', 'W2'], attemptKey: 'api-t99-single-stop' } })
+      const [mine] = group.group.attempts
+      const bossPass = await ticketOf(mine)
+      const part = await good('POST', 'tasks', { as: bossPass, body: { title: 'a delegated part', assignee: 'R3', parent: mine } })
+      const runOf = async id => (await good('GET', 'state', { as: 'page' })).workers.find(worker => worker.taskId === id && worker.status === 'running')
+      await until(async () => Boolean(await runOf(part.id)), 'the part to start')
+      const run = (await runOf(mine)).id
+      await good('POST', `workers/${run}/stop`, { as: 'page' })
+      await until(async () => !(await runOf(mine)), 'the stopped run to end')
+      const before = (await good('GET', `tasks/${mine}`, { as: 'page' })).runs.length
+      writeFileSync(go, 'go')
+      await until(async () => (await good('GET', `tasks/${part.id}`, { as: 'page' })).status === 'in_review', 'the part to finish')
+      await new Promise(resolve => setTimeout(resolve, 500))
+      const after = (await good('GET', `tasks/${mine}`, { as: 'page' })).runs.length
+      assert.equal(after, before, `the stopped attempt's run count went from ${before} to ${after}`)
+      assert.equal(Boolean(await runOf(mine)), false, 'no new run started on the stopped attempt')
+      await good('POST', `tasks/${group.id}/attempts/drop`, { as: 'page', body: {} })
+    } finally { rmSync(go, { force: true }); rmSync(repo12, { recursive: true, force: true }) }
+  })
+  // ---- T-114: third-round proof over the routes (attempts-third/REPORT.md: blocker 4, the 403 minor, the hold minors)
+  // A quiet board first, so nothing left running by the checks above moves while these compare before and after.
+  await good('POST', 'stop-everything', { as: 'page', body: {} })
+  await until(async () => (await good('GET', 'state', { as: 'page' })).workers.every(worker => worker.status !== 'running'), 'the earlier checks to stop')
+  await new Promise(resolve => setTimeout(resolve, 300))
+  await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'hold2' }, { name: 'W2', cli: 'hold2', reportsTo: 'Boss' }, { name: 'W1', cli: 'hold2', reportsTo: 'Boss' }, { name: 'W3', cli: 'hold2', reportsTo: 'Boss' }] } })
+  const runningOf = async id => (await good('GET', 'state', { as: 'page' })).workers.find(worker => worker.taskId === id && worker.status === 'running')
+  // waits up to `ms` for `check`, then answers whether it came true (the assertion that follows says what was wrong)
+  const within = async (check, ms) => { for (const end = Date.now() + ms; Date.now() < end; ) { if (await check()) return true; await new Promise(resolve => setTimeout(resolve, 50)) } return Boolean(await check()) }
+  const boardLook = async () => {
+    const { tasks } = await good('GET', 'tasks', { as: 'page' }), state = await good('GET', 'state', { as: 'page' })
+    return { tasks: tasks.map(task => `${task.id} ${task.status} ${task.assignee ?? '-'} ${task.title}`), workers: state.workers.map(worker => worker.id).sort(), approvals: state.approvals.length }
+  }
+  const taskLook = async id => { const detail = await good('GET', `tasks/${id}`, { as: 'page' }); return { status: detail.status, assignee: detail.assignee, thread: detail.thread.length, runs: detail.runs.length, subtasks: detail.subtasks.length } }
+  await regression('T-114 a: reassignment refused by the chain of command answers 403 with a plain reason and changes nothing; a bad agent name stays 400', async () => {
+    const own = await good('POST', 'tasks', { as: 'page', body: { title: 'W1 own errand for a refused reassignment', assignee: 'W1', cwd: dir } })
+    const w1Pass = await ticketOf(own.id)
+    try {
+      const board = await boardLook(), task = await taskLook(own.id)
+      const refused = await ask('PATCH', `tasks/${own.id}`, { as: w1Pass, body: { assignee: 'W2' } })
+      assert.match(String(refused.value.error), /W2 is not under your command, so you cannot give it orders/, `the plain reason (got ${JSON.stringify(refused.value)})`)
+      assert.deepEqual(await taskLook(own.id), task, 'the task\'s status, assignee, thread, runs and parts are unchanged')
+      assert.deepEqual(await boardLook(), board, 'no task, assignee, run or question was made or changed anywhere on the board')
+      assert.equal(refused.status, 403, `a command-chain refusal of a reassignment must be 403 (forbidden), not ${refused.status}`)
+      // bad input on the same route is still a 400: the change to 403 is for refusals only
+      const invalid = await ask('PATCH', `tasks/${own.id}`, { as: w1Pass, body: { assignee: 'Nobody' } })
+      assert.equal(invalid.status, 400, `naming an agent who is not on the team is bad input (400), got ${invalid.status}`)
+      assert.match(String(invalid.value.error), /Nobody called Nobody is on the team/)
+      assert.deepEqual(await taskLook(own.id), task, 'the bad input changed nothing either')
+    } finally { await good('PATCH', `tasks/${own.id}`, { as: 'page', body: { status: 'cancelled' } }) }
+  })
+  await regression('T-114 a: starting a run in the name of an agent outside the command answers 403 with a plain reason and starts nothing; an unknown agent stays 400', async () => {
+    const own = await good('POST', 'tasks', { as: 'page', body: { title: 'W1 own errand for a refused start', assignee: 'W1', cwd: dir } })
+    const w1Pass = await ticketOf(own.id)
+    try {
+      const board = await boardLook(), task = await taskLook(own.id)
+      const refused = await ask('POST', 'start', { as: w1Pass, body: { as: 'W2', prompt: 'T-114 must not start' } })
+      assert.match(String(refused.value.error), /W2 is not under your command, so you cannot start a run in its name/, `the plain reason (got ${JSON.stringify(refused.value)})`)
+      assert.deepEqual(await boardLook(), board, 'no run, task or question was made')
+      assert.deepEqual(await taskLook(own.id), task, 'the caller\'s own task is unchanged')
+      assert.equal(refused.status, 403, `a command-chain refusal of /start must be 403 (forbidden), not ${refused.status}`)
+      const invalid = await ask('POST', 'start', { as: w1Pass, body: { as: 'Nobody', prompt: 'T-114 must not start' } })
+      assert.equal(invalid.status, 400, `naming an agent who is not on the team is bad input (400), got ${invalid.status}`)
+      assert.match(String(invalid.value.error), /Nobody called Nobody is on the team/)
+      assert.deepEqual(await boardLook(), board, 'the bad input started nothing either')
+    } finally { await good('PATCH', `tasks/${own.id}`, { as: 'page', body: { status: 'cancelled' } }) }
+  })
+  await regression('T-114 c: after the owner stops a run, reassigning the task by hand starts exactly one run', async () => {
+    const task = await good('POST', 'tasks', { as: 'page', body: { title: 'stopped then reassigned', assignee: 'Boss', cwd: dir } })
+    await ticketOf(task.id)
+    try {
+      await good('POST', `workers/${(await runningOf(task.id)).id}/stop`, { as: 'page' })
+      assert.ok(await within(async () => !(await runningOf(task.id)), 4000), 'the stopped run ended')
+      const before = (await taskLook(task.id)).runs
+      await good('PATCH', `tasks/${task.id}`, { as: 'page', body: { assignee: 'W3' } })
+      const started = await within(async () => (await taskLook(task.id)).runs === before + 1, 3000)
+      assert.ok(started, `reassigning after Stop must start one run: runs stayed ${(await taskLook(task.id)).runs} (was ${before}), status ${(await taskLook(task.id)).status}`)
+      await new Promise(resolve => setTimeout(resolve, 500))
+      assert.equal((await taskLook(task.id)).runs, before + 1, 'exactly one run, not more')
+      assert.equal((await runningOf(task.id))?.member, 'W3', 'the new agent is the one working')
+    } finally { await good('PATCH', `tasks/${task.id}`, { as: 'page', body: { status: 'cancelled' } }) }
+  })
+  await regression('T-114 c: after the owner stops a run, answering the task\'s question starts exactly one run', async () => {
+    const task = await good('POST', 'tasks', { as: 'page', body: { title: 'stopped then answered', assignee: 'Boss', cwd: dir } })
+    const bossPass = await ticketOf(task.id)
+    try {
+      const question = await good('POST', 'approvals', { as: bossPass, body: { text: 'T-114: may I carry on?', taskId: task.id } })
+      await good('POST', `workers/${(await runningOf(task.id)).id}/stop`, { as: 'page' })
+      assert.ok(await within(async () => !(await runningOf(task.id)), 4000), 'the stopped run ended')
+      const before = (await taskLook(task.id)).runs
+      assert.equal((await good('POST', `approvals/${question.id}`, { as: 'page', body: { approved: true, note: 'Yes, carry on.' } })).status, 'approved')
+      const started = await within(async () => (await taskLook(task.id)).runs === before + 1, 3000)
+      assert.ok(started, `answering after Stop must start one run: runs stayed ${(await taskLook(task.id)).runs} (was ${before}), status ${(await taskLook(task.id)).status}`)
+      await new Promise(resolve => setTimeout(resolve, 500))
+      assert.equal((await taskLook(task.id)).runs, before + 1, 'exactly one run, not more')
+    } finally { await good('PATCH', `tasks/${task.id}`, { as: 'page', body: { status: 'cancelled' } }) }
+  })
+  // blocker 4: an attempt's agent marks its own attempt done while its run goes on (lib/board.js setStatus does not stop
+  // a run for its own agent), so the group has a closed attempt with a live, paid run.
+  const doneButRunning = async (name, key) => {
+    const repo = newRepo()
+    const project = await good('POST', 'projects', { as: 'page', body: { name, cwd: repo, isolate: true } })
+    const group = await good('POST', 'tasks', { as: 'page', body: { title: name, project: project.id, attempts: ['Boss', 'W2'], attemptKey: key } })
+    const [closed, open] = group.group.attempts
+    const closedPass = await ticketOf(closed)
+    await ticketOf(open)
+    assert.equal((await good('PATCH', `tasks/${closed}`, { as: closedPass, body: { status: 'done', note: 'finished, still tidying up' } })).status, 'done')
+    assert.ok(await runningOf(closed), 'set-up: the done attempt\'s run is still going')
+    assert.ok(await runningOf(open), 'set-up: the other attempt is still going')
+    return { repo, group, closed, open, run: (await runningOf(closed)).id }
+  }
+  await regression('T-114 b: Stop all attempts stops the run of an attempt already marked done, and leaves it done', async () => {
+    const { repo, group, closed, open, run } = await doneButRunning('blocker four stop all app', 'api-t114-stop-all-done')
+    try {
+      await good('POST', `tasks/${group.id}/attempts/stop`, { as: 'page', body: {} })
+      assert.ok(await within(async () => !(await runningOf(open)), 4000), 'the open attempt was stopped')
+      const stopped = await within(async () => !(await runningOf(closed)), 3000)
+      assert.ok(stopped, `Stop all attempts left the done attempt ${closed}'s run ${run} still running`)
+      assert.equal((await taskLook(closed)).status, 'done', 'the done attempt stays done')
+      assert.notEqual((await groupView(group.id)).state, 'running', 'with every run stopped the group is no longer running')
+    } finally {
+      try { if (await runningOf(closed)) await good('POST', `workers/${run}/stop`, { as: 'page' }) } catch { /* already over */ }
+      try { await good('POST', `tasks/${group.id}/attempts/drop`, { as: 'page', body: {} }) } catch { /* already gone */ }
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+  await regression('T-114 b: Stop everything stops the run of an attempt already marked done, and leaves it done', async () => {
+    const { repo, group, closed, run } = await doneButRunning('blocker four stop everything app', 'api-t114-stop-everything-done')
+    try {
+      const reply = await good('POST', 'stop-everything', { as: 'page', body: {} })
+      assert.ok(reply.stopped >= 2, `both runs of the group are counted as stopped (got ${reply.stopped})`)
+      const stopped = await within(async () => !(await runningOf(closed)), 3000)
+      assert.ok(stopped, `Stop everything left the done attempt ${closed}'s run ${run} still running`)
+      assert.equal((await taskLook(closed)).status, 'done', 'the done attempt stays done')
+      assert.equal((await good('GET', 'state', { as: 'page' })).workers.some(worker => worker.status === 'running'), false, 'nothing is left running')
+    } finally {
+      try { await good('POST', `tasks/${group.id}/attempts/drop`, { as: 'page', body: {} }) } catch { /* already gone */ }
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+  if (failures.length) { console.log(`\n${failures.length} failed: ${failures.join('; ')}`); shutDown(); process.exit(1) }
+}
+
+{ // ---- T-145: refused Stop and Drop reasons, and Start key reuse, over the real HTTP routes
+  const routeFailures = []
+  const routeRegression = async (name, body) => { try { await body(); ok(name) } catch (error) { routeFailures.push(name); console.log(`FAIL ${name}\n     ${String(error?.message ?? error).split('\n')[0]}`) } }
+  await good('POST', 'stop-everything', { as: 'page', body: {} })
+  await until(async () => (await good('GET', 'state', { as: 'page' })).workers.every(worker => worker.status !== 'running'), 'the T-145 checks to start quietly')
+  const currentTeam = (await good('GET', 'state', { as: 'page' })).team
+  await good('PUT', 'team', { as: 'page', body: { team: currentTeam.map(member => ({ ...member, cli: ['Boss', 'W2'].includes(member.name) ? 'quick' : member.cli })) } })
+  const repo = mkdtempSync(join(tmpdir(), 'api-t145-repo-'))
+  const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'main'); writeFileSync(join(repo, 'readme.txt'), 'start\n'); git('add', '-A'); git('commit', '-q', '-m', 'start')
+  const project = await good('POST', 'projects', { as: 'page', body: { name: 'T-145 route app', cwd: repo, isolate: true } })
+  const view = id => good('GET', `tasks/${id}/attempts`, { as: 'page' })
+  const settled = await good('POST', 'tasks', { as: 'page', body: { title: 'T-145 settled attempts', project: project.id, attempts: ['Boss', 'W2'], attemptKey: 'api-t145-settled' } })
+  await until(async () => (await view(settled.id)).state === 'ended', 'the T-145 attempts to finish')
+  const keptId = settled.group.attempts[0]
+  await good('POST', `tasks/${settled.id}/attempts/keep`, { as: 'page', body: { attempt: keptId } })
+  const related = new Set([settled.id, ...settled.group.attempts])
+  const settledLook = async () => {
+    const state = await good('GET', 'state', { as: 'page' })
+    return {
+      tasks: state.tasks.filter(task => related.has(task.id)).map(task => ({ id: task.id, status: task.status, attemptOf: task.attemptOf, group: task.group })),
+      workers: state.workers.filter(worker => related.has(worker.taskId)).map(worker => ({ id: worker.id, status: worker.status })),
+    }
+  }
+  const refusal = `You already kept ${keptId} (Boss) for ${settled.id}. That choice is made and cannot be made again.`
+  await routeRegression('T-145 R5-Stop: a refused Stop repeats its plain reason and changes no status or run', async () => {
+    const before = await settledLook()
+    const first = await ask('POST', `tasks/${settled.id}/attempts/stop`, { as: 'page', body: {} })
+    assert.equal(first.status, 400); assert.equal(first.value.error, refusal)
+    assert.deepEqual(await settledLook(), before, 'the refused Stop changed no attempt status or run')
+    const repeated = await ask('POST', `tasks/${settled.id}/attempts/stop`, { as: 'page', body: {} })
+    assert.deepEqual(repeated, first, 'the same refused Stop gives the same answer')
+    assert.deepEqual(await settledLook(), before, 'the repeated Stop still changed nothing')
+  })
+  await routeRegression('T-145 R5-Drop: a refused Drop repeats its plain reason and changes no status or run', async () => {
+    const before = await settledLook()
+    const first = await ask('POST', `tasks/${settled.id}/attempts/drop`, { as: 'page', body: {} })
+    assert.equal(first.status, 400); assert.equal(first.value.error, refusal)
+    assert.deepEqual(await settledLook(), before, 'the refused Drop changed no attempt status or run')
+    const repeated = await ask('POST', `tasks/${settled.id}/attempts/drop`, { as: 'page', body: {} })
+    assert.deepEqual(repeated, first, 'the same refused Drop gives the same answer')
+    assert.deepEqual(await settledLook(), before, 'the repeated Drop still changed nothing')
+  })
+  await routeRegression('T-145 M4: Start reuses only an identical submission, refuses changed details and counts every new task', async () => {
+    const taskCount = async () => (await good('GET', 'tasks', { as: 'page' })).tasks.length
+    const before = await taskCount()
+    const submission = { title: 'T-145 key-bound Start', description: 'the first details', project: project.id, attempts: ['Boss', 'W2'], attemptKey: 'api-t145-key-binding' }
+    const first = await ask('POST', 'tasks', { as: 'page', body: submission })
+    assert.equal(first.status, 200, JSON.stringify(first.value))
+    const afterFirst = before + 3
+    assert.equal(await taskCount(), afterFirst, 'the first Start makes one starting task and two attempts')
+    const repeated = await ask('POST', 'tasks', { as: 'page', body: submission })
+    assert.equal(repeated.status, 200, JSON.stringify(repeated.value)); assert.equal(repeated.value.id, first.value.id)
+    assert.deepEqual(repeated.value.group.attempts, first.value.group.attempts)
+    assert.equal(await taskCount(), afterFirst, 'an identical Start with the same key makes nothing new')
+    const changed = await ask('POST', 'tasks', { as: 'page', body: { ...submission, description: 'different details' } })
+    assert.equal(changed.status, 400, JSON.stringify(changed.value))
+    assert.equal(changed.value.error, `This Start was already used for "${submission.title}", with other details, so nothing new was made. Check the details and press Start again.`)
+    assert.equal(await taskCount(), afterFirst, 'the same key with different details makes nothing new')
+    const original = await good('GET', `tasks/${first.value.id}`, { as: 'page' })
+    assert.equal(original.title, submission.title); assert.equal(original.description, submission.description)
+    assert.deepEqual(original.group.attempts, first.value.group.attempts, 'the changed submission did not overwrite the first group')
+    const fresh = await ask('POST', 'tasks', { as: 'page', body: { ...submission, attemptKey: 'api-t145-key-binding-new' } })
+    assert.equal(fresh.status, 200, JSON.stringify(fresh.value)); assert.notEqual(fresh.value.id, first.value.id)
+    assert.equal(fresh.value.title, submission.title)
+    assert.equal(await taskCount(), before + 6, 'a new key with the same words makes one new starting task and two attempts')
+  })
+  if (routeFailures.length) { console.log(`\n${routeFailures.length} failed: ${routeFailures.join('; ')}`); shutDown(); process.exit(1) }
+}
+
+{ // ---- T-146: repaired holds and stopped runs, over the real HTTP routes (fourth/REPORT.md:34-38)
+  const failures = []
+  const regression = async (name, body) => { try { await body(); ok(name) } catch (error) { failures.push(name); console.log(`FAIL ${name}\n     ${String(error?.message ?? error).split('\n')[0]}`) } }
+  const detail = id => good('GET', `tasks/${id}`, { as: 'page' })
+  const runningOf = async id => (await good('GET', 'state', { as: 'page' })).workers.find(worker => worker.taskId === id && worker.status === 'running')
+  const workerCount = async () => (await good('GET', 'state', { as: 'page' })).workers.length
+  const pause = (ms = 400) => new Promise(resolve => setTimeout(resolve, ms))
+  const setCli = async (name, cli) => {
+    const { team } = await good('GET', 'state', { as: 'page' })
+    await good('PUT', 'team', { as: 'page', body: { team: team.map(member => member.name === name ? { ...member, cli } : member) } })
+  }
+  const stopTask = async id => {
+    const run = await runningOf(id)
+    assert.ok(run, `${id} has a run to stop`)
+    await good('POST', `workers/${run.id}/stop`, { as: 'page' })
+    await until(async () => !(await runningOf(id)), `${id}'s owner-stopped run to end`, 5000)
+    assert.equal((await detail(id)).status, 'blocked', `${id} is held after the owner's Stop`)
+    return (await detail(id)).runs.length
+  }
+  const ticketOf = async id => {
+    const file = join(dir, `${id}.t146-ticket`)
+    await until(() => existsSync(file) && readFileSync(file, 'utf8').trim(), `${id}'s worker pass`, 5000)
+    return readFileSync(file, 'utf8').trim()
+  }
+  const cancel = async id => { try { await good('PATCH', `tasks/${id}`, { as: 'page', body: { status: 'cancelled' } }) } catch { /* already closed */ } }
+  await good('POST', 'runners', { as: 'page', body: { id: 't146hold', bin: 'sh', argv: ['-c', `echo "$CREW_TICKET" > "${dir}/$CREW_TASK_ID.t146-ticket"; sleep 120`, '{prompt}'] } })
+  await good('POST', 'runners', { as: 'page', body: { id: 't146quick', bin: 'sh', argv: ['-c', 'echo T-146 finished', '{prompt}'] } })
+  await good('POST', 'stop-everything', { as: 'page', body: {} })
+  await until(async () => (await good('GET', 'state', { as: 'page' })).workers.every(worker => worker.status !== 'running'), 'the T-146 checks to start quietly')
+  const { team: oldTeam } = await good('GET', 'state', { as: 'page' })
+  const t146Clis = { Boss: 't146hold', W1: 't146hold', W2: 't146quick' }
+  await good('PUT', 'team', { as: 'page', body: { team: oldTeam.map(member => ({ ...member, cli: t146Clis[member.name] ?? member.cli })) } })
+  const donor = await good('POST', 'tasks', { as: 'page', body: { title: 'T-146 boss pass donor', assignee: 'Boss', cwd: dir } })
+  const bossPass = await ticketOf(donor.id)
+
+  await regression('T-146 R1: only a person lifts owner Stop on a comment', async () => {
+    const task = await good('POST', 'tasks', { as: 'page', body: { title: 'T-146 stopped then commented on', assignee: 'W1', cwd: dir } })
+    try {
+      await ticketOf(task.id)
+      const before = await stopTask(task.id), workers = await workerCount()
+      const byAgent = await good('POST', `tasks/${task.id}/comments`, { as: bossPass, body: { text: 'The boss says carry on.' } })
+      await pause()
+      assert.equal(byAgent.status, 'blocked'); assert.equal(byAgent.runs.length, before)
+      assert.equal((await detail(task.id)).runs.length, before); assert.equal(await workerCount(), workers)
+      assert.equal(Boolean(await runningOf(task.id)), false, 'the boss\'s comment started no run')
+      await setCli('W1', 't146quick')
+      const byPage = await good('POST', `tasks/${task.id}/comments`, { as: 'page', body: { text: 'The owner says carry on.' } })
+      assert.equal(byPage.status, 'in_progress'); assert.equal(byPage.runs.length, before + 1)
+      assert.equal(await workerCount(), workers + 1)
+      await pause()
+      assert.equal((await detail(task.id)).runs.length, before + 1, 'the page comment started exactly one run')
+    } finally { await cancel(task.id) }
+  })
+
+  await regression('T-146 R2: only a person lifts owner Stop on a reassignment', async () => {
+    await setCli('W1', 't146hold')
+    const task = await good('POST', 'tasks', { as: 'page', body: { title: 'T-146 stopped then reassigned', assignee: 'W1', cwd: dir } })
+    try {
+      await ticketOf(task.id)
+      const before = await stopTask(task.id), workers = await workerCount()
+      const byAgent = await good('PATCH', `tasks/${task.id}`, { as: bossPass, body: { assignee: 'W2' } })
+      await pause()
+      assert.equal(byAgent.status, 'blocked'); assert.equal(byAgent.assignee, 'W2')
+      assert.equal((await detail(task.id)).runs.length, before)
+      assert.equal(await workerCount(), workers); assert.equal(Boolean(await runningOf(task.id)), false, 'the boss\'s reassignment started no run')
+      const byPage = await good('PATCH', `tasks/${task.id}`, { as: 'page', body: { assignee: 'W1' } })
+      assert.equal(byPage.status, 'in_progress'); assert.equal(byPage.assignee, 'W1')
+      assert.equal((await detail(task.id)).runs.length, before + 1)
+      assert.equal(await workerCount(), workers + 1)
+      await pause()
+      assert.equal((await detail(task.id)).runs.length, before + 1, 'the page reassignment started exactly one run')
+    } finally { await cancel(task.id) }
+  })
+  await cancel(donor.id)
+
+  await regression('T-146 R3: an answer after owner Stop restarts the task and its result moves it on', async () => {
+    await setCli('Boss', 't146hold')
+    const task = await good('POST', 'tasks', { as: 'page', body: { title: 'T-146 stopped with a question', assignee: 'Boss', cwd: dir } })
+    try {
+      const workerPass = await ticketOf(task.id)
+      const question = await good('POST', 'approvals', { as: workerPass, body: { text: 'May I carry on?', taskId: task.id } })
+      const before = await stopTask(task.id), workers = await workerCount()
+      await setCli('Boss', 't146quick')
+      await good('POST', `approvals/${question.id}`, { as: 'page', body: { approved: true, note: 'Yes, carry on.' } })
+      const restarted = await detail(task.id)
+      assert.equal(restarted.runs.length, before + 1); assert.equal(await workerCount(), workers + 1)
+      assert.ok(restarted.thread.some(entry => entry.kind === 'status' && /blocked → in progress: sent back by your answer/.test(entry.text)), 'the answer deliberately moved the blocked task back to work')
+      await until(async () => ['in_review', 'done'].includes((await detail(task.id)).status) && !(await runningOf(task.id)), 'the restarted run to hand the task in', 5000)
+      await pause()
+      assert.equal((await detail(task.id)).runs.length, before + 1, 'the answer started exactly one run')
+      assert.ok(['in_review', 'done'].includes((await detail(task.id)).status), 'the finished run did not leave the task blocked')
+    } finally { await cancel(task.id) }
+  })
+
+  await regression('T-146 R4: a person\'s comment on a paused finished attempt leaves it keepable and explains the wait', async () => {
+    await setCli('Boss', 't146quick')
+    const repo = mkdtempSync(join(tmpdir(), 'api-t146-paused-'))
+    let group
+    try {
+      execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+      writeFileSync(join(repo, 'readme.txt'), 'start\n')
+      execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '-A'])
+      execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'start'])
+      const project = await good('POST', 'projects', { as: 'page', body: { name: 'T-146 paused attempt app', cwd: repo, isolate: true } })
+      group = await good('POST', 'tasks', { as: 'page', body: { title: 'T-146 paused finished attempt', project: project.id, attempts: ['Boss', 'W2'], attemptKey: 'api-t146-paused-attempt' } })
+      const attempt = group.group.attempts[0]
+      await until(async () => (await good('GET', `tasks/${group.id}/attempts`, { as: 'page' })).state === 'ended', 'the paused-attempt group to finish')
+      await good('PATCH', 'agents/Boss', { as: 'page', body: { paused: true } })
+      const before = (await detail(attempt)).runs.length, workers = await workerCount()
+      const replied = await good('POST', `tasks/${attempt}/comments`, { as: 'page', body: { text: 'Please carry on with this attempt.' } })
+      await pause()
+      const after = await detail(attempt), view = await good('GET', `tasks/${group.id}/attempts`, { as: 'page' })
+      assert.equal(replied.status, 'in_review'); assert.equal(after.status, 'in_review')
+      assert.equal(after.runs.length, before); assert.equal(await workerCount(), workers); assert.equal(Boolean(await runningOf(attempt)), false)
+      assert.equal(view.attempts.find(card => card.id === attempt).canKeep, true, 'the finished attempt is still keepable')
+      assert.ok(after.thread.some(entry => entry.by === 'board' && /Boss is paused/.test(entry.text) && /stays in review and can still be kept/.test(entry.text)), 'a plain note says what it waits for')
+      const kept = await good('POST', `tasks/${group.id}/attempts/keep`, { as: 'page', body: { attempt } })
+      assert.equal(kept.state, 'kept'); assert.equal(kept.kept, attempt)
+    } finally {
+      if (group) { try { await good('POST', `tasks/${group.id}/attempts/drop`, { as: 'page', body: {} }) } catch { /* already kept */ } }
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  await regression('T-146 R5: a stopped run ending beneath a closed part starts no boss run', async () => {
+    await good('PATCH', 'agents/Boss', { as: 'page', body: { paused: false } })
+    await setCli('W1', 't146hold')
+    const boss = await good('POST', 'tasks', { as: 'page', body: { title: 'T-146 boss beneath a closed part', assignee: 'Boss', cwd: dir } })
+    let part
+    try {
+      await until(async () => (await detail(boss.id)).status === 'in_review', 'the boss\'s first run to finish')
+      part = await good('POST', 'tasks', { as: 'page', body: { title: 'T-146 closed part with a live run', assignee: 'W1', parent: boss.id } })
+      const partPass = await ticketOf(part.id)
+      assert.equal((await good('PATCH', `tasks/${part.id}`, { as: partPass, body: { status: 'done', note: 'finished, still ending' } })).status, 'done')
+      assert.ok(await runningOf(part.id), 'set-up: the closed part\'s run is still going')
+      const before = (await detail(boss.id)).runs.length, workers = await workerCount()
+      await good('POST', 'stop-everything', { as: 'page', body: {} })
+      await until(async () => !(await runningOf(part.id)), 'the closed part\'s stopped run to end', 5000)
+      await pause(600)
+      assert.equal((await detail(boss.id)).runs.length, before, 'the boss has no new run')
+      assert.equal(await workerCount(), workers, 'no new worker was recorded anywhere')
+      assert.equal(Boolean(await runningOf(boss.id)), false)
+    } finally {
+      await good('POST', 'stop-everything', { as: 'page', body: {} })
+      if (part) await cancel(part.id)
+      await cancel(boss.id)
+    }
+  })
+  if (failures.length) { console.log(`\n${failures.length} failed: ${failures.join('; ')}`); shutDown(); process.exit(1) }
+}
+
+{ // ---- T-246: resume asks before it releases any held work, over the real route
+  const company = await good('POST', 'companies', { as: 'page', body: { name: 'T-246 resume routes' } })
+  const c = company.id
+  await good('POST', `runners?c=${c}`, { as: 'page', body: {
+    id: 'resumehold', bin: 'sh', argv: ['-c', `echo "$CREW_TICKET" > "${dir}/resume-$CREW_AGENT.ticket"; sleep 120`, '{prompt}'],
+  } })
+  await good('PUT', `team?c=${c}`, { as: 'page', body: { team: [{ name: 'Resumer', cli: 'resumehold' }] } })
+  const heldTask = await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'work held for confirmed resume', assignee: 'Resumer' } })
+  const ticketFile = join(dir, 'resume-Resumer.ticket')
+  await until(() => existsSync(ticketFile) && readFileSync(ticketFile, 'utf8').trim(), 'the resume stand-in to start')
+  const agentPass = readFileSync(ticketFile, 'utf8').trim()
+  const look = () => good('GET', `tasks/${heldTask.id}?c=${c}`, { as: 'page' })
+
+  assert.equal((await ask('POST', `resume?c=${c}`, { as: agentPass, body: {} })).status, 403, 'an agent cannot resume')
+  assert.equal((await ask('POST', `resume?c=${c}`, { as: undefined, body: {} })).status, 403, 'an unauthenticated caller cannot resume')
+
+  await good('POST', `stop-everything?c=${c}`, { as: 'page', body: {} })
+  await until(async () => (await good('GET', `state?c=${c}`, { as: 'page' })).workers.every(worker => worker.status !== 'running'), 'stop everything to settle')
+  const runsHeld = (await look()).runs.length
+
+  const first = await good('POST', `resume?c=${c}`, { as: 'page', body: {} })
+  assert.equal(first.confirming, true, 'the first resume call asks before releasing')
+  assert.equal(first.held, 1, 'it says how much held work would start again')
+  assert.match(first.words, /This would let 1 held task start again/)
+  const no = await good('POST', `resume?c=${c}`, { as: 'page', body: { yes: false } })
+  assert.equal(no.confirming, false)
+  assert.equal(no.words, 'Left them held. The Queen can run again.')
+  const afterNo = await look()
+  assert.equal(afterNo.stoppedByOwner, true, 'no leaves the work held')
+  assert.equal(afterNo.runs.length, runsHeld, 'no starts no run')
+
+  const again = await good('POST', `resume?c=${c}`, { as: 'page', body: {} })
+  assert.equal(again.confirming, true, 'the work is still held, so resume still asks')
+  assert.equal(again.held, 1)
+  const yes = await good('POST', `resume?c=${c}`, { as: 'page', body: { yes: true } })
+  assert.equal(yes.confirming, false)
+  assert.equal(yes.released, 1, 'yes releases the held task')
+  assert.equal(yes.unpaused, 0, 'no agent was paused by the owner')
+  assert.match(yes.words, /Released 1 held task/)
+  await until(async () => { const now = await look(); return now.running || now.runs.length > runsHeld }, 'the released task to start again')
+
+  const none = await good('POST', `resume?c=${c}`, { as: 'page', body: {} })
+  assert.equal(none.confirming, false, 'nothing is held any more, so there is nothing to confirm')
+  assert.equal(none.words, 'The Queen can run again.')
+  await good('PATCH', `tasks/${heldTask.id}?c=${c}`, { as: 'page', body: { status: 'cancelled' } })
+  ok('T-246: resume asks before releasing held work; no leaves it held, yes releases it, and agent or unauthenticated callers are refused')
 }
 
 shutDown()
