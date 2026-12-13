@@ -990,6 +990,21 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
   ok('a project can leave a big folder out of every copy; work merges back and the project keeps that folder whole')
 }
 
+{ // ---- a lead under a chief keeps its standing mission in progress when a turn ends, so it does not fill the inbox
+  const { crew, board } = make()
+  crew.setTeam([{ name: 'Chief', cli: 'fake' }, { name: 'Boss', cli: 'fake', reportsTo: 'Chief' }, { name: 'W1', cli: 'fake', reportsTo: 'Boss' }])
+  const top = board.create({ title: 'standing mission', assignee: 'Boss', by: 'you' })
+  const part = board.create({ title: 'part', assignee: 'W1', by: 'Boss', parent: top.id })
+  await until(() => part.status === 'in_review' && !working(crew, top) && top.runs.length >= 2, 'the part to be handed in and the lead to stop')
+  await quiet(crew)
+  assert.equal(top.status, 'in_progress')
+  assert.match(top.waiting, /waiting for its next order/)
+  board.comment(top.id, { by: 'Chief', text: 'next: hand out the second part' })
+  await until(() => top.runs.length >= 3, 'the chief\'s order to wake it')
+  crew.stopAll(); await quiet(crew); board.stop()
+  ok('a lead under a chief keeps its standing mission in progress when a turn ends, so it does not fill the inbox')
+}
+
 { // ---- a round handed in for checking does not stop the routine: the next round closes it and starts
   const { crew, board } = make({ seconds: 20 })
   const routine = board.saveRoutine({ title: 'every hour', assignee: 'W1', minutes: 60 })
