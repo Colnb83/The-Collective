@@ -1409,4 +1409,21 @@ await scenario('a stop asked in one collective is refused in another and still s
   assert.ok(!(await h.detail(other.id, second.id)).stoppedByOwner, 'the stop answered in Main leaves the Second task unheld')
 })
 
+await scenario('the Queen\'s desk: a folder with her instructions, and one saved DSH session for the home-page box', async h => {
+  const before = await h.queen()
+  assert.equal(before.desk.session, undefined, 'no session until the box is opened')
+  assert.ok(before.desk.dir.endsWith('queen-desk'), before.desk.dir)
+  const opened = await h.good('POST', 'queen/desk', { as: 'page', body: {} })
+  assert.ok(existsSync(join(opened.queen.desk.dir, 'AGENTS.md')), 'opening the desk writes her instructions')
+  writeFileSync(join(opened.queen.desk.dir, 'AGENTS.md'), 'my own words')
+  const saved = await h.good('POST', 'queen/desk', { as: 'page', body: { session: 'sess_abc-123' } })
+  assert.equal(saved.queen.desk.session, 'sess_abc-123')
+  assert.equal(readFileSync(join(opened.queen.desk.dir, 'AGENTS.md'), 'utf8'), 'my own words', 'what is in the desk is never overwritten')
+  assert.equal((await h.queen()).desk.session, 'sess_abc-123', 'every page opens the same session')
+  const bad = await h.ask('POST', 'queen/desk', { as: 'page', body: { session: '../../etc' } })
+  assert.notEqual(bad.status, 200)
+  const agent = await h.ask('POST', 'queen/desk', { body: { session: 'sess_x' } })
+  assert.equal(agent.status, 403, 'only the owner\'s page can choose her session')
+})
+
 console.log(`\n${passed} Queen checks passed`)

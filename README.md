@@ -340,6 +340,13 @@ When you open a collective you have not looked at for twenty minutes or more, Ho
 
 ## The Queen: one helper for all your collectives
 
+**The Queen's box.** On the home page, the Queen is a DSH session in a box: press **Open the Queen** and you talk to her
+exactly as you would to any DSH session, with DSH's own chat view. Her session works in her desk folder (by default
+`queen-desk` inside The Collective's state folder; set `queenDesk` in the add-on's settings to use another). The first
+time it is opened, the desk gets an `AGENTS.md` with her instructions; nothing already in the folder is overwritten. Keep
+her rulebook and diary there, and add links to your projects inside it so she can read them. Every page opens the same
+conversation; **Start a new conversation** begins another. Her list of what she did is folded to the newest few.
+
 The first Queen is a chat helper for the whole hive: she can see what is happening across every collective and answer you in plain language, without you opening each task. She is not a team member, cannot be given a task as an assignee, and is not part of any chain of command. No agent reports to her.
 
 Her tool and model start empty, and the away switch starts off. You decide which tool and model she uses and what prices to record; no tool, model or price is assumed.

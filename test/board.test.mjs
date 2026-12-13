@@ -324,6 +324,7 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
     ['getaddrinfo ENOTFOUND api.example.com', 'connection'], ['connect ECONNREFUSED 127.0.0.1:443', 'connection'],
     ['curl: (6) Could not resolve host: example.com', 'connection'], ['TypeError: fetch failed', 'connection'],
     ['dsh: TRANSPORT: DeepSeek Messages transport failed', 'connection'],
+    ['error: failed to run prompt: Prompt turn ended with reason: failed', 'limit'],
     ['model listing from https://api.deepseek.com/models failed (LlmError: could not reach https://api.deepseek.com/models)', 'connection'],
     ['"message": "The model did not answer within 300s, the headless retry deadline.", "error_kind": "retry_deadline"', 'connection'],
     ['dsh: session "28cc2f98-f12b" does not exist; omit --session-id to start a new Session', 'session'],
