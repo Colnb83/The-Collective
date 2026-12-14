@@ -325,6 +325,7 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
     ['curl: (6) Could not resolve host: example.com', 'connection'], ['TypeError: fetch failed', 'connection'],
     ['dsh: TRANSPORT: DeepSeek Messages transport failed', 'connection'],
     ['error: failed to run prompt: Prompt turn ended with reason: failed', 'limit'],
+    ['"message": "API error (status 402 Payment Required): Grok Build usage balance exhausted"', 'limit'],
     ['model listing from https://api.deepseek.com/models failed (LlmError: could not reach https://api.deepseek.com/models)', 'connection'],
     ['"message": "The model did not answer within 300s, the headless retry deadline.", "error_kind": "retry_deadline"', 'connection'],
     ['dsh: session "28cc2f98-f12b" does not exist; omit --session-id to start a new Session', 'session'],
@@ -807,6 +808,63 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
 
 // ---- T-107: regression checks for the guards the test audit found unguarded (test-audit/Server-Audit.md 1-11,
 // test-audit/Test-Audit.md F1 and F4). Each one fails when its guard in lib/board.js is taken out.
+
+{ // ---- the owner sets a stuck task aside: nothing wakes it, not an agent's comment nor a part finishing, until the owner brings it back or speaks
+  const { crew, board } = make({ seconds: 0.1 })
+  const runs = task => crew.list().filter(worker => worker.taskId === task.id).length
+  const top = board.create({ title: 'top', assignee: 'Boss', by: 'you' })
+  await until(() => top.status === 'in_review', 'the first run'); await quiet(crew)
+  board.update(top.id, { by: 'Boss', status: 'blocked', note: 'I need a machine test from you' })
+  assert.throws(() => board.setAside(top.id, { by: 'Boss', on: true }), /Only the owner/)
+  board.setAside(top.id, { by: 'you', on: true })
+  assert.ok(top.setAside && top.stoppedByOwner, 'set aside rests on the owner\'s stop')
+  assert.ok(board.summary(top).setAside, 'the page sees it is set aside')
+  const before = runs(top)
+  board.comment(top.id, { by: 'Works-Chief', text: 'any news?' })
+  const part = board.create({ title: 'part', assignee: 'W1', by: 'you', parent: top.id })
+  await until(() => part.status === 'in_review', 'the part to hand in'); await quiet(crew)
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.equal(runs(top), before, 'neither an agent\'s comment nor a finished part started a run')
+  assert.equal(top.status, 'blocked'); assert.ok(top.setAside, 'it is still set aside')
+  board.setAside(top.id, { by: 'you', on: false })
+  assert.equal(top.setAside, undefined); assert.equal(top.stoppedByOwner, undefined)
+  await new Promise(resolve => setTimeout(resolve, 200))
+  assert.equal(runs(top), before, 'bringing it back starts nothing by itself')
+  assert.equal(top.status, 'blocked', 'it is back in the inbox as stuck')
+  board.setAside(top.id, { by: 'you', on: true })
+  board.comment(top.id, { by: 'you', text: 'the oracle is running now, carry on' })
+  assert.equal(top.setAside, undefined, 'the owner\'s word brings it back')
+  await until(() => runs(top) > before, 'the owner\'s word to wake its agent'); await quiet(crew)
+  const done = board.create({ title: 'finished', assignee: 'Lone', by: 'you' })
+  await until(() => done.status === 'in_review', 'the run'); await quiet(crew)
+  board.update(done.id, { by: 'you', status: 'done' })
+  assert.throws(() => board.setAside(done.id, { by: 'you', on: true }), /nothing to set aside/)
+  board.stop()
+  ok('the owner sets a stuck task aside: nothing wakes it until the owner brings it back or speaks, and bringing it back starts nothing')
+}
+
+{ // ---- when the copies' disk is under 10% free, a cancelled copy goes after half an hour, its work kept on its branch
+  const { repo, git } = newRepo()
+  const { crew, board } = make({ script: WRITES })
+  const project = board.saveProject({ name: 'p', cwd: repo, isolate: true })
+  const task = board.create({ title: 't', assignee: 'Boss', by: 'you', project: project.id })
+  await until(() => task.status === 'in_review', 'the work to be handed in'); await quiet(crew)
+  board.update(task.id, { by: 'you', status: 'cancelled' })
+  board.spaceOf = () => ({ free: 50, total: 1000 })
+  board.collectedAt = 0; board.collect()
+  assert.ok(existsSync(task.copy.dir), 'a copy cancelled just now is kept, even on a nearly full disk')
+  task.updatedAt = new Date(Date.now() - 40 * 60000).toISOString()
+  board.spaceOf = () => ({ free: 500, total: 1000 })
+  board.collectedAt = 0; board.collect()
+  assert.ok(existsSync(task.copy.dir), 'with room on the disk the week still applies')
+  board.spaceOf = () => ({ free: 50, total: 1000 })
+  board.collectedAt = 0; board.collect()
+  assert.equal(existsSync(task.copy.dir), false, 'on a nearly full disk it goes after half an hour')
+  assert.match(git('show', `${task.copy.branch}:Boss.txt`), /\d/, 'its work is kept on its branch in the project')
+  assert.ok(task.thread.some(entry => /disk is nearly full/.test(entry.text ?? '')), 'the task says why its copy went')
+  board.stop()
+  ok('when the copies\' disk is under 10% free, a cancelled copy goes after half an hour, its work kept on its branch')
+}
 
 { // ---- a cancelled task's copy is removed after a week, but its work is kept on its branch in the project
   const { repo, git } = newRepo()

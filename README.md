@@ -57,7 +57,7 @@ Right under **Look** in Settings there is a second choice, **Layout**, with two 
 
 ## What you need
 
-- DSH installed and working (`dsh` 0.2 or newer), with at least one model set up.
+- DSH installed and working (`dsh` 0.2 or newer; 0.3 works too), with at least one model set up.
 - Node 22 or newer (DSH already needs it), plus `git` and `bash`. Linux and macOS; on Windows use WSL.
 - DSH must have been started once, so that its `web` profile exists. The Collective installs into that profile.
 - To install: a connection to github.com. For voice also `npm`, and connections to registry.npmjs.org and huggingface.co.
@@ -211,6 +211,8 @@ Every task has a **What now?** strip directly under its title, in both simple an
 - agents that are paused
 
 The **Needs you** number counts only work that is yours to act on. A stuck piece of work that its boss is already handling no longer adds to the number or appears in the main **Stuck** list; it sits under **Being handled by their boss** instead, still one press from opening. It still counts as needing you when its parent task is closed, or when its boss is paused, missing or unable to run. Home, the Inbox and notifications all use this same rule.
+
+A stuck or finished task that waits on something you cannot do yet (a machine test, say) can be **set aside until you are ready**. It leaves the inbox and the count and goes into a folded list at the bottom. Nothing wakes it while it is there: not an agent's comment, not a part finishing, not a routine. **Bring back** returns it to the inbox without starting anything, and a comment from you brings it back and wakes its agent.
 
 Work that is ready to check now shows as a card: the task, the agent, and **Tester says:** followed by the agent's latest words, cut to a few lines; **Show all of it** opens the rest on the task. **Accept** marks it done, **Send back…** opens a one-line box for what is wrong (the agent is woken with what you write), and **Open** shows the whole task. A stuck task gets the same kind of card, with the reason it stopped and a box to reply. Home shows the same cards. Accepting is one task at a time; nothing is accepted for you.
 

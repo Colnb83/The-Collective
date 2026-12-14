@@ -13,10 +13,10 @@ import { apply, pageVersion } from '../lib/index.js'
 let passed = 0
 const ok = name => { passed++; console.log(`ok   ${name}`) }
 const dir = mkdtempSync(join(tmpdir(), 'api-check-'))
-let handler, shutDown
+let handler, shutDown, routeAuth
 const ctx = {
   logger: { warn() {}, info() {} }, agents: { list: () => [], get: () => undefined }, on() {}, get: () => undefined,
-  webServer: { getOrigin: () => 'http://127.0.0.1:3080', register: entry => { handler = entry.handler; return () => {} } },
+  webServer: { getOrigin: () => 'http://127.0.0.1:3080', register: entry => { handler = entry.handler; routeAuth = entry.auth; return () => {} } },
   effect: make => { shutDown = make() },
 }
 await apply(ctx, { stateDir: dir, toolCheckTimeoutMs: 400 })
@@ -47,6 +47,18 @@ for (const name of ['Boss', 'W1', 'W2']) {
   pass[name] = readFileSync(join(dir, `${name}.ticket`), 'utf8').trim()
 }
 
+{ // ---- DSH 0.3 route sign-in: an agent's pass skips DSH's sign-in and is checked here; everything else needs DSH's sign-in
+  assert.equal(typeof routeAuth, 'function', 'the /crew route says how it signs in')
+  assert.equal(routeAuth({ headers: { 'x-crew-ticket': 'anything' } }), 'anonymous')
+  assert.equal(routeAuth({ headers: new Headers({ 'x-crew-ticket': 'anything' }) }), 'anonymous')
+  assert.equal(routeAuth({ headers: { 'x-crew-request': '1' } }), 'required')
+  assert.equal(routeAuth({ headers: new Headers() }), 'required')
+  const fake = await ask('GET', 'state', { as: 'not-a-running-worker' })
+  assert.equal(fake.status, 403, 'a pass The Collective never handed out is refused')
+  assert.equal(fake.value.queen, undefined)
+  ok('an agent\'s pass skips DSH\'s own sign-in and is checked here; a made-up pass is refused; the page still needs DSH\'s sign-in')
+}
+
 { // ---- an agent stays inside the chain of command
   assert.equal((await good('POST', `tasks/${w1Task.id}/comments`, { as: pass.W1, body: { text: 'halfway' } })).id, w1Task.id)
   const refused = await ask('POST', `tasks/${w2Task.id}/comments`, { as: pass.W1, body: { text: 'hello' } })
@@ -54,6 +66,10 @@ for (const name of ['Boss', 'W1', 'W2']) {
   assert.match((await ask('PATCH', `tasks/${w2Task.id}`, { as: pass.W1, body: { status: 'done' } })).value.error, /not yours to change/)
   assert.match((await ask('PATCH', `tasks/${bossTask.id}`, { as: pass.W1, body: { status: 'cancelled' } })).value.error, /not yours to change/)
   ok('an agent cannot comment on or change a task outside its own command')
+  const asideRefused = await ask('POST', `tasks/${w1Task.id}/aside`, { as: pass.W1, body: { on: true } })
+  assert.equal(asideRefused.status, 403, 'an agent cannot set a task aside, not even its own')
+  assert.equal((await good('GET', `tasks/${w1Task.id}`, { as: 'page' })).setAside, undefined)
+  ok('only the owner\'s page sets a task aside')
   const made = await good('POST', 'tasks', { as: pass.Boss, body: { title: 'handed down without naming a parent', assignee: 'W2' } })
   assert.equal(made.parent, bossTask.id)
   assert.equal((await good('POST', 'tasks', { as: pass.Boss, body: { title: 'with an empty parent', assignee: 'W2', parent: '' } })).parent, bossTask.id)
