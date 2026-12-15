@@ -866,6 +866,28 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
   ok('when the copies\' disk is under 10% free, a cancelled copy goes after half an hour, its work kept on its branch')
 }
 
+{ // ---- a copy never written on its task (made just before a restart) is saved and removed when the disk is nearly full
+  const { repo, git } = newRepo()
+  const { crew, board } = make({ script: WRITES })
+  const project = board.saveProject({ name: 'p', cwd: repo, isolate: true })
+  const task = board.create({ title: 't', assignee: 'Boss', by: 'you', project: project.id })
+  await until(() => task.status === 'in_review', 'the work to be handed in'); await quiet(crew)
+  board.update(task.id, { by: 'you', status: 'cancelled' })
+  const { dir, branch } = task.copy
+  writeFileSync(join(dir, 'left.txt'), 'unsaved work')
+  delete task.copy // as after a restart that came before the board wrote the copy down
+  task.updatedAt = new Date(Date.now() - 40 * 60000).toISOString()
+  board.spaceOf = () => ({ free: 500, total: 1000 })
+  board.collectedAt = 0; board.collect()
+  assert.ok(existsSync(dir), 'with room on the disk an unrecorded copy is left alone')
+  board.spaceOf = () => ({ free: 50, total: 1000 })
+  board.collectedAt = 0; board.collect()
+  assert.equal(existsSync(dir), false, 'on a nearly full disk the unrecorded copy goes')
+  assert.equal(git('show', `${branch}:left.txt`), 'unsaved work', 'what was in it is kept on its branch')
+  board.stop()
+  ok('a copy never written on its task is saved on its branch and removed when the disk is nearly full')
+}
+
 { // ---- a cancelled task's copy is removed after a week, but its work is kept on its branch in the project
   const { repo, git } = newRepo()
   const { crew, board } = make({ script: WRITES })
