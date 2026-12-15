@@ -423,6 +423,7 @@ console.log('\ncrew wiring ok')
   assert.match(routinePatch, /sandbox: workspace-write/); assert.match(routinePatch, /approval: never/)
   assert.deepEqual(c.runnerList().find(runner => runner.id === 'echoer').access, ['routine', 'full'], 'the page is told which levels each tool has')
   assert.deepEqual(c.runnerList().find(runner => runner.id === 'claude').access, ['routine', 'full'])
+  assert.deepEqual(c.runnerList().find(runner => runner.id === 'kimi').access, [], 'Kimi has no levels: it refuses --yolo and --auto in prompt mode')
   c.stopAll?.()
   console.log('ok   an agent\'s access level reaches its tool in the tool\'s own words; the default and tools without it add nothing')
 }
