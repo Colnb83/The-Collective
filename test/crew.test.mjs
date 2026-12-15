@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Crew, keepImportant, readLine } from '../lib/crew.js'
+import { Crew, dshAccessPatch, keepImportant, readLine } from '../lib/crew.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'crew-check-'))
 const crew = new Crew({ stateDir: dir })
@@ -414,6 +414,13 @@ console.log('\ncrew wiring ok')
   assert.ok(seen.Routine.includes('--routine-mode') && !seen.Routine.includes('--everything'))
   assert.ok(seen.Full.includes('--everything') && seen.Full.includes('--own'), 'full access, and the agent\'s own flags still come too')
   assert.ok(!/--routine-mode|--everything/.test(seen.NoLevels), 'a tool without that level gets nothing added')
+  rmSync(join(accessDir, 'started.args'), { force: true })
+  c.start({ as: 'Default', prompt: 'hi', cwd: accessDir, inCopy: true }, { kind: 'session', id: 's' })
+  for (const end = Date.now() + 8000; Date.now() < end && !existsSync(join(accessDir, 'started.args')); ) await new Promise(resolve => setTimeout(resolve, 50))
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.ok(readFileSync(join(accessDir, 'started.args'), 'utf8').includes('--routine-mode'), 'unset, an agent in its own copy works at routine level')
+  const routinePatch = readFileSync(dshAccessPatch(accessDir, 'routine'), 'utf8')
+  assert.match(routinePatch, /sandbox: workspace-write/); assert.match(routinePatch, /approval: never/)
   assert.deepEqual(c.runnerList().find(runner => runner.id === 'echoer').access, ['routine', 'full'], 'the page is told which levels each tool has')
   assert.deepEqual(c.runnerList().find(runner => runner.id === 'claude').access, ['routine', 'full'])
   c.stopAll?.()
