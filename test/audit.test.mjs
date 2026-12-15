@@ -2,8 +2,8 @@
 // Run with: node test/audit.test.mjs
 import './tidy.mjs'
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -563,6 +563,53 @@ const make = (script = 'date +%N >> "$CREW_AGENT.txt"; echo report') => {
   assert.doesNotMatch(run('--check').stdout, /Note:/, 'no note with a new enough Node.js')
   const help = run('--help'); assert.match(help.stdout, /--check/); assert.match(run('--nonsense').stdout, /--check/)
   ok('an old Node.js is noted in plain words and never stops the install; --help and the unknown-option message mention --check')
+  rmSync(home, { recursive: true, force: true })
+}
+
+{ // ---- install.sh: one step, for the browser (web) and the desktop app (desktop) profiles
+  const home = mkdtempSync(join(tmpdir(), 'audit-install-')), dsh = join(home, 'dsh')
+  const origin = join(home, 'origin.git'), dir = join(home, 'the-collective')
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin])
+  const seed = join(home, 'seed'); execFileSync('git', ['clone', '-q', origin, seed], { stdio: 'ignore' })
+  for (const f of ['add-to-web.sh', 'install.sh']) writeFileSync(join(seed, f), readFileSync(join(root, f)))
+  const git = (...a) => execFileSync('git', ['-C', seed, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { stdio: 'ignore' })
+  git('add', '-A'); git('commit', '-qm', 'seed'); git('push', '-q', 'origin', 'HEAD:main')
+  const start = `${JSON.stringify({ name: 'p', dsh: { profile: { bundles: ['a'] } } }, null, 2)}\n`
+  const install = (env = {}) => spawnSync('bash', [join(root, 'install.sh')], { env: { ...process.env, DSH_HOME: dsh, COLLECTIVE_REPO: origin, COLLECTIVE_DIR: dir, ...env }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000 })
+  const bundles = p => JSON.parse(readFileSync(join(dsh, 'profiles', p, 'package.json'), 'utf8')).dsh.profile.bundles
+
+  const none = install(); assert.equal(none.status, 1); assert.match(none.stdout, /No DSH profile was found/); assert.match(none.stdout, /dsh web/)
+  for (const p of ['web', 'desktop']) { mkdirSync(join(dsh, 'profiles', p), { recursive: true }); writeFileSync(join(dsh, 'profiles', p, 'package.json'), start) }
+  const first = install(); assert.equal(first.status, 0, first.stdout + first.stderr)
+  assert.match(first.stdout, /Done\. The Collective was added to: web desktop/)
+  for (const p of ['web', 'desktop']) { assert.deepEqual(bundles(p), ['a', 'dsh-crew']); assert.equal(readlinkSync(join(dsh, 'profiles', p, 'node_modules', 'dsh-crew')), dir) }
+  const again = install(); assert.equal(again.status, 0, again.stdout + again.stderr); assert.match(again.stdout, /Updating The Collective/)
+  for (const p of ['web', 'desktop']) assert.deepEqual(bundles(p), ['a', 'dsh-crew'])
+  ok('install.sh downloads once, adds The Collective to both the web and the desktop profile, and a second run updates without doubling anything')
+
+  // a desktop app that is open is left alone; a shell that only mentions its name is not mistaken for it
+  writeFileSync(join(dsh, 'profiles', 'desktop', 'package.json'), start)
+  const app = join(home, 'DeepSeek-Harness'); copyFileSync('/bin/sleep', app); chmodSync(app, 0o755)
+  const running = spawn(app, ['30'], { stdio: 'ignore' })
+  try {
+    const open = install(); assert.equal(open.status, 0, open.stdout + open.stderr)
+    assert.match(open.stdout, /desktop app seems to be open/); assert.deepEqual(bundles('desktop'), ['a'])
+  } finally { running.kill() }
+  await new Promise(r => running.once('exit', r))
+  const mention = spawnSync('bash', ['-c', `: deepseek harness; bash ${JSON.stringify(join(root, 'install.sh'))}`], { env: { ...process.env, DSH_HOME: dsh, COLLECTIVE_REPO: origin, COLLECTIVE_DIR: dir }, encoding: 'utf8', timeout: 60000 })
+  assert.equal(mention.status, 0, mention.stdout + mention.stderr); assert.deepEqual(bundles('desktop'), ['a', 'dsh-crew'])
+  ok('an open desktop app keeps its profile untouched with a plain message; a shell whose command only names it does not count')
+
+  // local changes, or a folder that is not The Collective, stop it before anything changes
+  writeFileSync(join(dir, 'add-to-web.sh'), readFileSync(join(dir, 'add-to-web.sh'), 'utf8') + '\n# mine\n')
+  const changed = install(); assert.equal(changed.status, 1); assert.match(changed.stdout, /has files you changed, so it was not updated/)
+  const other = join(home, 'other'); mkdirSync(other)
+  const foreign = install({ COLLECTIVE_DIR: other }); assert.equal(foreign.status, 1); assert.match(foreign.stdout, /is not a copy of The Collective/)
+  assert.equal(spawnSync('bash', ['-n', join(root, 'install.sh')]).status, 0)
+  const desktopMissing = spawnSync('bash', [join(root, 'add-to-web.sh'), '--check'], { env: { ...process.env, DSH_HOME: join(home, 'nowhere'), COLLECTIVE_PROFILE: 'desktop' }, encoding: 'utf8' })
+  assert.equal(desktopMissing.status, 1); assert.match(desktopMissing.stdout, /Open the DSH desktop app once, quit it fully/)
+  assert.equal(spawnSync('bash', [join(root, 'add-to-web.sh'), '--check'], { env: { ...process.env, DSH_HOME: dsh, COLLECTIVE_PROFILE: '../web' }, encoding: 'utf8' }).status, 2)
+  ok('changed files or a foreign folder stop the install with a plain reason; a missing desktop profile says to open the app once; a bad profile name is refused')
   rmSync(home, { recursive: true, force: true })
 }
 

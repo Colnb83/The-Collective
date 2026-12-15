@@ -12,7 +12,10 @@ case "${1:-}" in
   *) echo "Unknown option: $1. Use no option to add, --check to see what it would change, or --remove to take it out."; exit 2 ;;
 esac
 here="$(cd "$(dirname "$0")" && pwd)"
-profile="${DSH_HOME:-$HOME/.dsh}/profiles/web"
+# Which DSH profile: web by default; install.sh also passes desktop, for the DSH desktop app.
+profile_name="${COLLECTIVE_PROFILE:-web}"
+case "$profile_name" in *[!a-zA-Z0-9_-]*|"") echo "COLLECTIVE_PROFILE must be a plain profile name such as web or desktop. Nothing was changed."; exit 2 ;; esac
+profile="${DSH_HOME:-$HOME/.dsh}/profiles/$profile_name"
 manifest="$profile/package.json"
 link="$profile/node_modules/dsh-crew"
 command -v node >/dev/null || { echo "Node.js is needed but was not found."; exit 1; }
@@ -23,7 +26,7 @@ if [ "${1:-}" != "--remove" ]; then
     echo "Note: the Node.js found here is version $version. The Collective needs 22 or newer. If DSH uses a newer one, you can ignore this."
   fi
 fi
-[ -f "$manifest" ] || { echo "No DSH web profile at $profile. Start DSH once, then run this again."; exit 1; }
+[ -f "$manifest" ] || { if [ "$profile_name" = desktop ]; then echo "No DSH desktop profile at $profile. Open the DSH desktop app once, quit it fully, then run this again."; else echo "No DSH $profile_name profile at $profile. Start DSH once (dsh $profile_name), then run this again."; fi; exit 1; }
 # Look before touching anything.
 if [ -e "$link" ] && [ ! -L "$link" ]; then
   echo "$link is a real folder, not a link, so it was left alone and nothing was changed."

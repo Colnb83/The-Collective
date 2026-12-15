@@ -26,7 +26,9 @@
     "add-voice.sh",
     "add-to-web.sh",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "install.sh",
+    "INSTALL-FOR-AI.md"
   ],
   "dsh": {
     "bundle": {

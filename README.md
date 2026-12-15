@@ -59,7 +59,7 @@ Right under **Look** in Settings there is a second choice, **Layout**, with two 
 
 - DSH installed and working (`dsh` 0.2 or newer; 0.3 works too), with at least one model set up.
 - Node 22 or newer (DSH already needs it), plus `git` and `bash`. Linux and macOS; on Windows use WSL.
-- DSH must have been started once, so that its `web` profile exists. The Collective installs into that profile.
+- DSH must have been started once, so that its profile exists: `web` for `dsh web`, `desktop` for the DSH desktop app. The Collective installs into whichever of the two you have.
 - To install: a connection to github.com. For voice also `npm`, and connections to registry.npmjs.org and huggingface.co.
 - Optional: the `claude`, `kimi`, `grok`, `codex` or `agy` command-line tools, signed in, if you want agents to run on those. Without them, agents can run on DSH itself.
 - Optional: a microphone, for voice. See "Voice" below.
@@ -68,12 +68,15 @@ It is built to run on an ordinary computer. The page is plain HTML and CSS with 
 
 ## Install
 
-If you have never started DSH, start it once and close it again. Then:
+If you have never started DSH, start it once and close it again: run `dsh web` (in DSH 0.3, plain `dsh` asks for a profile), or open the DSH desktop app and quit it. Then:
 
-    git clone https://github.com/Colnb83/The-Collective.git ~/the-collective
-    ~/the-collective/add-to-web.sh
+    curl -fsSL https://raw.githubusercontent.com/Colnb83/The-Collective/main/install.sh | bash
 
-Restart DSH. **The Collective** is now in the sidebar.
+It downloads The Collective to `~/the-collective` and adds it to each DSH you have: the browser version (`dsh web`) and the desktop app. Quit the desktop app before you run it. Then start DSH again (`dsh web`, or open the app). **The Collective** is now in the sidebar.
+
+Want an AI agent to do it for you? Give it [INSTALL-FOR-AI.md](INSTALL-FOR-AI.md).
+
+The same, step by step: `git clone https://github.com/Colnb83/The-Collective.git ~/the-collective`, then `~/the-collective/add-to-web.sh` (for the desktop app: `COLLECTIVE_PROFILE=desktop ~/the-collective/add-to-web.sh`).
 
 To see what the installer would do without changing anything, run `~/the-collective/add-to-web.sh --check`. It prints **This would change one file and make one link. Nothing has been changed.**, then the file it would change, the link it would make and where the backup would go, and finally says to run it again without `--check` to go ahead. It writes nothing, makes no backup or link, and downloads nothing. A normal install prints the same plan first and does not ask you to answer anything. If the `node` found on your path is older than version 22, the installer prints a note saying so and carries on rather than stopping. Removal with `--remove` works exactly as before.
 
@@ -81,7 +84,7 @@ The script adds the add-on to your normal DSH profile (`~/.dsh/profiles/web`) an
 
     ~/the-collective/add-to-web.sh --remove
 
-To update later: `cd ~/the-collective && git pull`, then restart DSH. If the Collective page is open while you update, a notice says **The Collective has been updated** and asks you to copy anything you are typing before you restart DSH. **Reload** reloads the page; **Not now** puts the notice away for that update only, so the next update appears again, and nothing reloads by itself. Your agents and tasks are kept. The notice cannot stop DSH closing its panel when you restart, and the version that first brings the notice cannot warn about its own installation, so that first time you may still have to open the page again from the sidebar.
+To update later: run the install command again (or `cd ~/the-collective && git pull`), then restart DSH. If the Collective page is open while you update, a notice says **The Collective has been updated** and asks you to copy anything you are typing before you restart DSH. **Reload** reloads the page; **Not now** puts the notice away for that update only, so the next update appears again, and nothing reloads by itself. Your agents and tasks are kept. The notice cannot stop DSH closing its panel when you restart, and the version that first brings the notice cannot warn about its own installation, so that first time you may still have to open the page again from the sidebar.
 
 ## Finding your way around
 
