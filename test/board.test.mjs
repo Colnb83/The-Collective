@@ -951,6 +951,18 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
   ok('an owner-chosen lower limit holds in DeepSeek peak hours only')
 }
 
+{ // ---- a task held because its agent was paused carries on once the agent is unpaused by any route
+  const { crew, board } = make({ seconds: 0.02 })
+  crew.setTeam(crew.team.map(member => member.name === 'W1' ? { ...member, paused: true } : member))
+  const task = board.create({ title: 'held', assignee: 'W1', by: 'you' })
+  assert.match(task.waiting ?? '', /is paused/)
+  crew.setTeam(crew.team.map(member => member.name === 'W1' ? { ...member, paused: undefined } : member))
+  board.wakeUnpaused()
+  assert.ok(task.runs.length >= 1, 'it started once its agent was unpaused')
+  await quiet(crew); board.stop()
+  ok('a task held by a pause carries on by itself when the agent is unpaused, by any route')
+}
+
 { // ---- a copy never written on its task (made just before a restart) is saved and removed when the disk is nearly full
   const { repo, git } = newRepo()
   const { crew, board } = make({ script: WRITES })
