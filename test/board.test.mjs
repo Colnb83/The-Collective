@@ -166,6 +166,18 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
   assert.match(again.thread.at(-1).text, /cut off when DSH restarted/)
   assert.equal(again.queued, true, 'and it is queued to carry on by itself, with nobody needing to comment')
   ok('a task whose run was cut off by a restart says so, and carries on by itself')
+  {
+    // a normal shutdown stops the runs (status stopped, not lost): their tasks carry on too
+    const one = make({ seconds: 30 })
+    const job = one.board.create({ title: 'long', assignee: 'W1', by: 'you' })
+    one.crew.close(); await quiet(one.crew); one.board.stop()
+    const crew2 = new Crew({ stateDir: one.dir }), board2 = new Board(crew2)
+    const back = board2.get(job.id)
+    assert.match(back.waiting ?? '', /carries on by itself/)
+    assert.equal(back.queued, true)
+    board2.stop(); crew2.stopAll()
+    ok('runs stopped by a normal shutdown carry on by themselves at the next start')
+  }
   first.crew.stopAll(); await quiet(first.crew); board.stop()
 }
 
