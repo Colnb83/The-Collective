@@ -308,6 +308,12 @@ await scenario('the Queen starts empty, off, hive-wide, and outside every team a
   if (typeof first.off === 'string') assert.match(first.off, /choose|tool|model|off/i)
   assert.deepEqual(first.chat, []); assert.deepEqual(first.morning, [])
   await h.runners()
+  { // the owner chooses what the Queen may do without asking, like any agent's access; it is saved, whatever her model
+    assert.equal((await h.good('PUT', 'queen/settings', { as: 'page', body: { access: 'full' } })).queen.settings.access, 'full', 'the Queen keeps the access the owner chose')
+    assert.equal((await h.good('PUT', 'queen/settings', { as: 'page', body: { access: '' } })).queen.settings.access, 'default', 'her tool\'s own default is kept as a choice, not offered again')
+    await assert.rejects(h.good('PUT', 'queen/settings', { as: 'page', body: { access: 'root' } }))
+    ok('the owner chooses the Queen\'s access on her settings')
+  }
   const saved = await h.settings(true, 'questions')
   assert.equal(saved.setupRequired, false)
   assert.equal(saved.settings.cli, 'queen-double'); assert.equal(saved.settings.model, 'owner-picked-model')

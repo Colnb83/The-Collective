@@ -354,6 +354,8 @@ The first Queen is a chat helper for the whole hive: she can see what is happeni
 
 Her tool and model start empty, and the away switch starts off. You decide which tool and model she uses and what prices to record; no tool, model or price is assumed.
 
+You also choose **what she may do without asking**, the same three levels as any agent: her tool's own default, routine work, or full access. **Full access** is recommended for the Queen, so she can run your collectives from her chat the way you would; the page shows it selected until you save a choice. It applies whichever tool or model she runs on.
+
 ### She comes first
 
 On a fresh hive, you must choose an actually available tool and model for the Queen before you can use any other page action or start a collective. Neither is chosen or assumed for you.
