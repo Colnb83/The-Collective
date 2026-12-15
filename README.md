@@ -213,6 +213,13 @@ Every task has a **What now?** strip directly under its title, in both simple an
 
 The **Needs you** number counts only work that is yours to act on. A stuck piece of work that its boss is already handling no longer adds to the number or appears in the main **Stuck** list; it sits under **Being handled by their boss** instead, still one press from opening. It still counts as needing you when its parent task is closed, or when its boss is paused, missing or unable to run. Home, the Inbox and notifications all use this same rule.
 
+**Running cheaper, learned from a real audit.** A collective's agents re-read their whole conversation on every turn, so three things keep the bill down, each one a setting on the collective:
+- **A long conversation starts fresh.** After 10 runs, or 40 million tokens read, on one task, an agent's next run starts a fresh conversation. Its brief carries the task's whole thread, so nothing is lost (`freshAfterRuns`; 0 turns it off).
+- **A boss is woken once for several hand-ins.** While its other parts are still working, hand-ins are gathered for up to 10 minutes (`gatherMinutes`; 0 turns it off). A stuck part, or the last part finishing, wakes it at once.
+- **Fewer agents in DeepSeek's double-price hours**, if you choose (`peakMaxRunning`): 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday. Off unless you set it.
+
+Claude reports the cost of its whole conversation so far on every run. Each run is now charged only what it added, and runs saved before this are corrected when they load.
+
 A stuck or finished task that waits on something you cannot do yet (a machine test, say) can be **set aside until you are ready**. It leaves the inbox and the count and goes into a folded list at the bottom. Nothing wakes it while it is there: not an agent's comment, not a part finishing, not a routine. **Bring back** returns it to the inbox without starting anything, and a comment from you brings it back and wakes its agent.
 
 Work that is ready to check now shows as a card: the task, the agent, and **Tester says:** followed by the agent's latest words, cut to a few lines; **Show all of it** opens the rest on the task. **Accept** marks it done, **Send back…** opens a one-line box for what is wrong (the agent is woken with what you write), and **Open** shows the whole task. A stuck task gets the same kind of card, with the reason it stopped and a box to reply. Home shows the same cards. Accepting is one task at a time; nothing is accepted for you.

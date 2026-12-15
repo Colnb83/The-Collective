@@ -3,7 +3,7 @@
 // Run with: node test/crew.test.mjs
 import './tidy.mjs'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Crew, keepImportant, readLine } from '../lib/crew.js'
@@ -173,6 +173,38 @@ console.log('ok   a run that is not on the team cannot propose one')
   const { events } = readLine('claude', '{"type":"result","result":"boom","is_error":true}')
   assert.ok(events.some(event => event.kind === 'error'), 'a failed turn is shown as an error')
   console.log('ok   a structured CLI result keeps its answer, session and cost, and a failed turn is an error')
+}
+
+// ---- Claude reports its whole conversation's cost so far: a resumed run is charged only what it added,
+// and runs saved with running totals are repaired when they load (a month had been counted as $36,207)
+{
+  const stateDir = mkdtempSync(join(tmpdir(), 'crew-cost-'))
+  const c = new Crew({ stateDir })
+  const total = join(stateDir, 'total')
+  c.addRunner({ id: 'probe-claude', bin: 'sh', stream: 'ndjson', parse: 'claude', argv: ['-c',
+    `t=$(cat "${total}"); echo '{"type":"system","subtype":"init","session_id":"s-9"}'; echo "{\\"type\\":\\"result\\",\\"result\\":\\"done\\",\\"session_id\\":\\"s-9\\",\\"total_cost_usd\\":$t,\\"is_error\\":false}"`,
+    '{prompt}', '{resume}'] })
+  try {
+    writeFileSync(total, '1.5')
+    const first = c.start({ cli: 'probe-claude', prompt: 'TASK' }, { kind: 'session', id: 's' })
+    await c.wait([first.id], { timeoutMs: 10000 })
+    writeFileSync(total, '2.25')
+    const second = c.start({ cli: 'probe-claude', prompt: 'MORE', resume: 's-9' }, { kind: 'session', id: 's' })
+    await c.wait([second.id], { timeoutMs: 10000 })
+    assert.equal(first.costUsd, 1.5, 'a new conversation is charged its whole cost')
+    assert.equal(second.costUsd, 0.75, 'a resumed run is charged only what it added')
+    c.saveNow()
+  } finally { c.close() }
+  const saved = JSON.parse(readFileSync(join(stateDir, 'workers.json'), 'utf8'))
+  for (const worker of saved) delete worker.costTotal
+  saved.find(worker => worker.costUsd === 0.75).costUsd = 2.25 // as an older version saved it: the running total
+  writeFileSync(join(stateDir, 'workers.json'), JSON.stringify(saved))
+  const again = new Crew({ stateDir })
+  try {
+    const costs = again.list().filter(worker => worker.costUsd).map(worker => worker.costUsd).sort()
+    assert.deepEqual(costs, [0.75, 1.5], 'runs saved with running totals count only what each added')
+  } finally { again.close() }
+  console.log('ok   a Claude conversation is counted once: each run is charged what it added, old totals repaired on load')
 }
 
 // ---- a child that ignores SIGTERM is still killed when the run ends (Runner-Audit U5, P05)

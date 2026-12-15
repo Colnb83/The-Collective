@@ -214,6 +214,7 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
 
 { // ---- a boss is not stopped for receiving the work it handed out, and a huge thread is cut to size
   const { crew, board } = make({ seconds: 0.02 })
+  board.setSettings({ gatherMinutes: 0, freshAfterRuns: 0 }) // this counts every run the boss makes
   const top = board.create({ title: 'top', assignee: 'Boss', by: 'you' })
   await quiet(crew)
   for (let index = 0; index < 5; index++) board.create({ title: `part ${index}`, assignee: index % 2 ? 'W1' : 'W2', by: 'Boss', parent: top.id })
@@ -864,6 +865,62 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
   assert.ok(task.thread.some(entry => /disk is nearly full/.test(entry.text ?? '')), 'the task says why its copy went')
   board.stop()
   ok('when the copies\' disk is under 10% free, a cancelled copy goes after half an hour, its work kept on its branch')
+}
+
+{ // ---- a conversation re-read on every turn starts fresh once it has grown long: ten runs, or forty million tokens
+  const { board } = make({ script: WRITES })
+  const task = { runs: ['a', 'b', 'c'] }
+  const fake = { a: { member: 'Lead', sessionId: 's1', usage: { input: 1e6, cached: 20e6 } }, b: { member: 'Lead', sessionId: 's1', usage: { input: 1e6, cached: 10e6 } }, c: { member: 'Other', sessionId: 's1', usage: { input: 0, cached: 90e6 } } }
+  const get = board.crew.get.bind(board.crew); board.crew.get = id => fake[id] ?? get(id)
+  assert.equal(board.conversationTooLong(task, 'Lead', 's1'), false, 'two runs and 32 million tokens: resume')
+  fake.b.usage.cached = 20e6
+  assert.equal(board.conversationTooLong(task, 'Lead', 's1'), true, 'over forty million tokens read: start fresh')
+  fake.b.usage.cached = 1
+  task.runs = Array.from({ length: 10 }, (_, i) => { fake['r' + i] = { member: 'Lead', sessionId: 's2', usage: { input: 1, cached: 1 } }; return 'r' + i })
+  assert.equal(board.conversationTooLong(task, 'Lead', 's2'), true, 'ten runs on one conversation: start fresh')
+  assert.equal(board.conversationTooLong(task, 'Lead', 's1'), false, 'another conversation is not counted')
+  board.crew.get = get; board.stop()
+  ok('a long conversation is started fresh rather than re-read: ten runs, or forty million tokens')
+}
+
+{ // ---- a boss is woken once for hand-ins that arrive while its other parts still work, not once for each
+  const { board } = make({ script: WRITES })
+  let woken = 0
+  const realWake = board.wake.bind(board); board.wake = () => { woken++ }
+  const parent = { id: 'P', runs: ['last'] }, one = { id: 'A', status: 'in_review' }, two = { id: 'B', status: 'in_review' }, still = { id: 'C', status: 'in_progress' }
+  board.children = () => [one, two, still]
+  board.busy = task => task === still
+  const get = board.crew.get.bind(board.crew)
+  board.crew.get = id => id === 'last' ? { status: 'done', endedAt: new Date(Date.now() - 60000).toISOString() } : get(id)
+  board.settings.gatherMinutes = 10
+  board.wakeGathered(parent, one); board.wakeGathered(parent, two)
+  assert.equal(woken, 0, 'two hand-ins while another part works, a minute after its last run: the boss is not woken yet')
+  assert.equal(board.gathering.size, 1, 'one gathered wake waits for both')
+  board.wakeGathered(parent, { id: 'D', status: 'blocked' })
+  assert.equal(woken, 1, 'a stuck part wakes the boss at once')
+  assert.equal(board.gathering.size, 0, 'and the gathered wake is folded into it')
+  board.busy = () => false
+  board.wakeGathered(parent, one)
+  assert.equal(woken, 2, 'the last part finishing wakes it at once')
+  board.settings.gatherMinutes = 0; board.busy = task => task === still
+  board.wakeGathered(parent, two)
+  assert.equal(woken, 3, 'with gathering turned off every hand-in wakes it')
+  board.wake = realWake; board.crew.get = get; board.stop()
+  ok('a boss is woken once for hand-ins gathered over a few minutes; a stuck or last part wakes it at once')
+}
+
+{ // ---- in DeepSeek's double-price hours an owner-chosen lower limit applies; off unless chosen
+  const { crew, board } = make({ script: WRITES })
+  board.setSettings({ maxRunning: 12 })
+  const peak = new Date('2026-12-15T02:30:00Z'), offPeak = new Date('2026-12-15T12:00:00Z'), weekend = new Date('2026-12-19T02:30:00Z')
+  assert.equal(board.peakLimit(peak), true); assert.equal(crew.maxRunning, 12, 'with nothing chosen, peak hours change nothing')
+  board.setSettings({ peakMaxRunning: 6 })
+  board.peakLimit(peak); assert.equal(crew.maxRunning, 6, 'in peak hours the lower limit holds')
+  board.peakLimit(offPeak); assert.equal(crew.maxRunning, 12, 'off-peak the normal limit comes back')
+  board.peakLimit(weekend); assert.equal(crew.maxRunning, 12, 'weekends are off-peak')
+  board.setSettings({ peakMaxRunning: '' }); board.peakLimit(peak); assert.equal(crew.maxRunning, 12, 'and it can be turned off')
+  board.stop()
+  ok('an owner-chosen lower limit holds in DeepSeek peak hours only')
 }
 
 { // ---- a copy never written on its task (made just before a restart) is saved and removed when the disk is nearly full
