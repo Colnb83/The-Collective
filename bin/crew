@@ -64,6 +64,10 @@ else if (verb === 'run' || verb === 'sh') {
   }
   const started = await call('start', 'POST', request)
   if (noWait) console.log(started.id); else await wait(started.id)
+} else if (verb === 'bring') {
+  const id = rest[0] || fail('which task? crew bring T-n')
+  const got = await call(`tasks/${id}/bring`, 'POST', { into: currentTask })
+  console.log(`${id}'s saved work is in your copy as the branch ${got.branch} (${got.head.slice(0, 10)}). Merge or read it there.`)
 } else if (verb === 'merge') {
   const id = rest[0] || fail('which subtask? crew merge T-n')
   await call(`tasks/${id}/merge`, 'POST', {})
