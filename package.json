@@ -12,6 +12,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
+    "collective": "bin/collective",
     "crew": "bin/crew"
   },
   "files": [

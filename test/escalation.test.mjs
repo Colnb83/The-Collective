@@ -833,7 +833,7 @@ const startGate = async ({ stateDir, maxRunning = 12 } = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'escalation-real-outcome-'))
   const gate = await startGate({ stateDir: join(dir, 'state') })
   try {
-    const crewBin = fileURLToPath(new URL('../bin/crew', import.meta.url))
+    const crewBin = fileURLToPath(new URL('../bin/collective', import.meta.url))
     const outcomeScript = join(dir, 'say-cannot.mjs')
     writeFileSync(outcomeScript, `
 import { execFileSync } from 'node:child_process'
