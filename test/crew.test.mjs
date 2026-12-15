@@ -3,7 +3,7 @@
 // Run with: node test/crew.test.mjs
 import './tidy.mjs'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Crew, keepImportant, readLine } from '../lib/crew.js'
@@ -357,4 +357,33 @@ console.log('\ncrew wiring ok')
   assert.ok(!done.events.some(event => event.kind === 'error'))
   const bad = readLine('grok', '{"type":"result","subtype":"error","is_error":true,"result":"","session_id":"g-1"}')
   assert.ok(bad.events.some(event => event.kind === 'error'), 'grok: a failed run is shown as an error')
+}
+
+{ // ---- the owner's access choice for an agent reaches its tool in the tool's own words, and nothing else does
+  const accessDir = mkdtempSync(join(tmpdir(), 'crew-access-'))
+  const c = new Crew({ stateDir: accessDir })
+  const write = 'printf "%s\\n" "$@" > started.args'
+  c.addRunner({ id: 'echoer', bin: 'sh', argv: ['-c', write, 'echoer', '{prompt}', '{extra}'], access: { routine: ['--routine-mode'], full: ['--everything'] } })
+  c.addRunner({ id: 'plainer', bin: 'sh', argv: ['-c', write, 'plainer', '{prompt}', '{extra}'] })
+  c.setTeam([{ name: 'Default', cli: 'echoer' }, { name: 'Routine', cli: 'echoer', access: 'routine' }, { name: 'Full', cli: 'echoer', access: 'full', extraArgs: ['--own'] },
+    { name: 'Odd', cli: 'echoer', access: 'root' }, { name: 'NoLevels', cli: 'plainer', access: 'full' }])
+  assert.equal(c.member('Odd').access, undefined, 'an unknown level is not kept')
+  assert.equal(c.member('Routine').access, 'routine')
+  const names = ['Default', 'Routine', 'Full', 'NoLevels']
+  const seen = {}
+  for (const name of names) {
+    rmSync(join(accessDir, 'started.args'), { force: true })
+    c.start({ as: name, prompt: 'hi', cwd: accessDir }, { kind: 'session', id: 's' })
+    for (const end = Date.now() + 8000; Date.now() < end && !existsSync(join(accessDir, 'started.args')); ) await new Promise(resolve => setTimeout(resolve, 50))
+    await new Promise(resolve => setTimeout(resolve, 100))
+    seen[name] = readFileSync(join(accessDir, 'started.args'), 'utf8')
+  }
+  assert.ok(!/--routine-mode|--everything/.test(seen.Default), 'the default adds nothing')
+  assert.ok(seen.Routine.includes('--routine-mode') && !seen.Routine.includes('--everything'))
+  assert.ok(seen.Full.includes('--everything') && seen.Full.includes('--own'), 'full access, and the agent\'s own flags still come too')
+  assert.ok(!/--routine-mode|--everything/.test(seen.NoLevels), 'a tool without that level gets nothing added')
+  assert.deepEqual(c.runnerList().find(runner => runner.id === 'echoer').access, ['routine', 'full'], 'the page is told which levels each tool has')
+  assert.deepEqual(c.runnerList().find(runner => runner.id === 'claude').access, ['routine', 'full'])
+  c.stopAll?.()
+  console.log('ok   an agent\'s access level reaches its tool in the tool\'s own words; the default and tools without it add nothing')
 }

@@ -178,6 +178,7 @@ These use the full view (press **Show more** at the bottom left if you only see 
 | Reports to | You, or another agent. This is what builds the hierarchy: an agent can hand work to the agents that report to it. |
 | Runs on | `claude`, `kimi`, `grok`, `codex` (OpenAI Codex), `agy` (Google Antigravity: Gemini models, and Claude models on Google's allowance), `cursor-agent`, `hermes`, or `dsh` (DSH itself, on any of its models). A session can add another command-line tool with the `runner_add` tool. **If you leave this at "nothing", tasks will not start the agent by themselves.** |
 | Model | For `dsh`: pick from the list of models your DSH knows, or leave it on your DSH default. For the others: the model name that tool expects, or empty for its default. |
+| What it may do without asking | The agent's access, chosen once by you and saved on the agent: **the tool's own default**, **routine work** (edits files and runs builds and tests in its own copy; the tool still refuses what it judges risky) or **full access** (everything, without asking). Only the levels a tool has are offered: Claude, Kimi and agy have them; tools that always run without asking say so instead. The team list shows each agent's choice. |
 | Extra flags | Extra options for the command-line tool, for example permission flags. |
 | Standing instructions | How this agent should always work. Added to every task it gets. |
 | Rules from your corrections | When you correct an agent on a task it can suggest a rule for itself. It shows here for you to **Adopt** or **Turn down**; adopted rules are added to every run. Untick the box to stop an agent suggesting rules. |
@@ -608,7 +609,7 @@ Inside an agent's run these shell commands are available. Agents are told about 
     crew ask "question for the owner"                      # shows in your Inbox
     crew run kimi "one-off helper task"                    # a helper under this run
 
-For Claude agents the add-on allows the `crew` command by default; add your own permission flags under "Extra flags" if the agent needs more.
+For Claude agents the add-on allows the `crew` command by default. Without more, a Claude agent in the hive cannot edit files or run builds, because its tool would ask first and nobody is there to answer: choose **Routine work** or **Full access** under "What it may do without asking".
 
 ## Safety rails
 
