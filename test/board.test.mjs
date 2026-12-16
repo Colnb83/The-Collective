@@ -1001,6 +1001,45 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
   ok('a cancelled task\'s copy is removed after a week, but its work is kept on its branch in the project')
 }
 
+{ // ---- a done task's copy goes once its work is in, even when it came in another way than the board's merge
+  const { repo, git } = newRepo()
+  const { crew, board } = make({ script: WRITES })
+  const project = board.saveProject({ name: 'p', cwd: repo, isolate: true })
+  const task = board.create({ title: 't', assignee: 'Boss', by: 'you', project: project.id })
+  await until(() => task.status === 'in_review', 'the work to be handed in'); await quiet(crew)
+  const { dir, branch } = task.copy
+  execFileSync('git', ['-C', dir, 'add', '-A']); execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'work']) // agents commit their work
+  git('fetch', '-q', dir, 'HEAD:refs/heads/brought') // as an agent's `collective bring`: the work is in, the board never merged it
+  board.update(task.id, { by: 'you', status: 'done' })
+  board.collectedAt = 0; board.collect()
+  assert.equal(existsSync(dir), false, 'the copy is removed: everything in it is already in the project')
+  assert.match(git('show', `${branch}:Boss.txt`), /\d/, 'and its branch is kept there too')
+  board.stop()
+  ok('a done task\'s copy is removed once its work is in, however it got there')
+}
+
+{ // ---- a done task whose work was never merged keeps its copy for a while, then it is saved on its branch and removed
+  const { repo, git } = newRepo()
+  const { crew, board } = make({ script: WRITES })
+  const project = board.saveProject({ name: 'p', cwd: repo, isolate: true })
+  const task = board.create({ title: 't', assignee: 'Boss', by: 'you', project: project.id })
+  await until(() => task.status === 'in_review', 'the work to be handed in'); await quiet(crew)
+  board.update(task.id, { by: 'you', status: 'done' })
+  const { dir, branch } = task.copy
+  board.collectedAt = 0; board.collect()
+  assert.ok(existsSync(dir), 'unmerged work is kept at first: its boss may merge it yet')
+  task.updatedAt = new Date(Date.now() - 2 * 86400000).toISOString()
+  board.spaceOf = () => ({ free: 500, total: 1000 })
+  board.collectedAt = 0; board.collect()
+  assert.ok(existsSync(dir), 'with room on the disk it is kept for a week')
+  board.spaceOf = () => ({ free: 50, total: 1000 })
+  board.collectedAt = 0; board.collect()
+  assert.equal(existsSync(dir), false, 'on a nearly full disk it goes after a day')
+  assert.match(git('show', `${branch}:Boss.txt`), /\d/, 'its work is kept on its branch in the project')
+  board.stop()
+  ok('a done task\'s unmerged copy is saved on its branch and removed after a day on a nearly full disk, a week otherwise')
+}
+
 { // ---- a copy is not taken away while its agent is still working in it
   const { repo } = newRepo()
   const { crew, board } = make({ seconds: 1 })
