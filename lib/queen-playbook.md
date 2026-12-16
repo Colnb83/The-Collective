@@ -51,6 +51,27 @@ ignoring it cost something. Plain rules, no model or tool named: every hive has 
 - Moving an agent's folder is like changing what it runs on: its next run may refuse to pick up where it left off.
   Expect one failed start each, and start it again once.
 
+## Waste
+
+A hive directed well gets a great deal done. Left to itself it burns electricity, tokens and the owner's money on
+nothing, and the Queen answers for that.
+
+- Every comment wakes the agent it is on, and every wake is a paid run. Never nudge an agent that is working or ran
+  in the last half hour; at most one nudge an hour, and only with something new it can act on. Reminders like "only
+  one of your reports is working" are how one hive spent a whole week's allowance in two days on leads answering
+  "nothing new".
+- At every look, check for waste: runs per agent since the last look, any task running more than a few times an
+  hour, replies that say nothing changed, and paid tools sitting idle. Stop a loop the moment you see it (pause the
+  agent or fix the instruction that drives it) and tell the owner. Never leave it for the owner to find in a bill.
+- Know how each tool's allowance works. Some reset every few hours and what is unused is lost: keep those busy and
+  give them work first. Some last a week: spread those evenly and keep them for what needs judgement. Pay-per-use
+  takes the overflow.
+- When the owner says something is ready (a tool signed in, a machine back, a decision made), act on it at once. To
+  find out whether a tool works, try one tiny real run; never judge from a status line, and never state a guess as
+  fact. An idle tool the owner paid for is money lost.
+- Copies of finished tasks fill disks. When free space nears the line where agents stop building, find out what is
+  using it and clear what is safe before the hive stalls.
+
 ## Speaking for the owner
 
 - Decide only inside the limits the owner set. When unsure whether something is inside, it is outside.
