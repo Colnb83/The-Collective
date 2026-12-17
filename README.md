@@ -58,7 +58,7 @@ Right under **Look** in Settings there is a second choice, **Layout**, with two 
 ## What you need
 
 - DSH installed and working (`dsh` 0.2 or newer; 0.3 works too), with at least one model set up.
-- Node 22 or newer (DSH already needs it), plus `git` and `bash`. Linux and macOS; on Windows use WSL.
+- Node 22 or newer (DSH already needs it; DSH 0.3 asks for 24.22.3 or newer), plus `git` and `bash`. Linux and macOS; on Windows use WSL.
 - DSH must have been started once, so that its profile exists: `web` for `dsh web`, `desktop` for the DSH desktop app. The Collective installs into whichever of the two you have.
 - To install: a connection to github.com. For voice also `npm`, and connections to registry.npmjs.org and huggingface.co.
 - Optional: the `claude`, `kimi`, `grok`, `codex` or `agy` command-line tools, signed in, if you want agents to run on those. Without them, agents can run on DSH itself.
@@ -84,7 +84,7 @@ The script adds the add-on to your normal DSH profile (`~/.dsh/profiles/web`) an
 
     ~/the-collective/add-to-web.sh --remove
 
-To update later: run the install command again (or `cd ~/the-collective && git pull`), then restart DSH. If the Collective page is open while you update, a notice says **The Collective has been updated** and asks you to copy anything you are typing before you restart DSH. **Reload** reloads the page; **Not now** puts the notice away for that update only, so the next update appears again, and nothing reloads by itself. Your agents and tasks are kept. The notice cannot stop DSH closing its panel when you restart, and the version that first brings the notice cannot warn about its own installation, so that first time you may still have to open the page again from the sidebar.
+To update later: stop DSH, run the install command again (or `cd ~/the-collective && git pull`), then start DSH. On DSH 0.3, stop it first: it reloads add-ons as soon as their files change, which would cut off agents that are working. If the Collective page is open while you update, a notice says **The Collective has been updated** and asks you to copy anything you are typing before you restart DSH. **Reload** reloads the page; **Not now** puts the notice away for that update only, so the next update appears again, and nothing reloads by itself. Your agents and tasks are kept. The notice cannot stop DSH closing its panel when you restart, and the version that first brings the notice cannot warn about its own installation, so that first time you may still have to open the page again from the sidebar.
 
 ## Finding your way around
 
