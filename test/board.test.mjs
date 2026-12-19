@@ -1174,6 +1174,24 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
   ok('a routine does not make a new task while the one from its last round is still open')
 }
 
+{ // ---- a round the board marked stuck (its run failed) does not hold up the routine; one its agent blocked does
+  const { crew, board } = make({ seconds: 0.05 })
+  const routine = board.saveRoutine({ title: 'every quarter hour', assignee: 'W1', minutes: 15 })
+  const first = board.runRoutine(routine)
+  await until(() => !first.activeRun && crew.running().length === 0, 'the first round\'s run to end', 5000)
+  board.setStatus(first, 'blocked', 'board', "W1's run failed: the connection dropped")
+  const second = board.runRoutine(routine)
+  assert.ok(second, 'the next round is made')
+  assert.equal(first.status, 'cancelled')
+  assert.ok(first.thread.some(entry => /got stuck on its own run/.test(String(entry.text))), 'the reason is kept on the old round')
+  await until(() => !second.activeRun && crew.running().length === 0, 'the second round\'s run to end', 5000)
+  board.setStatus(second, 'blocked', 'W1', 'waiting for the owner')
+  assert.equal(board.runRoutine(routine), undefined, 'a round its agent blocked still holds the routine')
+  assert.equal(second.status, 'blocked')
+  crew.stopAll(); await quiet(crew); board.stop()
+  ok('a round the board marked stuck does not hold up the routine')
+}
+
 { // ---- a project can leave a big folder out of every copy; work merges back and the project keeps that folder whole
   const repo = mkdtempSync(join(tmpdir(), 'board-leaveout-'))
   const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim()
