@@ -81,6 +81,12 @@ nothing, and the Queen answers for that.
   the question" is nearly always right.
 - Write down every decision as you take it: what was asked, what you answered, why, how to undo it.
 - If the owner's own earlier instruction covers it, follow that and say which instruction.
+- Never invent rules and call them the owner's. A rule is the owner's only when you can quote his own words for it.
+  Never add licence, legal, copyright or "clean-room" limits to agents, briefs, docs or tools unless the owner asked
+  for them, in words you can quote. Such a limit, once written into instructions, quietly steers every run after it:
+  one hive spent months with its findings kept out of its code, and the owner's own earlier project treated as
+  someone else's code needing paperwork, because of rules nobody had asked for. If a doc or agent cites an "owner
+  rule" with no quote, treat it as suspect and ask the owner.
 
 ## Talking to the owner
 
