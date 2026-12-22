@@ -3338,5 +3338,60 @@ await regression('a task left in COPY_MAKING when DSH restarts is re-queued on l
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
+await regression('marking a queued task blocked dequeues it, clears waiting text, and drain does not launch it', async () => {
+  const { crew, board } = make({ seconds: 1 })
+  try {
+    board.setSettings({ maxRunning: 1 })
+    crew.setTeam([{ name: 'Boss', cli: 'fake' }, { name: 'W1', cli: 'fake', reportsTo: 'Boss' }, { name: 'W2', cli: 'fake', reportsTo: 'Boss' }])
+    const busy = board.create({ title: 'occupies slot', assignee: 'W1', by: 'you' })
+    await until(() => working(crew, busy), 'first task running')
+    const queued = board.create({ title: 'queued part', assignee: 'W2', by: 'Boss' })
+    await until(() => queued.queued === true, 'second task queued')
+    assert.match(queued.waiting, /Waiting for a free place/)
+    board.update(queued.id, { by: 'Boss', status: 'blocked', note: 'put on hold' })
+    assert.equal(queued.status, 'blocked')
+    assert.equal(queued.queued, undefined, 'blocking a queued task removes it from the queue')
+    assert.equal(queued.waiting, undefined, 'blocking a queued task clears stale queue waiting text')
+    // Also verify drain ignores any pre-existing blocked+queued state on disk
+    queued.queued = true
+    queued.waiting = 'Waiting for a free place: 1 agents are already working. It starts by itself when one finishes.'
+    await until(() => !working(crew, busy), 'first task finishes and frees the slot')
+    board.drain()
+    await pause(150)
+    assert.equal(queued.runs.length, 0, 'drain must never launch a blocked task')
+    assert.equal(queued.queued, undefined, 'drain clears stale queued flag on blocked task')
+    assert.equal(queued.waiting, undefined, 'drain clears stale waiting text on blocked task')
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('a blocked task whose run was lost on restart is not re-queued or launched on load', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-blocked-restart-'))
+  try {
+    const crew1 = new Crew({ stateDir: dir }), board1 = new Board(crew1)
+    crew1.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', 'sleep 5', '{prompt}'] })
+    crew1.setTeam([{ name: 'W1', cli: 'fake' }])
+    const task = board1.create({ title: 'was blocked', assignee: 'W1', by: 'you' })
+    await until(() => working(crew1, task), 'task running')
+    // Simulate a blocked task whose run was still recorded as active/lost on crash
+    task.status = 'blocked'
+    board1.saveNow()
+    board1.stop(); crew1.stopAll(); await quiet(crew1)
+    const workersFile = join(dir, 'workers.json')
+    const savedWorkers = JSON.parse(readFileSync(workersFile, 'utf8'))
+    for (const run of savedWorkers.runs ?? savedWorkers) if (run.taskId === task.id) run.status = 'lost'
+    writeFileSync(workersFile, JSON.stringify(savedWorkers))
+
+    const crew2 = new Crew({ stateDir: dir }), board2 = new Board(crew2)
+    crew2.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', 'echo should-not-run', '{prompt}'] })
+    const loaded = board2.get(task.id)
+    assert.equal(loaded.status, 'blocked')
+    assert.equal(loaded.queued, undefined, 'blocked task with lost run is not re-queued on load')
+    board2.drain()
+    await pause(150)
+    assert.equal(loaded.runs.length, 1, 'blocked task does not start a new run after restart')
+    board2.stop(); crew2.stopAll(); await quiet(crew2)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
 console.log(`\n${passed} checks passed${failures.length ? `, ${failures.length} failed: ${failures.join('; ')}` : ''}`)
 process.exit(failures.length ? 1 : 0)
