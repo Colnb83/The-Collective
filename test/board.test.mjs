@@ -3312,5 +3312,31 @@ await regression('marking another agent\'s running task blocked stops its active
   } finally { board.stop(); crew.stopAll(); await quiet(crew) }
 })
 
+await regression('a task left in COPY_MAKING when DSH restarts is re-queued on load and resumes automatically', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-copy-restart-'))
+  try {
+    const crew1 = new Crew({ stateDir: dir }), board1 = new Board(crew1)
+    crew1.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', 'echo done', '{prompt}'] })
+    crew1.setTeam([{ name: 'W1', cli: 'fake' }])
+    const task = board1.create({ title: 'mid-copy', assignee: 'W1', by: 'you' })
+    await until(() => task.runs.length === 1 && !working(crew1, task), 'initial run ends')
+    // Simulate a task interrupted mid-background-copy before restart
+    task.status = 'todo'
+    task.waiting = 'Its own copy of the project is being made. The project is large, so this can take a minute or two. It starts by itself when the copy is ready.'
+    delete task.queued
+    board1.saveNow()
+    board1.stop(); crew1.stopAll(); await quiet(crew1)
+
+    const crew2 = new Crew({ stateDir: dir }), board2 = new Board(crew2)
+    crew2.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', 'echo resumed', '{prompt}'] })
+    const loaded = board2.get(task.id)
+    assert.equal(loaded.queued, true, 'interrupted COPY_MAKING task is re-queued on load')
+    assert.equal(loaded.waiting, undefined, 'stale COPY_MAKING waiting text is cleared')
+    board2.drain()
+    await until(() => loaded.runs.length === 2 && !working(crew2, loaded), 're-queued task runs after restart')
+    board2.stop(); crew2.stopAll(); await quiet(crew2)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
 console.log(`\n${passed} checks passed${failures.length ? `, ${failures.length} failed: ${failures.join('; ')}` : ''}`)
 process.exit(failures.length ? 1 : 0)
