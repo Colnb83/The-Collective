@@ -46,6 +46,9 @@ ignoring it cost something. Plain rules, no model or tool named: every hive has 
 - Watch disk, memory and swap for the whole computer, across every collective, and say early when one is trending
   the wrong way. Say what is using it and what could safely go; never clear anything that holds unmerged work.
 - One long, heavy job at a time across the whole hive. Two will slow both and may fail both.
+- Before restarting a task stopped for silence during a long build or test gate, check whether a detached child process is still writing logs or build output in that copy. Never launch a duplicate hour-long build on top of a live one.
+- Keep one shared trunk. When several leads work in parallel on separate copies, land work onto the single trunk often instead of letting side branches drift thousands of commits apart.
+- Do not nudge a lead that is blocked on a named input from the owner; list it once in the status report instead, and lend any idle builders from that stage to active trunk work.
 - Ration the computer, not just the number of agents: one large copy at a time, few builds at once, and a look at
   how big each build grew before allowing more. A slow computer for the owner is a fault of the hive.
 - Moving an agent's folder is like changing what it runs on: its next run may refuse to pick up where it left off.

@@ -3,7 +3,7 @@
 // Run with: node test/crew.test.mjs
 import './tidy.mjs'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Crew, dshAccessPatch, keepImportant, readLine } from '../lib/crew.js'
@@ -427,4 +427,31 @@ console.log('\ncrew wiring ok')
   assert.deepEqual(c.runnerList().find(runner => runner.id === 'kimi').access, [], 'Kimi has no levels: it refuses --yolo and --auto in prompt mode')
   c.stopAll?.()
   console.log('ok   an agent\'s access level reaches its tool in the tool\'s own words; the default and tools without it add nothing')
+}
+
+{ // ---- checkTimeouts does not stop a silent worker while its copy's target-mw build output is actively changing
+  const buildDir = mkdtempSync(join(tmpdir(), 'crew-build-quiet-'))
+  const stateDir = mkdtempSync(join(tmpdir(), 'crew-build-state-'))
+  const c = new Crew({ stateDir, quietMinutes: 1, maxRunMinutes: 60 })
+  c.addRunner({ id: 'sleeper', bin: 'sh', argv: ['-c', 'sleep 30', '{prompt}'] })
+  c.setTeam([{ name: 'Gate', cli: 'sleeper' }])
+  try {
+    const w = c.start({ as: 'Gate', prompt: 'build', cwd: buildDir }, { kind: 'session', id: 's' })
+    w.lastAt = new Date(Date.now() - 5 * 60_000).toISOString()
+    mkdirSync(join(buildDir, 'target-mw', 'gate-run'), { recursive: true })
+    writeFileSync(join(buildDir, 'target-mw', 'gate-run', 'product.log'), 'PASS G1 build\n')
+    c.checkTimeouts()
+    assert.equal(w.stopping, undefined, 'worker with fresh target-mw activity is not stopped for silence')
+
+    // Once build artifacts are gone (no active build), the same silence stops the worker
+    rmSync(join(buildDir, 'target-mw'), { recursive: true, force: true })
+    c.checkTimeouts()
+    assert.equal(w.stopping, true, 'silent worker with no recent build activity is stopped')
+    assert.match(w.stopWhy, /gave no sign of life/)
+  } finally {
+    c.stopAll?.()
+    rmSync(buildDir, { recursive: true, force: true })
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+  console.log('ok   checkTimeouts spares a silent run whose target-mw build tree is actively changing, and stops one without build activity')
 }

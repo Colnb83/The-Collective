@@ -872,7 +872,7 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
   ok('the owner sets a stuck task aside: nothing wakes it until the owner brings it back or speaks, and bringing it back starts nothing')
 }
 
-{ // ---- when the copies' disk is under 10% free, a cancelled copy goes after half an hour, its work kept on its branch
+{ // ---- when the copies' disk is under 20% free, a cancelled copy goes after half an hour, its work kept on its branch
   const { repo, git } = newRepo()
   const { crew, board } = make({ script: WRITES })
   const project = board.saveProject({ name: 'p', cwd: repo, isolate: true })
@@ -892,7 +892,7 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
   assert.match(git('show', `${task.copy.branch}:Boss.txt`), /\d/, 'its work is kept on its branch in the project')
   assert.ok(task.thread.some(entry => /disk is nearly full/.test(entry.text ?? '')), 'the task says why its copy went')
   board.stop()
-  ok('when the copies\' disk is under 10% free, a cancelled copy goes after half an hour, its work kept on its branch')
+  ok('when the copies\' disk is under 20% free, a cancelled copy goes after half an hour, its work kept on its branch')
 }
 
 { // ---- a conversation re-read on every turn starts fresh once it has grown long: ten runs, or forty million tokens
@@ -1172,6 +1172,36 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
   assert.equal(routine.skipped, undefined)
   crew.stopAll(); await quiet(crew); board.stop()
   ok('a routine does not make a new task while the one from its last round is still open')
+}
+
+{ // ---- T-9: a new routine is off unless enabled is explicitly true
+  const { crew, board } = make({ seconds: 0.05 })
+  const routine = board.saveRoutine({ title: 'off by default', assignee: 'W1', minutes: 60 })
+  assert.equal(routine.enabled, false, 'a new routine without enabled is switched off')
+  routine.nextAt = new Date(Date.now() - 1000).toISOString()
+  board.runDue()
+  assert.equal(board.list().length, 0, 'a due but switched-off routine creates no work')
+  board.saveRoutine({ id: routine.id, title: 'still off' })
+  assert.equal(routine.enabled, false, 'updating a routine without enabled does not switch it on')
+  board.runDue()
+  assert.equal(board.list().length, 0, 'it is still off after the update')
+  board.stop()
+  ok('a new routine without enabled is off, runDue makes nothing, and an update that omits enabled leaves it off')
+}
+
+{ // ---- T-9: an explicitly enabled routine still runs when due, and an update that omits enabled leaves it on
+  const { crew, board } = make({ seconds: 0.05 })
+  const routine = board.saveRoutine({ title: 'on when asked', assignee: 'W1', minutes: 60, enabled: true })
+  assert.equal(routine.enabled, true, 'explicit enabled true switches a new routine on')
+  board.saveRoutine({ id: routine.id, title: 'on renamed' })
+  assert.equal(routine.enabled, true, 'updating a routine without enabled does not switch it off')
+  routine.nextAt = new Date(Date.now() - 1000).toISOString()
+  board.runDue()
+  const made = board.list()
+  assert.equal(made.length, 1, 'a due enabled routine creates its task')
+  assert.equal(made[0].title, 'on renamed')
+  crew.stopAll(); await quiet(crew); board.stop()
+  ok('an explicitly enabled routine runs when due and an update that omits enabled leaves it on')
 }
 
 { // ---- a round the board marked stuck (its run failed) does not hold up the routine; one its agent blocked does
@@ -3170,6 +3200,103 @@ await regression('T-246 R5: resumeEverything unpauses only owner pauses, release
     assert.equal(attempts.every(task => task.emergency === undefined), true)
     assert.deepEqual(attempts.map(task => task.runs.length), attemptRuns, 'stopped attempts start no run')
   } finally { await made.done() }
+})
+
+await regression('T-4: a repeat non-person nudge does not wake an idle standing lead, while a first order, a new task reference and the owner still do', async () => {
+  const { crew, board } = make({ seconds: 0.05 })
+  try {
+    crew.setTeam([{ name: 'Chief', cli: 'fake' }, { name: 'Boss', cli: 'fake', reportsTo: 'Chief' }, { name: 'W1', cli: 'fake', reportsTo: 'Boss' }])
+    const top = board.create({ title: 'standing mission', assignee: 'Boss', by: 'you' })
+    const part = board.create({ title: 'part', assignee: 'W1', by: 'Boss', parent: top.id })
+    await until(() => part.status === 'in_review' && !working(crew, top) && top.runs.length >= 2, 'the standing lead to finish its first turns')
+    await quiet(crew)
+    assert.equal(top.status, 'in_progress')
+
+    const beforeFirst = top.runs.length
+    board.comment(top.id, { by: 'Chief', text: 'check your idle reports' })
+    await until(() => top.runs.length === beforeFirst + 1 && !working(crew, top), 'first chief nudge wakes the lead')
+    await quiet(crew)
+
+    const beforeRepeat = top.runs.length
+    const suppressed = board.comment(top.id, { by: 'Chief', text: 'check your idle reports again' })
+    await pause(150)
+    assert.equal(suppressed.suppressed, 'repeat-nudge', 'repeat non-person nudge is tagged suppressed')
+    assert.equal(top.runs.length, beforeRepeat, 'repeat non-person nudge does not wake the idle standing lead')
+
+    // A comment naming a new task id still wakes at once
+    board.comment(top.id, { by: 'Chief', text: 'please look at T-999 now' })
+    await until(() => top.runs.length === beforeRepeat + 1 && !working(crew, top), 'comment with unseen task id wakes lead')
+    await quiet(crew)
+
+    // The owner always wakes at once
+    const beforeOwner = top.runs.length
+    board.comment(top.id, { by: 'you', text: 'check in' })
+    await until(() => top.runs.length === beforeOwner + 1 && !working(crew, top), 'owner always wakes lead')
+  } finally { crew.stopAll(); await quiet(crew); board.stop() }
+})
+
+await regression('T-5: standing-lead hand-ins inside the gather window share one timer; blocked or unseen hand-ins wake at once', async () => {
+  const { crew, board } = make({ seconds: 0.05 })
+  try {
+    crew.setTeam([{ name: 'Chief', cli: 'fake' }, { name: 'Boss', cli: 'fake', reportsTo: 'Chief' }, { name: 'W1', cli: 'fake', reportsTo: 'Boss' }])
+    let woken = 0
+    board.wake = () => { woken++ }
+    const parent = { id: 'T-9', status: 'in_progress', assignee: 'Boss', runs: ['recent'], thread: [{ n: 1, at: new Date().toISOString(), by: 'Boss', kind: 'comment', text: 'RESULT: handed out T-100 and T-101 to my reports' }] }
+    const one = { id: 'T-100', status: 'in_review' }, two = { id: 'T-101', status: 'in_review' }
+    board.children = () => [one, two]
+    board.busy = () => false
+    const get = board.crew.get.bind(board.crew)
+    board.crew.get = id => id === 'recent' ? { status: 'done', endedAt: new Date(Date.now() - 2 * 60000).toISOString() } : get(id)
+    board.settings.gatherMinutes = 10
+
+    const realSetTimeout = globalThis.setTimeout
+    const timers = []
+    globalThis.setTimeout = (fn, ms) => { const timer = { fn, ms, unref() {} }; timers.push(timer); return timer }
+    try {
+      board.wakeGathered(parent, one)
+      board.wakeGathered(parent, two)
+      assert.equal(woken, 0, 'no run starts while the two ordinary hand-ins are inside the gather window')
+      assert.equal(timers.length, 1, 'only one timer is scheduled for both hand-ins')
+      timers[0].fn()
+      assert.equal(woken, 1, 'the timer produces one gathered wake')
+
+      board.wakeGathered(parent, one)
+      board.wakeGathered(parent, { id: 'T-102', status: 'blocked' })
+      assert.equal(woken, 2, 'a blocked hand-in wakes immediately')
+    } finally { globalThis.setTimeout = realSetTimeout }
+    board.crew.get = get
+  } finally { board.gathering?.clear(); board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('T-16: a lead waiting only on its unanswered question to the owner is not woken again until the owner or new input arrives', async () => {
+  const { crew, board } = make({ seconds: 0.05 })
+  try {
+    const task = board.create({ title: 'ask owner', assignee: 'W1', by: 'you' })
+    await until(() => task.runs.length === 1 && !working(crew, task), 'first run ends')
+    board.ask({ by: 'W1', taskId: task.id, text: 'Which option should I pick?' })
+    assert.equal(board.waitingOnQuestion(task), true, 'task is waiting on its unanswered question')
+    const runs = task.runs.length
+    board.wake(task)
+    await pause(150)
+    assert.equal(task.runs.length, runs, 'non-owner wake does not restart a task waiting only on its question')
+    board.comment(task.id, { by: 'you', text: 'Pick option 1' })
+    await until(() => task.runs.length === runs + 1 && !working(crew, task), 'owner reply wakes the task')
+  } finally { crew.stopAll(); await quiet(crew); board.stop() }
+})
+
+await regression('lowering maxRunning updates queued tasks waiting text instead of leaving the stale limit', async () => {
+  const { crew, board } = make({ seconds: 2 })
+  try {
+    board.setSettings({ maxRunning: 2 })
+    crew.setTeam([{ name: 'W1', cli: 'fake' }, { name: 'W2', cli: 'fake' }, { name: 'W3', cli: 'fake' }])
+    board.create({ title: 'a', assignee: 'W1', by: 'you' })
+    board.create({ title: 'b', assignee: 'W2', by: 'you' })
+    const queued = board.create({ title: 'c', assignee: 'W3', by: 'you' })
+    await until(() => queued.queued === true, 'third task to queue')
+    assert.match(queued.waiting, /2 agents are already working/)
+    board.setSettings({ maxRunning: 1 })
+    assert.match(queued.waiting, /1 agents are already working/, 'queued waiting text refreshes to the new limit')
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
 })
 
 console.log(`\n${passed} checks passed${failures.length ? `, ${failures.length} failed: ${failures.join('; ')}` : ''}`)
