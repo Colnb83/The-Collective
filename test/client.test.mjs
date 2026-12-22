@@ -4526,4 +4526,11 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
   check('T-289 failure keeps the proposal and shows the existing plain error without navigating', cards(failedTree).length === 1 && Boolean(buttonBy(failedTree, 'Move on the next run')) && all(failedTree).some(node => node.type === 'p' && node.props.className === 'crew-error' && text(node) === 'The move could not be saved. Try again.') && failed.gone.length === 0 && gets().length === 0, text(failedTree))
 }
 
+{
+  // Team map: boss-held (withBoss) or owner set-aside blocked tasks show amber "on hold: waiting" instead of red "stuck: needs a look"
+  const src = readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
+  check('Team map styles define amber hold outline, core and text', src.includes(".crew-live .agent[data-s='hold'] .disc { stroke: var(--warn);") && src.includes(".crew-live .agent[data-s='hold'] .core { fill: var(--warn); }") && src.includes(".crew-live .agent[data-s='hold'] text.sub { fill: var(--warn); }"))
+  check('Team map classifies boss-held and set-aside blocked tasks as hold, keeping stuck for owner-facing blocks only', src.includes("!task.withBoss && !task.setAside") && src.includes("(task.withBoss || task.setAside)") && src.includes("holdNames.has(agent.name) ? 'hold'") && src.includes("stateOf(agent) === 'hold' ? 'on hold: waiting'"))
+}
+
 if (!process.exitCode) console.log(`${passed} checks passed`)
