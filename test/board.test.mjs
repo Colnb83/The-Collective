@@ -3299,5 +3299,18 @@ await regression('lowering maxRunning updates queued tasks waiting text instead 
   } finally { board.stop(); crew.stopAll(); await quiet(crew) }
 })
 
+await regression('marking another agent\'s running task blocked stops its active worker so it frees the slot', async () => {
+  const { crew, board } = make({ seconds: 10 })
+  try {
+    crew.setTeam([{ name: 'Boss', cli: 'fake' }, { name: 'W1', cli: 'fake', reportsTo: 'Boss' }])
+    const top = board.create({ title: 'top', assignee: 'Boss', by: 'you' })
+    const part = board.create({ title: 'slow part', assignee: 'W1', by: 'Boss', parent: top.id })
+    await until(() => working(crew, part), 'part to start running')
+    board.update(part.id, { by: 'Boss', status: 'blocked', note: 'paused to free a slot' })
+    await until(() => !working(crew, part), 'blocked part worker to stop and free its slot')
+    assert.equal(part.status, 'blocked')
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
 console.log(`\n${passed} checks passed${failures.length ? `, ${failures.length} failed: ${failures.join('; ')}` : ''}`)
 process.exit(failures.length ? 1 : 0)
