@@ -455,3 +455,23 @@ console.log('\ncrew wiring ok')
   }
   console.log('ok   checkTimeouts spares a silent run whose target-mw build tree is actively changing, and stops one without build activity')
 }
+
+{ // ---- Models-page prices apply to ordinary runs when the agent has no explicit per-agent price
+  const stateDir = mkdtempSync(join(tmpdir(), 'crew-model-price-'))
+  const c = new Crew({ stateDir })
+  c.pricesOf = (cli, model) => cli === 'metered' && model === 'fast' ? { priceIn: 0.30, priceCached: 0.006, priceOut: 1.20 } : undefined
+  const jsonLine = JSON.stringify({ type: 'result', result: 'ok', usage: { inputTokens: 1_000_000, cacheReadTokens: 1_000_000, outputTokens: 500_000 } })
+  c.addRunner({ id: 'metered', bin: 'sh', stream: 'ndjson', parse: 'grok', argv: ['-c', `printf '%s\\n' '${jsonLine}'`, '{prompt}'] })
+  c.setTeam([{ name: 'Meter', cli: 'metered', model: 'fast' }])
+  try {
+    const w = c.start({ as: 'Meter', prompt: 'hi', cwd: stateDir }, { kind: 'session', id: 's' })
+    for (const end = Date.now() + 8000; Date.now() < end && w.status === 'running'; ) await new Promise(resolve => setTimeout(resolve, 25))
+    assert.equal(w.status, 'done')
+    // 1M * 0.30 + 1M * 0.006 + 0.5M * 1.20 = 0.906
+    assert.ok(Math.abs((w.costUsd ?? 0) - 0.906) < 1e-6, `expected Models-page cost 0.906, got ${w.costUsd}`)
+  } finally {
+    c.stopAll?.()
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+  console.log('ok   Models-page prices price ordinary runs automatically when the agent has no per-agent price')
+}
