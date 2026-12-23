@@ -104,7 +104,7 @@ for (const name of ['Boss', 'W1', 'W2']) {
     ok('a private task cannot be read directly or used as the parent of injected work') }
   { // ---- F6/F7: ancestors, neighbours, helpers, and the number of agents at work
     const handed = await good('POST', 'tasks', { as: pass.Boss, body: { title: 'a part under the top', assignee: 'W2' } })
-    await until(() => readFileSync(join(dir, 'W2.ticket'), 'utf8').trim() !== pass.W2, 'the W2 part to start')
+    await until(() => { const v = readFileSync(join(dir, 'W2.ticket'), 'utf8').trim(); return v && v !== pass.W2 }, 'the W2 part to start')
     const passW2new = readFileSync(join(dir, 'W2.ticket'), 'utf8').trim()
     const list = (await good('GET', 'tasks', { as: passW2new })).tasks
     assert.ok(list.some(task => task.id === bossTask.id), 'an agent sees the task its own task is a part of') // F7 above
@@ -112,7 +112,7 @@ for (const name of ['Boss', 'W1', 'W2']) {
     const detail = await good('GET', `tasks/${bossTask.id}`, { as: passW2new })
     assert.ok(detail.subtasks.some(part => part.id === handed.id), 'the agent sees the part it is on')
     assert.ok(!detail.subtasks.some(part => part.id === neighbour.id), 'the agent does not see a neighbour it has no say over') // P09 / F7 subtasks
-    await until(() => readFileSync(join(dir, 'W1.ticket'), 'utf8').trim() !== pass.W1, 'the W1 part to start')
+    await until(() => { const v = readFileSync(join(dir, 'W1.ticket'), 'utf8').trim(); return v && v !== pass.W1 }, 'the W1 part to start')
     const passW1new = readFileSync(join(dir, 'W1.ticket'), 'utf8').trim()
     await good('POST', 'start', { as: passW1new, body: { command: `echo "$CREW_TICKET" > "${dir}/w1helper.ticket"; sleep 20`, name: 'w1-scratch' } })
     await until(() => existsSync(join(dir, 'w1helper.ticket')) && readFileSync(join(dir, 'w1helper.ticket'), 'utf8').trim(), 'the W1 helper to start')
@@ -188,6 +188,32 @@ for (const name of ['Boss', 'W1', 'W2']) {
   assert.equal((await ask('GET', 'state', { address: '192.168.1.9' })).status, 403)
   assert.equal((await ask('GET', 'state', { host: 'localhost:3080' })).status, 200)
   ok('without a DSH sign-in, only this computer may ask, and only by its own name')
+  { // who DSH lets in is DSH's to say: admit on DSH 0.3, requestRejection before it
+    const plainGet = ctx.get, away = { address: '192.168.1.9', host: 'box.example:3080' }
+    let connection
+    ctx.get = name => name === 'connection' ? connection : undefined
+    try {
+      let asked
+      connection = { admit(request) { assert.equal(this, connection); asked = request; return { rejection: 401 } }, requestRejection: () => assert.fail('admit comes first') }
+      const refused = await ask('GET', 'state', { as: 'page' })
+      assert.equal(refused.status, 401); assert.match(refused.value.error, /Open DSH in this browser first/)
+      assert.equal(asked.method, 'GET'); assert.equal(asked.url, '/crew/api/state')
+      assert.equal(asked.headers.host, '127.0.0.1:3080'); assert.equal(asked.socket.remoteAddress, '127.0.0.1')
+      ok('DSH 0.3: a browser that admit turns away is refused, even on this computer')
+      connection = { admit: () => ({ peer: {} }), requestRejection: () => 403 }
+      assert.equal((await ask('GET', 'state', { as: 'page', ...away })).status, 200)
+      ok('DSH 0.3: a browser that admit lets in is let in from another computer, whatever requestRejection would say')
+      connection = { requestRejection: ({ headers }) => headers.host === away.host ? undefined : 403 }
+      assert.equal((await ask('GET', 'state', { as: 'page', ...away })).status, 200)
+      assert.equal((await ask('GET', 'state', { as: 'page' })).status, 403)
+      ok('older DSH: without admit, requestRejection decides')
+      connection = {}
+      assert.equal((await ask('GET', 'state', { as: 'page' })).status, 200)
+      assert.equal((await ask('GET', 'state', { as: 'page', address: away.address })).status, 403)
+      assert.equal((await ask('GET', 'state', { as: 'page', host: away.host })).status, 403)
+      ok('with neither admit nor requestRejection, only this computer may ask')
+    } finally { ctx.get = plainGet }
+  }
   const stale = await ask('POST', 'tasks?c=gone', { as: 'page', body: { title: 'lost?' } })
   assert.equal(stale.status, 404); assert.match(stale.value.error, /no longer exists/)
   assert.equal((await good('GET', 'state?c=gone')).company, 'main')

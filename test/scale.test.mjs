@@ -85,6 +85,74 @@ const save = (dir, file, value) => writeFileSync(join(dir, file), JSON.stringify
   ok('2,500 runs: spend and run counts equal a full recount after a cost, a helper, a rename, a removed run and a new month')
 }
 
+{ // ---- summaries: only the changed task's is built again, and every one equals a summary built afresh
+  const dir = mkdtempSync(join(tmpdir(), 'scale-summaries-'))
+  save(dir, 'team.json', [{ name: 'W1', cli: 'fake' }, { name: 'W2', cli: 'fake' }, { name: 'Boss', cli: 'codex' }])
+  save(dir, 'workers.json', [runOf('w1', { member: 'W1' })])
+  save(dir, 'board.json', { tasks: Array.from({ length: 6700 }, (_, i) => taskOf(i + 1, i < 20 ? undefined : `T-${Math.floor(i / 5)}`, { status: i % 3 ? 'done' : 'in_progress' })), counter: 6700 })
+  const crew = new Crew({ stateDir: dir }), board = new Board(crew), T = id => board.get(id)
+  let built = []
+  const build = board.buildSummary
+  board.buildSummary = task => { built.push(task.id); return build.call(board, task) }
+  let before = board.list().map(task => board.summary(task))
+  assert.equal(built.length, 6700)
+  // looks at every task again: exactly the ids in `expected` were built, all others are the very same object
+  const only = (what, expected, change) => {
+    change(); built = []
+    const after = board.list().map(task => board.summary(task))
+    assert.deepEqual(built, expected, `${what}: only these are built again`)
+    after.forEach((view, i) => { if (expected.includes(view.id)) assert.notEqual(view, before[i], what); else assert.equal(view, before[i], `${what}: ${view.id} is reused`) })
+    for (const id of new Set([...expected, 'T-1', 'T-6700'])) assert.deepEqual(board.summary(T(id)), build.call(board, T(id)), `${what}: ${id} is right`)
+    before = after
+  }
+  only('nothing', [], () => {})
+  only('a save', [], () => { board.save(); board.saveNow() })
+  only('a title', ['T-3000'], () => board.update('T-3000', { title: 'renamed', by: 'you' }))
+  assert.equal(before[2999].title, 'renamed')
+  only('a comment', ['T-3001'], () => board.note(T('T-3001'), 'W1', 'comment', 'hello'))
+  assert.equal(before[3000].comments, 1)
+  only('waiting', ['T-3002'], () => { T('T-3002').waiting = 'for a place' })
+  assert.equal(before[3001].waiting, 'for a place')
+  only('no longer waiting', ['T-3002'], () => { delete T('T-3002').waiting })
+  only('a run named on the task, not going', ['T-3004'], () => { T('T-3004').activeRun = 'w1' })
+  assert.equal(before[3003].running, undefined)
+  only('the run going, the task untouched', ['T-3004'], () => { crew.get('w1').status = 'running' })
+  assert.equal(before[3003].running, 'w1')
+  only('the run over, the task untouched', ['T-3004'], () => { crew.get('w1').status = 'done' })
+  assert.equal(before[3003].running, undefined)
+  // each field written straight to the task, with no save and no new updatedAt
+  const step = model => ({ cli: 'fake', model })
+  const proposal = { id: 'E-1', fromStep: step('a'), toStep: step('b'), reason: 'sent back twice', kind: 'send-back', automatic: false }
+  for (const [what, change] of Object.entries({
+    status: task => { task.status = 'todo' }, assignee: task => { task.assignee = 'W2' }, goal: task => { task.goal = 'G-1' }, project: task => { task.project = 'P-1' }, hard: task => { task.hard = true },
+    updatedAt: task => { task.updatedAt = '2026-02-02T00:00:00.000Z' }, copy: task => { task.copy = { branch: 'b1' } }, branch: task => { task.copy.branch = 'b2' }, merged: task => { task.copy.merged = true },
+    proposal: task => { task.escalationProposal = proposal }, 'proposal step': task => { proposal.toStep.model = 'c' }, 'no proposal': task => { delete task.escalationProposal },
+    'stopped by the owner': task => { task.stoppedByOwner = true }, 'set aside': task => { task.setAside = { at } }, 'taken up again': task => { delete task.setAside },
+    blocked: task => { task.status = 'blocked' }, 'its last words': task => { task.thread.push({ n: 1, at, by: 'W2', kind: 'comment', text: 'stuck' }) }, 'other words': task => { task.thread[0].text = 'still stuck' },
+    'why it moved': task => { task.thread.push({ n: 2, at, by: 'W2', kind: 'status', text: 'in progress → blocked: no key' }) }, 'a failed run': task => { task.runs.push('w1'); task.failed = { run: 'w1', why: 'disk', words: 'full' } },
+    'why it failed': task => { task.failed.words = 'very full' }, 'a later run': task => { task.runs.push('w9') }, parent: task => { task.parent = undefined; board.tasks.reindex() },
+  })) only(what, ['T-6699'], () => change(T('T-6699')))
+  // what a summary takes from elsewhere: the task above and its agent, the group, the ladder
+  only('a part handed in', ['T-6690'], () => { T('T-6690').status = 'in_review' })
+  const above = T(T('T-6690').parent)
+  only('its boss can check it', [above.id, 'T-6690'], () => { above.status = 'todo'; above.assignee = 'Boss' })
+  assert.equal(before[6689].ownersToCheck, undefined)
+  only('its boss is paused', ['T-6690'], () => { crew.member('Boss').paused = true })
+  assert.equal(before[6689].ownersToCheck, true)
+  only('a group', ['T-6601', 'T-6602'], () => { T('T-6601').group = { attempts: ['T-6602'] }; Object.assign(T('T-6602'), { attemptOf: 'T-6601', parent: undefined }); board.tasks.reindex() })
+  assert.equal(before[6600].group.state, 'none_finished'); assert.ok(before[6601].acceptWhy)
+  only('an attempt waiting for a place', ['T-6601'], () => { T('T-6602').queued = true })
+  assert.equal(before[6600].group.state, 'running')
+  only('a settled group', ['T-6601', 'T-6602'], () => { T('T-6601').group.closed = 'dropped' })
+  assert.ok(before[6601].settledWhy)
+  board.settings.escalation = { override: [step('small'), step('big')], cap: null }
+  const all = board.list().map(task => board.summary(task))
+  assert.equal(all[6698].on, 'fake · big', 'a new ladder shows on a hard task')
+  board.list().forEach((task, i) => assert.deepEqual(all[i], build.call(board, task), task.id))
+  board.stop(); crew.close(); rmSync(dir, { recursive: true, force: true })
+  ok('6,700 tasks: a change, or a run starting or stopping, builds one summary again and hands out the others as they were')
+}
+
 { // ---- GET state when nothing has changed
   const dir = mkdtempSync(join(tmpdir(), 'scale-state-'))
   save(dir, 'team.json', [{ name: 'W1' }, { name: 'W2' }])

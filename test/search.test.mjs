@@ -61,4 +61,64 @@ check('a quote has no markdown marks or table lines in it', () => {
   assert.equal(snippet('| A | **bold** |\n|---|---|\n`code` # title', ['bold']), 'A bold code title')
 })
 check('snippet leaves short text alone', () => { assert.equal(snippet('short text', ['text']), 'short text') })
+// The same search written out plainly, keeping nothing: every text split and counted again each time.
+const fullScan = ({ tasks, goals }, query, limit) => {
+  const pieces = []
+  for (const task of tasks) {
+    pieces.push({ id: task.id, where: 'the task itself', text: `${task.title}\n${task.title}\n${task.description}` })
+    for (const entry of task.thread) if (['comment', 'ask', 'answer'].includes(entry.kind) && entry.text.trim()) pieces.push({ id: task.id, where: `${entry.by} ${{ comment: 'wrote', ask: 'asked', answer: 'answered' }[entry.kind]}`, text: entry.text })
+  }
+  for (const goal of goals) pieces.push({ id: goal.id, where: 'the goal itself', text: `${goal.title}\n${goal.title}\n${goal.description}` })
+  const wanted = [...new Set(words(query))], lists = pieces.map(piece => words(piece.text))
+  const average = lists.reduce((sum, list) => sum + list.length, 0) / lists.length
+  const holding = wanted.map(word => lists.filter(list => list.includes(word)).length)
+  const best = new Map()
+  pieces.map((piece, i) => {
+    let score = 0, matched = 0
+    wanted.forEach((word, w) => {
+      const times = lists[i].filter(other => other === word).length
+      if (!times) return
+      matched++
+      score += Math.log(1 + (pieces.length - holding[w] + 0.5) / (holding[w] + 0.5)) * (times * 2.4) / (times + 1.4 * (1 - 0.6 + 0.6 * lists[i].length / average))
+    })
+    return { ...piece, matched, score: score * (0.5 + 0.5 * matched / wanted.length) }
+  }).filter(piece => piece.matched).sort((a, b) => b.score - a.score)
+    .forEach(hit => { if (best.has(hit.id)) best.get(hit.id).more++; else best.set(hit.id, { ...hit, more: 0 }) })
+  const total = hit => hit.score + Math.min(hit.more, 4) * 0.15
+  return [...best.values()].sort((a, b) => total(b) - total(a)).slice(0, limit).map(({ id, where, score, more }) => ({ id, where, score: Number(score.toFixed(3)), more }))
+}
+check('6,700 tasks: a second search splits no text again, finds a changed text, and always equals a full scan', () => {
+  const some = 'parser cache board worker worker search ranking merge file errors policies café t-12 retry'.split(' ')
+  const say = (n, length) => Array.from({ length }, (_, i) => some[(n * 7 + i * i + (n >> 4)) % some.length]).join(' ')
+  const at = '2026-12-01T10:00:00Z'
+  const big = {
+    tasks: Array.from({ length: 6700 }, (_, i) => ({ id: `T-${i + 1}`, title: `task ${say(i, 2)}`, description: say(i + 3, i % 9), status: 'done', createdAt: at,
+      thread: Array.from({ length: i % 4 }, (_, k) => ({ kind: ['comment', 'ask', 'status', 'answer'][(i + k) % 4], by: 'W1', at, text: say(i * 3 + k, 5 + i % 11) })) })),
+    goals: Array.from({ length: 20 }, (_, i) => ({ id: `G-${i + 1}`, title: say(i, 3), description: '', status: 'active', createdAt: at })),
+  }
+  const real = String.prototype.normalize
+  let split = 0
+  const search = (query, limit) => {
+    split = 0
+    String.prototype.normalize = function (...args) { if (String(this) !== query.toLowerCase()) split++; return real.apply(this, args) }
+    try { return searchBoard(big, query, limit) } finally { String.prototype.normalize = real }
+  }
+  const same = (query, what) => { const hits = search(query, 50); assert.deepEqual(hits.map(({ id, where, score, more }) => ({ id, where, score, more })), fullScan(big, query, 50), `${what}: ${query}`); return hits }
+  same('parser cache', 'first'); assert.ok(split > 6700, 'the first search reads everything')
+  for (const query of ['parser cache', 'worker', 'worker worker policy', 'cafe errors retry nowhere', 'task']) { assert.equal(same(query, 'kept').length, 50); assert.equal(split, 0, 'no text was split again') }
+  const hits = search('worker', 50); assert.ok(hits.some((hit, i) => hit.score === hits[i + 1]?.score && hit.more === hits[i + 1].more), 'ties are among them')
+
+  assert.deepEqual(same('zeppelin', 'before'), [])
+  big.tasks[4000].description = 'a zeppelin with a parser'
+  assert.deepEqual(same('zeppelin', 'a changed description').map(hit => hit.id), ['T-4001']); assert.equal(split, 1, 'only the changed text')
+  same('parser cache', 'a changed description')
+  big.tasks[4000].thread.push({ kind: 'comment', by: 'W1', at, text: 'Zeppelin, zeppelin zeppelins.' })
+  assert.deepEqual(same('zeppelin', 'a new comment').map(hit => [hit.id, hit.where, hit.more]), [['T-4001', 'W1 wrote', 1]]); assert.equal(split, 1)
+  big.tasks[4000].thread.at(-1).text = 'gone'; big.tasks[4000].description = ''
+  assert.deepEqual(same('zeppelin', 'taken out again'), []); assert.equal(split, 2)
+  big.goals[3].title = 'Zeppelin'
+  assert.deepEqual(same('zeppelin', 'a changed goal').map(hit => hit.id), ['G-4']); assert.equal(split, 1)
+  big.tasks.splice(10, 5)
+  same('parser cache', 'tasks removed'); assert.equal(split, 0)
+})
 console.log(`${checks} checks passed`)

@@ -503,6 +503,93 @@ console.log('\ncrew wiring ok')
   console.log('ok   large log files read only the tail and worker.task stays compact')
 }
 
+{ // ---- a worker gets what its tool needs of the server's environment, and none of its other secrets
+  const dir = mkdtempSync(join(tmpdir(), 'crew-env-')), bin = join(dir, 'bin'), home = join(dir, 'dsh-home')
+  mkdirSync(bin); mkdirSync(join(home, 'profiles', 'web'), { recursive: true })
+  writeFileSync(join(bin, 'env-tool'), `#!${process.execPath}\nconsole.log(JSON.stringify(process.env))\n`, { mode: 0o755 })
+  writeFileSync(join(home, 'profiles', 'web', 'cordis.patch.yml'), '- id: llm-pi-ai\n  config:\n    providers:\n      # apiKeyEnv: CHECK_OLD_KEY\n      mine:\n        apiKeyEnv: "CHECK_PROVIDER_KEY"\n')
+  const kept = { DSH_HOME: home, LC_CHECK: 'lc', XDG_CHECK: 'xdg', TZ: 'UTC', https_proxy: 'http://proxy', NO_PROXY: 'localhost', SSH_AUTH_SOCK: '/ssh', ANTHROPIC_API_KEY: 'a', KIMI_API_KEY: 'k', OPENAI_API_KEY: 'o', XAI_API_KEY: 'x', GEMINI_API_KEY: 'g', DEEPSEEK_API_KEY: 'd' }
+  const dropped = { AWS_SECRET_ACCESS_KEY: 's', DATABASE_URL: 's', SESSION_COOKIE: 's', GITHUB_TOKEN: 's', CHECK_OLD_KEY: 's', CHECK_PROVIDER_KEY: 'p', CREW_SCRATCH: 's', CHECK_BOTH: 'server' }
+  const set = { ...kept, ...dropped, PATH: `${bin}:${process.env.PATH}` }, before = Object.fromEntries(Object.keys(set).map(name => [name, process.env[name]]))
+  Object.assign(process.env, set)
+  const c = new Crew({ stateDir: join(dir, 'state') })
+  try {
+    c.url = 'http://board'
+    c.addRunner({ id: 'env-tool', bin: 'env-tool', argv: ['{prompt}'], env: { RUNNER_TOKEN: 'runner', TZ: 'Europe/London', CHECK_BOTH: 'runner' } })
+    const seen = async request => {
+      const worker = c.start({ prompt: 'hello', cwd: dir, ...request }, { kind: 'session', id: 's' }), ticket = [...c.tickets].find(([, id]) => id === worker.id)[0]
+      await c.wait([worker.id], { timeoutMs: 20000 })
+      return { worker, ticket, env: worker.result ? JSON.parse(worker.result.split('\n')[0]) : undefined }
+    }
+    const { env, worker, ticket } = await seen({ cli: 'env-tool', env: { REQUEST_TOKEN: 'request', CHECK_BOTH: 'request' } })
+    for (const [name, value] of Object.entries(kept)) if (name !== 'TZ') assert.equal(env[name], value, `${name} is passed on`)
+    assert.equal(env.HOME, process.env.HOME)
+    for (const name of Object.keys(dropped)) if (name !== 'CHECK_BOTH') assert.equal(env[name], undefined, `${name} stays behind`)
+    assert.equal(env.RUNNER_TOKEN, 'runner'); assert.equal(env.TZ, 'Europe/London', 'the runner\'s own setting wins over the server\'s')
+    assert.equal(env.REQUEST_TOKEN, 'request'); assert.equal(env.CHECK_BOTH, 'request', 'and the request\'s over the runner\'s')
+    assert.equal(env.CREW_URL, 'http://board'); assert.equal(env.CREW_WORKER_ID, worker.id); assert.equal(env.CREW_TICKET, ticket)
+    assert.equal(env.PATH, `${fileURLToPath(new URL('../bin', import.meta.url))}:${process.env.PATH}`)
+    // DSH's settings may keep a provider's key under any name: a DSH run gets the ones named there, and only those
+    assert.equal(env.CHECK_PROVIDER_KEY, undefined, 'a run that is not DSH does not get it')
+    writeFileSync(join(bin, 'dsh'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(join(dir, 'saw'))}, JSON.stringify(process.env))\n`, { mode: 0o755 })
+    await seen({ cli: 'dsh' })
+    const own = JSON.parse(readFileSync(join(dir, 'saw'), 'utf8'))
+    assert.equal(own.CHECK_PROVIDER_KEY, 'p'); assert.equal(own.CHECK_OLD_KEY, undefined); assert.equal(own.DATABASE_URL, undefined)
+  } finally {
+    c.close()
+    for (const [name, value] of Object.entries(before)) if (value === undefined) delete process.env[name]; else process.env[name] = value
+    rmSync(dir, { recursive: true, force: true })
+  }
+  console.log('ok   a worker gets the listed variables, its runner\'s and its request\'s, and no other secret of the server')
+}
+
+{ // ---- a data record too long to read fails the run; it is never taken for something the agent said
+  const dir = mkdtempSync(join(tmpdir(), 'crew-long-'))
+  const c = new Crew({ stateDir: dir })
+  const said = text => JSON.stringify({ role: 'assistant', content: text }), size = said('').length
+  const run = async script => {
+    writeFileSync(join(dir, 'tool.mjs'), `const said = text => JSON.stringify({ role: 'assistant', content: text })\n${script}`)
+    const worker = c.start({ cli: 'talker', prompt: 'hello', cwd: dir }, { kind: 'session', id: 's' })
+    await c.wait([worker.id], { timeoutMs: 30000 })
+    return { worker, events: c.eventsOf(worker.id) }
+  }
+  try {
+    c.addRunner({ id: 'talker', bin: process.execPath, argv: [join(dir, 'tool.mjs'), '{prompt}'], stream: 'ndjson', parse: 'kimi' })
+    for (const [how, end, length] of [['just over', '\\n', 8_000_001], ['far over', '\\n', 20_000_000], ['with no line end', '', 9_000_000]]) {
+      const { worker, events } = await run(`process.stdout.write(said('working on it') + '\\n' + said('x'.repeat(${length - size})) + '${end}')`)
+      assert.equal(worker.status, 'failed', how); assert.equal(worker.exitCode, 0)
+      assert.deepEqual(events.filter(event => event.kind === 'say').map(event => event.text), ['working on it'], how)
+      assert.equal(events.filter(event => event.kind === 'error' && event.text.includes(`too long to read (${length.toLocaleString('en')} characters`)).length, 1, how)
+      assert.match(worker.result, /too long to read/, 'an earlier message is not passed off as the result')
+    }
+    const after = await run(`process.stdout.write(said('x'.repeat(9_000_000)) + '\\n' + said('the end') + '\\n')`)
+    assert.equal(after.worker.status, 'failed'); assert.equal(after.worker.result, 'the end', 'what comes after it is still read')
+    const fits = await run(`process.stdout.write(said('x'.repeat(${8_000_000 - size})) + '\\n')`)
+    assert.equal(fits.worker.status, 'done', 'a line of exactly the most is read as before')
+    assert.ok(fits.events.some(event => event.kind === 'say')); assert.ok(!fits.events.some(event => event.kind === 'error'))
+    const loud = await run(`process.stderr.write('e'.repeat(9_000_000) + '\\n'); process.stdout.write(said('fine') + '\\n')`)
+    assert.equal(loud.worker.status, 'done', 'a long line on the error channel fails nothing'); assert.equal(loud.worker.result, 'fine')
+  } finally { c.close(); rmSync(dir, { recursive: true, force: true }) }
+  console.log('ok   a data record over 8,000,000 characters fails the run and says why, and is never shown as speech')
+}
+
+{ // ---- the built-in runner is found only when its program is on the PATH
+  const bin = mkdtempSync(join(tmpdir(), 'crew-path-')), at = new URL('../lib/crew.js', import.meta.url).href
+  // each look is a program of its own: what was found is remembered for a minute, and this one's PATH stays as it is
+  const found = () => {
+    const look = spawnSync(process.execPath, ['--input-type=module', '-e', `import { Crew } from ${JSON.stringify(at)}
+      const crew = new Crew({ stateDir: ${JSON.stringify(join(bin, 'state'))} })
+      process.stdout.write(crew.runnerList().find(runner => runner.id === 'dsh').found === true ? 'yes' : 'no'); crew.close()`], { env: { ...process.env, PATH: bin }, encoding: 'utf8', timeout: 20000 })
+    assert.equal(look.status, 0, look.stderr)
+    return look.stdout // a plain word: console.log would colour a boolean under FORCE_COLOR
+  }
+  assert.equal(found(), 'no', 'no dsh on the PATH')
+  writeFileSync(join(bin, 'dsh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  assert.equal(found(), 'yes', 'a dsh on the PATH')
+  rmSync(bin, { recursive: true, force: true })
+  console.log('ok   DSH itself is reported as found only when dsh is on the PATH')
+}
+
 const root = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, ''), installer = join(root, 'add-to-web.sh')
 { // ---- DSH's home folder: one rule for the add-on and for the installer, and the same one DSH has
   const before = { DSH_HOME: process.env.DSH_HOME, HOME: process.env.HOME }, user = mkdtempSync(join(tmpdir(), 'crew-user-'))

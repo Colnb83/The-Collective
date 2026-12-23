@@ -4665,4 +4665,74 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
   } finally { globalThis.fetch = realFetch; globalThis.setTimeout = realTimer; globalThis.document = documentBefore }
 }
 
+// ==== T-13: finished tasks are drawn a page at a time, and a folder picked at the Queen's desk is turned down. ====
+{
+  let page, active, effects = []
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const { hooks } = active, at = active.at++; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const { hooks } = active, at = active.at++; return hooks[at] ??= { current: start } },
+    useEffect: fn => { effects.push(fn) }, useMemo: make => make() })) } }
+  new Function(readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
+    .replace('OrgTab, TasksTab, LiveTab, screenName', 'OrgTab, TasksTab, QueenConversation, desk, LiveTab, screenName'))()
+  page.setPrefs({ mode: 'full' })
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; return Component(props) } }
+
+  const many = (count, status, from) => Array.from({ length: count }, (_, at) => ({ id: `T-${from + at}`, title: `Job ${from + at}`, status, assignee: 'Hand', updatedAt: new Date(Date.UTC(2026, 11, 7) - (from + at) * 60000).toISOString(), createdAt: '2026-12-01T10:00:00.000Z', comments: 0 }))
+  const open = ['in_review', 'blocked', 'in_progress', 'todo'].flatMap((status, at) => many(status === 'todo' ? 250 : 5, status, 1 + at * 1000))
+  const tasks = [...open, ...many(390, 'done', 5000), ...many(60, 'cancelled', 6000)]
+  const props = { state: { company: 'main', companies: [{ id: 'main', name: 'Main' }], agents: [], team: [], tasks, workers: [], approvals: [], sessions: [], goals: [], projects: [], routines: [], runners: [], statuses: [], dsh: { models: [] }, now: '2026-12-07T15:00:00.000Z' }, nav: {}, go: () => {} }
+  const render = mount(page.TasksTab), draw = () => render(props)
+  const rows = tree => all(tree).filter(node => node.type?.name === 'TaskRow').map(node => node.props.task)
+  const drawn = (tree, ...statuses) => rows(tree).filter(task => statuses.includes(task.status)).length
+  const more = tree => all(tree).find(node => node.type === 'button' && text(node) === 'Show more')
+  const counts = tree => all(tree).filter(node => node.props.className === 'crew-count').map(text).join()
+  const allOpen = tree => { const ids = new Set(rows(tree).map(task => task.id)); return open.every(task => ids.has(task.id)) }
+  const showFinished = checked => { all(draw()).find(node => node.type === 'input' && node.props.type === 'checkbox').props.onChange({ target: { checked } }); return draw() }
+
+  let tree = draw()
+  check('T-13 finished tasks stay hidden at first, with nothing to show more of', rows(tree).length === open.length && allOpen(tree) && !more(tree), String(rows(tree).length))
+  tree = showFinished(true)
+  check('T-13 Show finished draws only the first 200 finished tasks', drawn(tree, 'done') === 200 && drawn(tree, 'cancelled') === 0 && Boolean(more(tree)), `${drawn(tree, 'done')} ${drawn(tree, 'cancelled')}`)
+  check('T-13 the latest finished tasks come first', rows(tree).some(task => task.id === 'T-5199') && !rows(tree).some(task => task.id === 'T-5200'))
+  check('T-13 every open task is drawn, however many are finished', allOpen(tree) && drawn(tree, 'todo') === 250, String(drawn(tree, 'todo')))
+  check('T-13 the counts are the real totals', counts(tree) === '5,5,5,250,390,60', counts(tree))
+  more(tree).props.onClick(); tree = draw()
+  check('T-13 Show more draws the next 200, done and cancelled together', drawn(tree, 'done') === 390 && drawn(tree, 'cancelled') === 10 && allOpen(tree) && Boolean(more(tree)), `${drawn(tree, 'done')} ${drawn(tree, 'cancelled')}`)
+  more(tree).props.onClick(); tree = draw()
+  check('T-13 with every finished task drawn the button is gone', rows(tree).length === tasks.length && !more(tree), String(rows(tree).length))
+  showFinished(false); tree = showFinished(true)
+  check('T-13 Show finished starts from the first 200 again', drawn(tree, 'done', 'cancelled') === 200, String(drawn(tree, 'done', 'cancelled')))
+
+  // search asks the server and shows all it answers, a finished task past the first 200 among them
+  const realFetch = globalThis.fetch, realTimer = globalThis.setTimeout, documentBefore = globalThis.document
+  let went
+  globalThis.document = { hidden: false, baseURI: 'http://box/' }
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ hits: many(250, 'done', 5140).map(task => ({ ...task, kind: 'task', where: 'title', snippet: task.title })) }) })
+  globalThis.setTimeout = fn => { fn(); return 0 }
+  try {
+    props.go = to => { went = to }
+    all(tree).find(node => node.props['aria-label'] === 'Search past work').props.onChange({ target: { value: 'Job' } })
+    effects = []; draw(); for (const effect of effects) effect()
+    await new Promise(resolve => setImmediate(resolve))
+    tree = draw()
+    const hits = all(tree).filter(node => node.props.className === 'crew-node crew-hit')
+    check('T-13 search shows every hit, with no Show more', hits.length === 250 && !more(tree), String(hits.length))
+    hits.find(node => text(node).includes('T-5389'))?.props.onClick()
+    check('T-13 a finished task past the first 200 opens from search', went?.tab === 'tasks' && went.task === 'T-5389', JSON.stringify(went))
+    props.nav = { task: 'T-5389' }
+    check('T-13 and its page is shown', all(draw()).some(node => node.type?.name === 'TaskDetail' && node.props.id === 'T-5389'))
+  } finally { globalThis.fetch = realFetch; globalThis.setTimeout = realTimer; globalThis.document = documentBefore }
+
+  // DSH drops the picked folder's name only when the pick is refused, so the handler must reject
+  let slotProps, picks = 0, refusal
+  page.QueenConversation({ sessionId: 's1', useSession: pick => pick({ blank: true, openState: 'open' }), useConversation: pick => pick({ activeTargets: new Set() }), useSessions: pick => pick({ byId: {} }), renderFactorySlot: (_, given) => { slotProps = given } })
+  page.desk.picked = () => { picks++ }
+  await slotProps.onWorkspaceSelected('elsewhere').catch(error => { refusal = error })
+  page.desk.picked = undefined
+  check('T-13 a folder picked at the Queen\'s desk is noted and refused', picks === 1 && refusal instanceof Error, `${picks} ${refusal}`)
+}
+
 if (!process.exitCode) console.log(`${passed} checks passed`)
