@@ -4799,4 +4799,110 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
   check('T-13 a folder picked at the Queen\'s desk is noted and refused', picks === 1 && refusal instanceof Error, `${picks} ${refusal}`)
 }
 
+// ==== T-26: a tool at its usage limit, a change of model that waits for the run to end, and the copies on the disk. ====
+{
+  let page, active, effects = []
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const { hooks } = active, at = active.at++; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const { hooks } = active, at = active.at++; return hooks[at] ??= { current: start } },
+    // as React does it: run after the first draw, and again only when something it depends on is another one
+    useEffect: (fn, deps) => { const { hooks } = active, at = active.at++, old = hooks[at]; if (!old || !deps || deps.some((dep, index) => !Object.is(dep, old[index]))) effects.push(fn); hooks[at] = deps ?? [] },
+    useLayoutEffect() {}, useMemo: make => make() })) } }
+  new Function(readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8'))()
+  page.setPrefs({ mode: 'full', layout: '', hints: { setup: false } })
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; return Component(props) } }
+  const settle = () => new Promise(resolve => setImmediate(resolve))
+  const buttonsOf = tree => all(tree).filter(node => node.type === 'button' && text(node) === 'Copies & disk')
+  const bands = (tree, kind) => all(tree).filter(node => node.props.className === 'crew-update' && node.props['data-kind'] === kind)
+
+  const agent = (name, more = {}) => ({ name, role: 'works', cli: 'claude', model: 'opus', running: [], paused: false, ...more })
+  const agents = [agent('Top', { pendingSwitch: { cli: 'grok', model: 'grok-4.7', extraArgs: [] } }), agent('Hand', { reportsTo: 'Top', pendingSwitch: { cli: 'claude', model: '', extraArgs: [] } }), agent('Still', { reportsTo: 'Top' })]
+  const base = { company: 'main', companies: [{ id: 'main', name: 'Main' }], agents, team: agents, tasks: [{ id: 'T-7', title: 'Build the tool', status: 'in_progress' }], workers: [], approvals: [], sessions: [], goals: [], projects: [], routines: [], runners: [], statuses: [], dsh: { models: [] }, now: '2026-12-23T15:00:00.000Z' }
+
+  // a waiting change of model, on the Org row and on the map
+  const rowOf = (tree, name) => text(all(tree).find(node => node.type === 'button' && node.props.className === 'crew-node' && all(node).some(part => part.props.className === 'crew-name' && text(part) === name)))
+  const org = mount(page.OrgTab)({ state: base, nav: {}, go() {}, refresh() {} })
+  check('T-26 the Org row names the model an agent changes to', rowOf(org, 'Top').includes('switching to grok-4.7 after this run'), rowOf(org, 'Top'))
+  check('T-26 the Org row names the tool when no model is set', rowOf(org, 'Hand').includes('switching to claude after this run'), rowOf(org, 'Hand'))
+  check('T-26 the Org row still shows what the agent runs on now', rowOf(org, 'Top').includes('claude · opus'), rowOf(org, 'Top'))
+  check('T-26 an agent with no change waiting says nothing of it', !rowOf(org, 'Still').includes('switching'), rowOf(org, 'Still'))
+  for (const layout of ['', 'next']) {
+    page.setPrefs({ layout })
+    const squares = all(mount(page.LiveTab)({ state: base, go() {} })).filter(node => node.type === 'g' && node.props.className === 'agent')
+    const titleOf = square => text(all(square).find(node => node.type === 'title')), square = name => squares.find(node => titleOf(node).startsWith(`${name} · `))
+    const lines = name => all(square(name)).filter(node => node.type === 'text')
+    const words = 'switching to grok-4.7 after this run', view = layout ? 'New' : 'Original'
+    check(`T-26 ${view} map: the hover text and the accessible name tell of the change`, titleOf(square('Top')).includes(words) && square('Top').props['aria-label'].includes(words), titleOf(square('Top')))
+    check(`T-26 ${view} map: the model line stays`, lines('Top').some(node => node.props.className === 'model' && text(node) === 'opus · claude'))
+    check(`T-26 ${view} map: the sentence is drawn only where there is room for a line`, lines('Top').some(node => text(node) === words) === (layout === 'next'))
+    check(`T-26 ${view} map: no two lines of an agent share a height`, new Set(lines('Top').map(node => node.props.y)).size === lines('Top').length)
+    check(`T-26 ${view} map: an agent with no change waiting is as before`, !titleOf(square('Still')).includes('switching') && square('Still').props['aria-label'] === undefined && !lines('Still').some(node => text(node).includes('switching')))
+  }
+  page.setPrefs({ layout: '' })
+
+  // the page itself, fed by a fake server
+  const realFetch = globalThis.fetch, realTimer = globalThis.setTimeout, realClear = globalThis.clearTimeout, documentBefore = globalThis.document, listenerBefore = globalThis.window.addEventListener
+  const asked = []
+  let served = base, copies, poll
+  globalThis.document = { hidden: false, baseURI: 'http://box/' }
+  globalThis.window.addEventListener = () => {}
+  globalThis.setTimeout = fn => { poll = fn; return 0 }
+  globalThis.clearTimeout = () => {}
+  globalThis.fetch = async url => { asked.push(url); return /\/copies\?/.test(url) ? copies() : { ok: true, json: async () => structuredClone(served) } }
+  const copyCalls = () => asked.filter(url => /\/copies\?/.test(url)).length
+  const run = async () => { const due = effects; effects = []; for (const effect of due) effect(); await settle() }
+  const openPage = async more => { served = { ...base, ...more }; effects = []; const render = mount(page.Page), draw = () => render({ ctx: {} }); draw(); await run(); const tree = draw(); await run(); return { draw, tree } }
+  const drawer = tree => all(tree).find(node => node.type === page.CopiesPop)
+  const openDrawer = async node => { const render = mount(page.CopiesPop), draw = () => render(node.props); const first = draw(); await run(); return { first, tree: draw() } }
+  try {
+    const limits = async toolLimits => bands((await openPage({ toolLimits })).tree, 'limit').map(text)
+    const hit = { count: 2, at: '2026-12-23T14:30:00.000Z', message: 'limit reached' }
+    const one = await limits({ claude: hit }), two = await limits({ claude: hit, grok: hit }), three = await limits({ claude: hit, grok: hit, kimi: hit })
+    check('T-26 a tool at its limit is named in one plain warning', one.join('|') === 'claude hit its usage limit recently — switch agents or reset allowance', one.join('|'))
+    check('T-26 two tools share one warning that names both', two.join('|') === 'claude and grok hit their usage limits recently — switch agents or reset allowance', two.join('|'))
+    check('T-26 and so do three', three.length === 1 && three[0].startsWith('claude, grok and kimi hit '), three.join('|'))
+    check('T-26 no limit, no warning', (await limits({})).length === 0 && (await limits(undefined)).length === 0)
+
+    const disk = [{ what: 'home', words: 'The disk is nearly full.' }, { what: 'tmp', words: 'The temporary folder is nearly full.' }]
+    const quiet = await openPage({}), full = await openPage({ disk, toolLimits: { claude: hit } })
+    const warned = bands(full.tree, 'disk')
+    check('T-26 the disk warnings keep their words and their frame beside a limit warning', warned.map(band => text(all(band).find(node => node.type === 'p'))).join('|') === disk.map(place => place.words).join('|') && warned.every(band => band.props.role === 'status') && bands(full.tree, 'limit').length === 1)
+    check('T-26 one Copies & disk button stands beside the disk warnings, and none without them', buttonsOf(full.tree).length === 1 && buttonsOf(warned[0]).length === 1 && buttonsOf(quiet.tree).length === 0)
+    await poll(); full.draw(); await run()
+    check('T-26 opening the page and its usual looks never ask for the copies', copyCalls() === 0 && asked.length > 1 && !drawer(full.tree), asked.join())
+
+    copies = async () => ({ ok: true, json: async () => ({ copies: [{ id: 'T-7', status: 'in_progress', totalMb: 640, targetMb: 410, targetMwMb: 75 }, { id: 'T-9', status: 'done', totalMb: 12, targetMb: 0, targetMwMb: 0 }], measuredAt: '2026-12-23T14:59:00.000Z', scanning: false }) })
+    buttonsOf(full.tree)[0].props.onClick()
+    let tree = full.draw()
+    check('T-26 the button by the warnings opens the drawer', Boolean(drawer(tree)))
+    let shown = await openDrawer(drawer(tree))
+    check('T-26 opening the drawer asks for the copies once', copyCalls() === 1 && text(shown.first).includes('Loading'), String(copyCalls()))
+    const listed = text(shown.tree)
+    check('T-26 each copy shows its task, status and sizes', ['T-7 · Build the tool', 'being worked on', '640 MB', 'target: 410 MB', 'target-mw: 75 MB', 'T-9', 'done', '12 MB'].every(words => listed.includes(words)), listed)
+    drawer(tree).props.close(); tree = full.draw()
+    check('T-26 closing the drawer leaves the page as it was', !drawer(tree) && bands(tree, 'disk').length === 2 && bands(tree, 'limit').length === 1)
+
+    all(quiet.tree).find(node => node.type === 'button' && text(node) === 'Settings').props.onClick()
+    const settings = all(quiet.draw()).find(node => node.type === page.SettingsPop)
+    const settingsButtons = buttonsOf(mount(page.SettingsPop)(settings.props)); effects = []
+    check('T-26 Settings has the Copies & disk button, and showing it asks for nothing', settingsButtons.length === 1 && copyCalls() === 1)
+    settingsButtons[0].props.onClick()
+    const fromSettings = drawer(quiet.draw())
+    check('T-26 the button in Settings opens the same drawer', Boolean(fromSettings))
+
+    copies = async () => ({ ok: true, json: async () => ({ copies: [], measuredAt: null, scanning: true }) })
+    shown = await openDrawer(fromSettings)
+    check('T-26 an empty list that is still being measured says so', text(shown.tree).includes('Measuring the copies now.') && !text(shown.tree).includes('There are no copies'), text(shown.tree))
+    copies = async () => ({ ok: true, json: async () => ({ copies: [], measuredAt: '2026-12-23T14:59:00.000Z', scanning: false }) })
+    shown = await openDrawer(fromSettings)
+    check('T-26 an empty list that was measured says there are none', text(shown.tree).includes('There are no copies on this computer.'), text(shown.tree))
+    copies = async () => ({ ok: false, status: 500, json: async () => ({ error: 'EACCES' }) })
+    shown = await openDrawer(fromSettings)
+    check('T-26 a failed call says so in plain words', text(shown.tree).includes('The list of copies could not be loaded.') && !text(shown.tree).includes('EACCES'), text(shown.tree))
+  } finally { globalThis.fetch = realFetch; globalThis.setTimeout = realTimer; globalThis.clearTimeout = realClear; globalThis.document = documentBefore; globalThis.window.addEventListener = listenerBefore }
+}
+
 if (!process.exitCode) console.log(`${passed} checks passed`)

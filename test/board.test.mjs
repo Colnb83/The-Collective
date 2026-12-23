@@ -3470,5 +3470,114 @@ await regression('wake refuses blocked tasks unless owner/force/sendBack, and ga
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
+/** An agent on tool one whose runs go on until `go()`, with a session kept on an earlier task. */
+const switchSetup = () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-switch-')), crew = new Crew({ stateDir: dir }), board = new Board(crew)
+  for (const id of ['one', 'two']) crew.addRunner({ id, bin: 'sh', argv: ['-c', `while [ ! -e "${dir}/go" ]; do sleep 0.05; done; echo report`, '{prompt}'] })
+  crew.setTeam([{ name: 'Mover', cli: 'one', model: 'old', extraArgs: ['--one'] }])
+  const kept = board.create({ title: 'earlier work', by: 'you' })
+  kept.sessions = { Mover: 'old-session', Other: 'stays' }; kept.sessionTools = { Mover: 'one', Other: 'one' }
+  return { dir, crew, board, kept, go: () => writeFileSync(join(dir, 'go'), ''), done: async () => { board.stop(); crew.stopAll(); await quiet(crew); rmSync(dir, { recursive: true, force: true }) } }
+}
+
+await regression('an idle agent switches at once: old sessions go, and old flags go only with the old tool', async () => {
+  const { crew, board, kept, done } = switchSetup()
+  try {
+    const got = board.switchAgent('mover', { cli: 'one', model: 'new' })
+    assert.equal(got.applied, true)
+    assert.deepEqual([got.agent.cli, got.agent.model, got.agent.extraArgs, got.agent.pendingSwitch], ['one', 'new', ['--one'], undefined])
+    assert.deepEqual([kept.sessions, kept.sessionTools], [{ Other: 'stays' }, { Other: 'one' }])
+    kept.sessions.Mover = 'new-session'; kept.sessionTools.Mover = 'one'
+    board.switchAgent('Mover', { cli: 'one', model: 'new', extraArgs: ['--fresh'] })
+    assert.equal(kept.sessions.Mover, 'new-session', 'other flags alone leave the conversation')
+    board.switchAgent('Mover', { cli: 'two', model: 'new', extraArgs: ['--fresh'] })
+    assert.deepEqual([crew.member('Mover').cli, crew.member('Mover').extraArgs], ['two', undefined])
+    assert.equal(kept.sessions.Mover, undefined)
+  } finally { await done() }
+})
+
+await regression('a busy agent switches when its run ends, before its next run starts, and the last request counts', async () => {
+  const { crew, board, kept, go, done } = switchSetup()
+  try {
+    const task = board.create({ title: 'long work', assignee: 'Mover', by: 'you' }), first = crew.get(task.activeRun)
+    first.sessionId = 'held-on-one'
+    assert.equal(board.switchAgent('Mover', { cli: 'one', model: 'middle' }).pending, true)
+    assert.equal(board.switchAgent('Mover', { cli: 'two', model: 'new' }).pending, true)
+    const member = crew.member('Mover')
+    assert.deepEqual([member.cli, member.model, member.extraArgs], ['one', 'old', ['--one']])
+    assert.deepEqual(member.pendingSwitch, { cli: 'two', model: 'new' })
+    assert.equal(first.status, 'running'); assert.equal(kept.sessions.Mover, 'old-session')
+    board.comment(task.id, { by: 'you', text: 'one more thing' })
+    let atStart
+    const start = crew.start.bind(crew)
+    crew.start = (request, from) => { atStart = { ...crew.member('Mover') }; assert.equal(request.resume, undefined); return start(request, from) }
+    go()
+    await until(() => task.runs.length === 2, 'the next run'); await quiet(crew)
+    assert.equal(first.status, 'done', 'the run it was in was not killed')
+    assert.deepEqual([atStart.cli, atStart.model, atStart.extraArgs, 'pendingSwitch' in atStart], ['two', 'new', undefined, false])
+    assert.deepEqual([crew.get(task.runs[1]).cli, crew.get(task.runs[1]).model], ['two', 'new'])
+    assert.equal(kept.sessions.Mover, undefined)
+  } finally { await done() }
+})
+
+await regression('a switch also follows a run without a task, a helper counts as work, and a switch left over is done before the next start', async () => {
+  const { dir, crew, board, go, done } = switchSetup()
+  try {
+    const own = crew.start({ as: 'Mover', prompt: 'x', cwd: dir }, { kind: 'session', id: 's' })
+    const helper = crew.start({ command: 'sleep 30', name: 'helper', cwd: dir }, { kind: 'worker', id: own.id })
+    board.switchAgent('Mover', { cli: 'two', model: 'new' })
+    go(); await until(() => own.status !== 'running', 'its own run to end')
+    assert.equal(crew.member('Mover').cli, 'one', 'its helper is still at work')
+    crew.stop(helper.id); await quiet(crew)
+    assert.equal(crew.member('Mover').cli, 'two'); assert.equal(crew.member('Mover').pendingSwitch, undefined)
+    crew.member('Mover').pendingSwitch = { cli: 'one', model: 'back' } // as a restart in the middle of a run leaves it
+    const task = board.create({ title: 'next', assignee: 'Mover', by: 'you' })
+    assert.deepEqual([crew.get(task.runs[0]).cli, crew.get(task.runs[0]).model], ['one', 'back'])
+  } finally { await done() }
+})
+
+await regression('an agent with two runs going switches only when the last one ends, and keeps no session of either', async () => {
+  const { dir, crew, board, kept, done } = switchSetup()
+  try {
+    crew.addRunner({ id: 'one', bin: 'sh', argv: ['-c', `while [ ! -e "${dir}/$CREW_TASK_ID" ]; do sleep 0.05; done; echo report`, '{prompt}'] })
+    const tasks = ['first', 'second'].map(title => board.create({ title, assignee: 'Mover', by: 'you' })), runs = tasks.map(task => crew.get(task.activeRun))
+    runs.forEach((run, index) => { run.sessionId = `old-${index}` })
+    const to = { cli: 'one', model: 'new' } // the same tool: only the model tells the old sessions apart
+    assert.equal(board.switchAgent('Mover', to).pending, true)
+    const end = async index => { writeFileSync(join(dir, tasks[index].id), ''); await until(() => runs[index].status !== 'running', `run ${index} to end`) }
+    await end(0)
+    const member = crew.member('Mover')
+    assert.equal(runs[1].status, 'running')
+    assert.deepEqual([member.cli, member.model, member.extraArgs, member.pendingSwitch], ['one', 'old', ['--one'], to])
+    assert.equal(tasks[0].sessions.Mover, 'old-0', 'nothing is forgotten before the switch')
+    await end(1)
+    assert.deepEqual([member.cli, member.model, member.pendingSwitch], ['one', 'new', undefined])
+    for (const task of [...tasks, kept]) assert.deepEqual([task.sessions.Mover, task.sessionTools?.Mover], [undefined, undefined], `${task.id} starts afresh`)
+    board.comment(tasks[1].id, { by: 'you', text: 'carry on' })
+    assert.equal(crew.get(tasks[1].runs[1]).model, 'new')
+  } finally { await done() }
+})
+
+await regression('toolLimits lists the usage limits of the last two hours by tool, from memory only', async () => {
+  const { crew, board, done } = switchSetup()
+  try {
+    assert.deepEqual(board.toolLimits(), {})
+    const ago = minutes => new Date(Date.now() - minutes * 60000).toISOString(), recent = ago(5)
+    const add = (id, cli, endedAt, text, status = 'failed') => { crew.workers.set(id, { id, name: id, cli, status, startedAt: endedAt, endedAt, parent: {} }); if (text) crew.events.set(id, [{ n: 1, kind: 'error', text }]) }
+    add('a', 'claude', recent, 'usage limit reached'); add('b', 'claude', ago(100), '429 Too Many Requests')
+    add('c', 'kimi', ago(121), 'usage limit reached'); add('d', 'grok', recent, 'Error: 401 Unauthorized'); add('e', 'codex', recent, 'usage limit reached', 'done')
+    add('f', 'agy', recent) // nothing of it in memory: its log is not opened
+    crew.eventsOf = () => assert.fail('no log is read')
+    const limits = board.toolLimits()
+    assert.deepEqual(Object.keys(limits), ['claude'])
+    assert.equal(limits.claude.count, 2); assert.equal(limits.claude.at, recent); assert.match(limits.claude.message, /usage limit/)
+    delete crew.eventsOf
+    crew.workers.clear(); crew.addRunner({ id: 'spent', bin: 'sh', argv: ['-c', 'echo "usage limit reached" >&2; exit 1', '{prompt}'] })
+    crew.start({ cli: 'spent', prompt: 'x' }, { kind: 'session', id: 's' }); await quiet(crew)
+    crew.events.clear() // a finished run's activity is dropped after ten minutes
+    assert.equal(board.toolLimits().spent.count, 1, 'the limit is still known then')
+  } finally { await done() }
+})
+
 console.log(`\n${passed} checks passed${failures.length ? `, ${failures.length} failed: ${failures.join('; ')}` : ''}`)
 process.exit(failures.length ? 1 : 0)

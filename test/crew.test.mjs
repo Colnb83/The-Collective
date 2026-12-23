@@ -50,6 +50,18 @@ try { crew.proposeRule('Nobody', { summary: 'x', edits: [{ op: 'add', id: 'a', t
 assert.match(offTeam?.message ?? '', /on the team/)
 console.log('ok   a run that is not on the team cannot propose one')
 
+{ // ---- a switch waiting for a run to end is the server's own note: a save of the team keeps it unless the save is itself a switch
+  const c = new Crew({ stateDir: mkdtempSync(join(tmpdir(), 'crew-switch-')) }), to = { cli: 'kimi', model: 'new' }
+  const base = { name: 'Mover', cli: 'claude', model: 'old', extraArgs: ['--one'] }
+  const saved = entry => { c.setTeam([base]); c.member('Mover').pendingSwitch = to; return c.setTeam([entry])[0].pendingSwitch }
+  c.setTeam([base]); assert.equal(c.setTeam([{ ...base, pendingSwitch: to }])[0].pendingSwitch, undefined, 'the page cannot set one')
+  assert.deepEqual(saved({ ...base, role: 'edited' }), to)
+  assert.deepEqual(saved({ ...base, name: 'Renamed', was: 'Mover' }), to)
+  assert.deepEqual(saved({ ...base, extraArgs: '--one' }), to, 'the same flags, written as the page writes them')
+  for (const change of [{ cli: 'grok' }, { model: 'other' }, { extraArgs: ['--two'] }]) assert.equal(saved({ ...base, ...change }), undefined, JSON.stringify(change))
+  console.log('ok   a waiting switch outlives a save of the team, unless that save changes what the agent runs on')
+}
+
 // ---- long output keeps its important parts (fixed rules, not a summary)
 {
   const lines = Array.from({ length: 5000 }, (_, index) => `step ${index + 1} went fine`)

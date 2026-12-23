@@ -1367,6 +1367,67 @@ for (const name of ['Boss', 'W1', 'W2']) {
   ok('helper /start refuses raw commands for non-full agents, pins cli/model to own settings/ladder, and strips permission flags')
 }
 
+{ // ---- the owner moves agents to another tool or model: at once when idle, at the end of the run when not
+  const c = (await good('POST', 'companies', { as: 'page', body: { name: 'Switch check' } })).id
+  const go = join(dir, 'switch-go')
+  for (const id of ['toolone', 'tooltwo']) await good('POST', `runners?c=${c}`, { as: 'page', body: { id, bin: 'sh',
+    argv: ['-c', `echo "$CREW_TICKET" > "${dir}/switch-$CREW_AGENT.ticket"; while [ ! -e "${go}" ]; do sleep 0.05; done; echo report`, '{prompt}'] } })
+  await good('POST', `runners?c=${c}`, { as: 'page', body: { id: 'spent', bin: 'sh', argv: ['-c', 'echo "Error: usage limit reached" >&2; exit 1', '{prompt}'] } })
+  await good('PUT', `team?c=${c}`, { as: 'page', body: { team: [
+    { name: 'Busy', cli: 'toolone', model: 'old', extraArgs: ['--one'] }, { name: 'Idle', cli: 'toolone', model: 'old', extraArgs: ['--one'] }, { name: 'Spender', cli: 'spent' }, { name: 'switch', cli: 'toolone' }] } })
+  const member = async name => (await good('GET', `state?c=${c}`, { as: 'page' })).team.find(entry => entry.name === name)
+  const task = await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'long work', assignee: 'Busy', cwd: dir } })
+  const ticket = join(dir, 'switch-Busy.ticket')
+  await until(() => existsSync(ticket) && readFileSync(ticket, 'utf8').trim(), 'the busy agent to start')
+  const busyPass = readFileSync(ticket, 'utf8').trim(), to = { cli: 'tooltwo', model: 'new' }
+
+  const team = JSON.stringify((await good('GET', `state?c=${c}`, { as: 'page' })).team)
+  for (const as of [busyPass, undefined]) for (const [path, body] of [['agents/Idle/switch', to], ['agents/switch', { ...to, names: ['Idle', 'Busy'] }]]) {
+    assert.equal((await ask('POST', `${path}?c=${c}`, { as, body })).status, 403)
+  }
+  assert.equal((await ask('POST', `agents/Idle/switch?c=${c}`, { as: busyPass, page: true, body: to })).status, 403, 'a pass is a worker, whatever else it says')
+  assert.equal((await ask('POST', `agents/Idle/switch?c=${c}`, { as: 'page', body: { cli: 'no-such-tool' } })).status, 400)
+  assert.equal((await ask('POST', `agents/switch?c=${c}`, { as: 'page', body: { names: ['Idle'], cli: 'no-such-tool' } })).status, 400)
+  assert.equal((await ask('POST', `agents/Idle/switch?c=${c}`, { as: 'page', body: { ...to, extraArgs: '--not-a-list' } })).status, 400)
+  assert.equal((await ask('POST', `agents/switch?c=${c}`, { as: 'page', body: to })).status, 400, 'a bulk switch names its agents')
+  assert.equal((await ask('POST', `agents/Nobody/switch?c=${c}`, { as: 'page', body: to })).status, 404)
+  assert.equal(JSON.stringify((await good('GET', `state?c=${c}`, { as: 'page' })).team), team, 'a refused switch changes nothing')
+  ok('only the owner\'s page may switch an agent, only to a known tool, and a refusal changes nothing')
+
+  const one = await good('POST', `agents/Idle/switch?c=${c}`, { as: 'page', body: to })
+  assert.equal(one.applied, true); assert.equal(one.pending, undefined)
+  assert.deepEqual([one.agent.cli, one.agent.model, one.agent.extraArgs], ['tooltwo', 'new', undefined])
+  const many = await good('POST', `agents/switch?c=${c}`, { as: 'page', body: { names: ['Busy', 'Nobody', 'Idle', 'switch'], cli: 'tooltwo', model: 'newer', extraArgs: ['--two'] } })
+  assert.equal(many.results.length, 4)
+  assert.equal(many.results[0].pending, true); assert.equal(many.results[0].applied, undefined)
+  assert.match(many.results[1].error, /Nobody/)
+  assert.equal(many.results[2].applied, true); assert.equal(many.results[3].applied, true)
+  assert.deepEqual((await member('Idle')).extraArgs, ['--two'])
+  const waiting = await member('Busy')
+  assert.deepEqual([waiting.cli, waiting.model, waiting.extraArgs], ['toolone', 'old', ['--one']])
+  assert.deepEqual(waiting.pendingSwitch, { cli: 'tooltwo', model: 'newer', extraArgs: ['--two'] })
+  assert.equal((await good('GET', `tasks/${task.id}?c=${c}`, { as: 'page' })).runs.length, 1)
+  writeFileSync(go, '')
+  await until(async () => !(await member('Busy')).pendingSwitch, 'the switch to follow the run')
+  const moved = await member('Busy')
+  assert.deepEqual([moved.cli, moved.model, moved.extraArgs], ['tooltwo', 'newer', ['--two']])
+  ok('a switch of several agents moves the idle ones, waits for the busy one, and says which name it does not know')
+
+  // a usage limit shows on the owner's state, and is new to a page that already had the state before it
+  const calm = await good('GET', `state?c=${c}`, { as: 'page' })
+  assert.deepEqual(calm.toolLimits, {})
+  await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'too much', assignee: 'Spender', cwd: dir } })
+  await until(async () => (await good('GET', `state?c=${c}`, { as: 'page' })).toolLimits.spent, 'the usage limit to show')
+  const hit = await good('GET', `state?c=${c}&since=${calm.tag}`, { as: 'page' })
+  assert.equal(hit.same, undefined); assert.equal(hit.toolLimits.spent.count, 1); assert.match(hit.toolLimits.spent.message, /usage limit/)
+  rmSync(go); rmSync(ticket)
+  await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'one more', assignee: 'Busy', cwd: dir } })
+  await until(() => existsSync(ticket) && readFileSync(ticket, 'utf8').trim(), 'the switched agent to start again')
+  assert.equal('toolLimits' in await good('GET', 'state', { as: readFileSync(ticket, 'utf8').trim() }), false)
+  writeFileSync(go, '')
+  ok('the owner\'s state shows a tool that hit its usage limit; an agent\'s does not')
+}
+
 shutDown()
 console.log(`\n${passed} checks passed`)
 process.exit(0)

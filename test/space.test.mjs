@@ -1,6 +1,10 @@
 import './tidy.mjs'
 import assert from 'node:assert/strict'
+import { linkSync, mkdirSync, mkdtempSync, promises, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { diskState, inMemory, isLow, machineState, memoryOf, spaceOf } from '../lib/space.js'
+import { copyUsage, copyUsageSummary } from '../lib/workspace.js'
 
 const GB = 1024 ** 3
 const fake = (free, total) => () => ({ blocks: total / 4096, bavail: free / 4096, bsize: 4096 })
@@ -34,4 +38,52 @@ assert.doesNotMatch(tight[1].words, /held in memory/)
 assert.match(tight[2].tell, /one or two at a time, not side by side/); assert.match(tight[3].words, /^Swap is nearly used up/)
 const roomy = machineState({ stateDir: '/state', temp: '/tmp', statfs: fake(900 * GB, 3700 * GB), memory: { total: 377 * GB, available: 130 * GB, swapTotal: 0, swapFree: 0 }, mountText })
 assert.ok(roomy.every(entry => !entry.low && !entry.words && !entry.tell)); assert.equal(roomy.some(entry => entry.what === 'swap'), false, 'no swap, no swap entry')
-console.log('10 checks passed')
+
+// ---- how much disk each task copy takes
+const dir = mkdtempSync(join(tmpdir(), 'space-copies-')), root = join(dir, 'copies'), KB = 1024
+const put = (path, size) => { mkdirSync(join(path, '..'), { recursive: true }); writeFileSync(path, Buffer.alloc(size)) }
+const readdir = promises.readdir, clock = Date.now
+const walks = [] // the times the copies folder itself was read: one for each measurement
+promises.readdir = (path, ...rest) => { if (String(path).startsWith(dir) && String(path).endsWith('copies')) walks.push(path); return readdir(path, ...rest) }
+const statusOf = id => ({ 'T-1': 'done', 'T-12': 'in_progress' })[id]
+const measured = async where => { for (const end = clock() + 15_000; copyUsage(where).scanning;) { assert.ok(clock() < end, 'waited too long'); await new Promise(resolve => setTimeout(resolve, 2)) }; return copyUsage(where, { statusOf }) }
+
+for (let n = 1; n <= 12; n++) put(join(root, `T-${n}`, 'src', 'deep', 'file'), n * 100 * KB)
+put(join(root, 'T-1', 'target', 'debug', 'deps', 'big'), 3 * 1024 * KB); put(join(root, 'T-1', 'target-mw', 'big'), 1536 * KB)
+put(join(root, 'T-12', 'src', 'target', 'nested'), 1024 * KB) // not the copy's own target folder
+linkSync(join(root, 'T-1', 'target', 'debug', 'deps', 'big'), join(root, 'T-1', 'target', 'debug', 'big'))
+put(join(dir, 'outside', 'huge'), 9 * 1024 * KB)
+symlinkSync(join(dir, 'outside'), join(root, 'T-2', 'target')); symlinkSync(join(dir, 'outside', 'huge'), join(root, 'T-2', 'huge')); symlinkSync(join(dir, 'outside'), join(root, 'T-99'))
+put(join(root, 'not-a-folder'), 5 * 1024 * KB)
+
+assert.equal(copyUsageSummary(root), null); assert.equal(walks.length, 0, 'the summary never starts a measurement')
+assert.deepEqual(copyUsage(root), { copies: [], measuredAt: null, scanning: true }, 'answered before anything is measured')
+assert.equal(copyUsage(root, { refresh: true }).scanning, true); assert.equal(copyUsageSummary(root), null)
+const usage = await measured(root)
+assert.equal(walks.length, 1, 'overlapping calls, a refresh too, share one measurement')
+assert.deepEqual(usage.copies.map(row => row.id), ['T-1', 'T-12', 'T-11', 'T-10', 'T-9', 'T-8', 'T-7', 'T-6', 'T-5', 'T-4'], 'the ten largest, largest first')
+assert.deepEqual(usage.copies[0], { id: 'T-1', status: 'done', totalMb: 4.6, targetMb: 3, targetMwMb: 1.5 }, 'a file with two names counts once')
+assert.deepEqual(usage.copies[1], { id: 'T-12', status: 'in_progress', totalMb: 2.2, targetMb: 0, targetMwMb: 0 })
+assert.equal(usage.copies[2].status, 'gone')
+assert.deepEqual(copyUsageSummary(root), { count: 12, totalMb: 13.1, at: usage.measuredAt }, 'all twelve count, and nothing behind a link')
+assert.equal(new Date(usage.measuredAt).toISOString(), usage.measuredAt)
+
+put(join(root, 'T-3', 'more'), 20 * 1024 * KB)
+Date.now = () => clock() + 4.9 * 60_000
+assert.deepEqual(copyUsage(root, { statusOf }), usage); assert.equal(walks.length, 1, 'not measured again within five minutes')
+assert.equal(copyUsage(root, { statusOf: () => 'cancelled' }).copies[0].status, 'cancelled', 'the status is the one of now')
+Date.now = clock
+const again = copyUsage(root, { statusOf, refresh: true })
+assert.deepEqual(again, { ...usage, scanning: true }, 'a refresh answers at once with what is known')
+assert.equal((await measured(root)).copies[0].id, 'T-3'); assert.equal(walks.length, 2)
+Date.now = () => clock() + 5.1 * 60_000
+assert.equal(copyUsage(root).scanning, true, 'measured again after five minutes'); Date.now = clock
+await measured(root); assert.equal(walks.length, 3)
+
+const none = join(dir, 'none', 'copies')
+assert.deepEqual((await measured(none)).copies, []); assert.equal(copyUsageSummary(none).count, 0, 'no copies folder yet: nothing in use')
+const broken = join(dir, 'broken', 'copies'); put(broken, 1)
+assert.equal((await measured(broken)).measuredAt, null); assert.equal(copyUsageSummary(broken), null, 'a folder that cannot be read is not called empty')
+assert.equal(walks.filter(path => path === broken).length, 1, 'and is not tried again at once')
+promises.readdir = readdir; rmSync(dir, { recursive: true, force: true })
+console.log('16 checks passed')
