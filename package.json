@@ -46,7 +46,7 @@
     "manifestVersion": 1
   },
   "scripts": {
-    "test": "node test/runners.test.mjs && node test/space.test.mjs && node test/crew.test.mjs && node test/board.test.mjs && node test/build-cleanup.test.mjs && node test/disk-retention.test.mjs && node test/log-retention.test.mjs && node test/api.test.mjs && node test/queen.test.mjs && node test/playbook.test.mjs && node test/client.test.mjs && node test/search.test.mjs && node test/session.test.mjs && node test/audit.test.mjs && node test/escalation.test.mjs && node test/voice.test.mjs && node test/speak.test.mjs"
+    "test": "node test/runners.test.mjs && node test/space.test.mjs && node test/crew.test.mjs && node test/board.test.mjs && node test/build-cleanup.test.mjs && node test/disk-retention.test.mjs && node test/log-retention.test.mjs && node test/api.test.mjs && node test/queen.test.mjs && node test/playbook.test.mjs && node test/client.test.mjs && node test/search.test.mjs && node test/session.test.mjs && node test/audit.test.mjs && node test/escalation.test.mjs && node test/voice.test.mjs && node test/speak.test.mjs && node test/scale.test.mjs"
   },
   "engines": {
     "node": ">=22"

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { apply } from '../lib/index.js'
+import { Queen } from '../lib/queen.js'
 
 let passed = 0
 const ok = name => { passed++; console.log(`ok   ${name}`) }
@@ -1431,5 +1432,35 @@ await scenario('the Queen\'s desk: a folder with her instructions, and one saved
   const agent = await h.ask('POST', 'queen/desk', { body: { session: 'sess_x' } })
   assert.equal(agent.status, 403, 'only the owner\'s page can choose her session')
 })
+
+{ // the one-time books lose the keys of closed and vanished tasks, and never those of open ones, across save and load
+  const dir = mkdtempSync(join(tmpdir(), 'queen-books-'))
+  const move = { id: 'm1', member: 'Boss', fromStep: { cli: 'a' }, toStep: { cli: 'b' }, reason: 'two signals' }
+  const tasks = new Map([['T-1', 'blocked'], ['T-10', 'done'], ['T-2', 'cancelled'], ['T-3', 'in_review'], ['T-4', 'todo'], ['T-5', 'in_progress']].map(([id, status]) => [id, { id, status, thread: [] }]))
+  tasks.get('T-10').escalation = { moves: [move] }
+  const board = { tasks, list: () => [...tasks.values()], runningNow: () => false }
+  const companies = new Map([['main', { id: 'main', name: 'Main', board, crew: { running: () => [] } }]])
+  const file = join(dir, 'queen.json')
+  const ids = ['T-1', 'T-10', 'T-2', 'T-3', 'T-4', 'T-5', 'T-99']
+  const book = (...causes) => Object.fromEntries(ids.flatMap(id => causes.map(cause => [`main:${id}${cause}`, true])).concat([['closed-now:T-10', true]]))
+  writeFileSync(file, JSON.stringify({ retried: book(''), nudged: book(''), noted: { ...book(':runs-on', ':run-failed', ':escalation-proposal:p1'), 'main:T-10:escalation-move:m1': true, 'main:T-99:escalation-move:m1': true } }))
+  const kept = ['T-1', 'T-3', 'T-4', 'T-5']
+  const check = (books, when) => {
+    for (const name of ['retried', 'nudged']) assert.deepEqual(Object.keys(books[name]).sort(), [...kept.map(id => `main:${id}`), 'closed-now:T-10'].sort(), `${when}: ${name}`)
+    assert.deepEqual(Object.keys(books.noted).sort(), [...kept.flatMap(id => [':runs-on', ':run-failed', ':escalation-proposal:p1'].map(cause => `main:${id}${cause}`)), 'closed-now:T-10', 'main:T-10:escalation-move:m1'].sort(), `${when}: noted`)
+  }
+  let queen = new Queen({ baseDir: dir, companies })
+  queen.save(); check(queen, 'after a save')
+  check(JSON.parse(readFileSync(file, 'utf8')), 'on disk')
+  queen.stop(); queen = new Queen({ baseDir: dir, companies })
+  check(queen, 'after a restart')
+  queen.watchEscalationCompany(companies.get('main'))
+  assert.equal(queen.morning.length, 0, 'a move already reported on a task now closed is not reported again')
+  tasks.get('T-1').status = 'done'
+  queen.save()
+  assert.equal(Object.keys({ ...queen.retried, ...queen.nudged, ...queen.noted }).some(key => /^main:T-1(:|$)/.test(key)), false, 'a task that closes later loses its keys at the next save')
+  queen.stop(); rmSync(dir, { recursive: true, force: true })
+  ok('closed tasks leave the noted, retried and nudged books; open tasks never do, across save and load')
+}
 
 console.log(`\n${passed} Queen checks passed`)

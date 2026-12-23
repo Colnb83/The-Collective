@@ -2809,6 +2809,17 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
   const listenServerWords = 'The speaker is busy. Try again.'
   const serverListen = await listenNote(() => ({ ok: false, status: 500, json: async () => ({ error: listenServerWords }) }))
   check('T-139 Listen: the server\'s own error words are kept', serverListen.words.includes(listenServerWords) && !serverListen.words.includes(NO_ANSWER), JSON.stringify(serverListen))
+
+  // DSH can serve the page under a prefix: every kind of request follows the page's base address, and at the root nothing changes
+  const documentBefore = globalThis.document
+  for (const [baseURI, prefix] of [['http://box:3080/', ''], ['https://box/ui/', '/ui'], ['https://box/a/b/', '/a/b']]) {
+    globalThis.document = { hidden: false, baseURI }
+    const voice = await voiceNote(emptyFailure), listen = await listenNote(emptyFailure), calls = []
+    globalThis.fetch = async url => { calls.push(url); return { ok: true, json: async () => ({ words: '' }) } }
+    await page.tryAgain('T-3')
+    check(`T-4 requests from ${baseURI} go to ${prefix}/crew/api/`, voice.call.url === `${prefix}/crew/api/voice` && listen.call.url === `${prefix}/crew/api/speak?c=main` && calls.length > 0 && calls.every(url => url.startsWith(`${prefix}/crew/api/tasks/T-3`) && url.endsWith('c=main')), JSON.stringify([voice.call.url, listen.call.url, calls]))
+  }
+  globalThis.document = documentBefore
 }
 
 // The Layout choice (Today / Improved): saved like the look, off unless turned on, and with it off the page is drawn as before.
@@ -4531,6 +4542,127 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
   const src = readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
   check('Team map styles define amber hold outline, core and text', src.includes(".crew-live .agent[data-s='hold'] .disc { stroke: var(--warn);") && src.includes(".crew-live .agent[data-s='hold'] .core { fill: var(--warn); }") && src.includes(".crew-live .agent[data-s='hold'] text.sub { fill: var(--warn); }"))
   check('Team map classifies boss-held and set-aside blocked tasks as hold, keeping stuck for owner-facing blocks only', src.includes("!task.withBoss && !task.setAside") && src.includes("(task.withBoss || task.setAside)") && src.includes("holdNames.has(agent.name) ? 'hold'") && src.includes("stateOf(agent) === 'hold' ? 'on hold: waiting'"))
+}
+
+// ==== T-4: the Team map and the lists are worked out again only when what they are made from changed. ====
+{
+  let page, active, layouts = 0, effects = []
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const { hooks } = active, at = active.at++; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const { hooks } = active, at = active.at++; return hooks[at] ??= { current: start } },
+    useEffect: fn => { effects.push(fn) },
+    // as React does it: made again only when one of the things it depends on is another one
+    useMemo: (make, deps) => { const { hooks } = active, at = active.at++, old = hooks[at]; if (old && deps.every((dep, index) => Object.is(dep, old.deps[index]))) return old.value; const value = make(); if (value?.ringRadii) layouts++; hooks[at] = { deps, value }; return value } })) } }
+  new Function(readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
+    .replace('OrgTab, TasksTab, LiveTab, screenName', 'OrgTab, TasksTab, RunsTab, LiveTab, screenName'))()
+  page.setPrefs({ mode: 'full', layout: '', hints: { setup: false } })
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; return Component(props) } }
+
+  const agent = (name, reportsTo, more = {}) => ({ name, reportsTo, role: 'works', cli: 'dsh', running: [], paused: false, ...more })
+  const team = [agent('Top'), agent('Lead', 'Top'), agent('Hand', 'Lead'), agent('Other', 'Top')]
+  const stateWith = (agents, more = {}) => structuredClone({ company: 'main', companies: [{ id: 'main', name: 'Main' }], agents, team: agents, tasks: [], workers: [], approvals: [], sessions: [], goals: [], projects: [], routines: [], runners: [], dsh: { models: [] }, now: '2026-12-07T15:00:00.000Z', ...more })
+  const squares = tree => all(tree).filter(node => node.type === 'g' && node.props.className === 'agent')
+  const seats = tree => squares(tree).map(node => node.props.transform).join()
+  const map = mount(page.LiveTab), draw = (agents, more) => map({ state: stateWith(agents, more), go: () => {} })
+
+  const first = draw(team), firstSeats = seats(first)
+  check('T-4 map: the first look works out where everyone sits', layouts === 1 && squares(first).length === 4, String(layouts))
+  // another look: new objects throughout, a run started, someone paused, someone stuck; nobody came, went or moved
+  const run = { id: 'w1', name: 'w1', member: 'Hand', status: 'running', startedAt: '2026-12-07T14:59:00.000Z', parent: { kind: 'board', id: 'board' }, root: 'board' }
+  const later = draw([team[0], agent('Lead', 'Top', { paused: true, openTasks: 4 }), agent('Hand', 'Lead', { running: [run] }), team[3]], { workers: [run], now: '2026-12-07T15:00:02.000Z', tasks: [{ id: 'T-1', title: 'x', status: 'blocked', assignee: 'Other' }] })
+  check('T-4 map: a look that leaves the team as it was works nothing out again', layouts === 1 && seats(later) === firstSeats, String(layouts))
+  const showing = tree => Object.fromEntries(squares(tree).map(node => [text(all(node).find(part => part.type === 'title')).split(' · ')[0], node.props['data-s']]))
+  check('T-4 map: what each agent is doing is still shown as it is now', JSON.stringify(showing(later)) === JSON.stringify({ Top: 'idle', Lead: 'paused', Hand: 'running', Other: 'stuck' }) && all(later).filter(node => node.type === 'line' && node.props.className === 'link on').length === 1, JSON.stringify(showing(later)))
+  const joined = draw([...team, agent('New', 'Lead')])
+  check('T-4 map: someone who joins gets a place', layouts === 2 && squares(joined).length === 5 && seats(joined) !== firstSeats, String(layouts))
+  const left = draw(team)
+  check('T-4 map: someone who leaves is gone', layouts === 3 && seats(left) === firstSeats, String(layouts))
+  const moved = draw([team[0], team[1], agent('Hand', 'Other'), team[3]])
+  check('T-4 map: someone with another boss is moved', layouts === 4 && seats(moved) !== firstSeats, String(layouts))
+  draw(team); layouts = 0
+  all(draw(team)).find(node => node.props.className === 'fold').props.onClick({ stopPropagation() {} })
+  const folded = draw(team)
+  check('T-4 map: a folded branch closes, once', layouts === 1 && squares(folded).length === 3 && text(folded).includes('+1'), `${layouts} ${squares(folded).length}`)
+  draw(team); check('T-4 map: and stays closed without being worked out again', layouts === 1)
+  // the 34-agent spacing, and a team that reports in a circle
+  const wide = page.mapLayout([{ name: 'Top', index: 0 }, ...Array.from({ length: 33 }, (_, at) => ({ name: `A${at}`, reportsTo: 'Top', index: at + 1 }))], {})
+  const gaps = wide.nodes.slice(1).map((node, at, ring) => Math.hypot(node.x - ring[(at + 1) % 33].x, node.y - ring[(at + 1) % 33].y))
+  check('T-4 map: 34 agents keep their room on the ring', wide.nodes.length === 34 && Math.min(...gaps) > 160 && wide.maxRadius === Math.round(33 * 165 / (2 * Math.PI)), `${Math.min(...gaps)} ${wide.maxRadius}`)
+  check('T-4 map: agents that report to each other in a circle do not hang it', page.mapLayout([{ name: 'A', reportsTo: 'B', index: 0 }, { name: 'B', reportsTo: 'A', index: 1 }], {}).nodes.length === 0)
+
+  // the lists, through the page's own polling
+  const sorted = [], realSort = Array.prototype.sort
+  const sorting = work => { sorted.length = 0; Array.prototype.sort = function (...args) { if (this[0]?.updatedAt) sorted.push('tasks'); else if (this[0]?.endedAt || this[0] === 'board') sorted.push('runs'); return realSort.apply(this, args) }; try { return work() } finally { Array.prototype.sort = realSort } }
+  const task = (id, status, minute, more = {}) => ({ id, title: `Job ${id}`, status, assignee: 'Hand', updatedAt: `2026-12-07T14:${minute}:00.000Z`, createdAt: '2026-12-07T10:00:00.000Z', comments: 0, ...more })
+  const ended = (id, minute) => ({ id, name: id, member: 'Hand', status: 'done', root: 'board', parent: { kind: 'board', id: 'board' }, startedAt: '2026-12-07T13:00:00.000Z', lastAt: `2026-12-07T14:${minute}:00.000Z`, endedAt: `2026-12-07T14:${minute}:00.000Z` })
+  const tasks = [task('T-1', 'todo', 10), task('T-2', 'todo', 30), task('T-3', 'in_review', 20), task('T-4', 'done', 5), task('T-5', 'todo', 20)]
+  const workers = [ended('w8', 10), ended('w9', 20)]
+  const realFetch = globalThis.fetch, realTimer = globalThis.setTimeout, documentBefore = globalThis.document
+  let answer, poll
+  globalThis.document = { hidden: false, baseURI: 'http://box/' }
+  globalThis.fetch = async () => ({ ok: true, json: async () => structuredClone(answer) })
+  globalThis.setTimeout = fn => { poll = fn; return 0 } // the page's next look comes when the test says so
+  try {
+    const renderPage = mount(page.Page), pageNow = () => renderPage({ ctx: {} })
+    const look = async (more = {}) => { answer = { ...stateWith(team, { tasks, workers }), ...more }; await poll(); return pageNow() }
+    effects = []; pageNow()
+    const started = effects.find(fn => String(fn).includes('state?since')); answer = stateWith(team, { tasks, workers })
+    started(); await new Promise(resolve => setImmediate(resolve))
+    const goTo = (tree, name) => { all(tree).find(node => node.props.className === 'crew-nav' && text(node).slice(2).startsWith(name)).props.onClick(); return pageNow() }
+    const taskScreen = mount(page.TasksTab), runScreen = mount(page.RunsTab)
+    const listOf = tree => { const found = all(tree).find(node => node.type === page.TasksTab); return all(taskScreen(found.props)).filter(node => node.type?.name === 'TaskRow').map(node => `${node.props.task.id}:${node.props.task.title}`).join() }
+    const runsOf = tree => { const found = all(tree).find(node => node.type === page.RunsTab); return runScreen(found.props) }
+
+    let tree = goTo(pageNow(), 'Tasks'), before
+    before = listOf(tree)
+    check('T-4 lists: tasks stand by status, the latest change first', before === 'T-3:Job T-3,T-2:Job T-2,T-5:Job T-5,T-1:Job T-1', before)
+    // a run writes something and time passes: the tasks are the same ones, so nothing about them is sorted or filtered again
+    const kept = all(tree).find(node => node.type === page.TasksTab).props.state.tasks
+    const busy = { ...run, usage: { output: 50 }, tokens: 50 }
+    tree = await look({ workers: [...workers, busy], now: '2026-12-07T15:00:03.000Z' })
+    check('T-4 lists: a look with the same tasks in it keeps the very same list', all(tree).find(node => node.type === page.TasksTab).props.state.tasks === kept && all(tree).find(node => node.type === page.TasksTab).props.state.workers.length === 3)
+    const again = sorting(() => listOf(pageNow()))
+    check('T-4 lists: unchanged tasks are not sorted again, and read the same', again === before && !sorted.includes('tasks'), `${again} ${sorted}`)
+    // each kind of change is seen at once: status, words, order, one more, one fewer
+    for (const [what, changed, want] of [
+      ['status', tasks.map(entry => entry.id === 'T-1' ? { ...entry, status: 'in_review' } : entry), 'T-3:Job T-3,T-1:Job T-1,T-2:Job T-2,T-5:Job T-5'],
+      ['title', tasks.map(entry => entry.id === 'T-5' ? { ...entry, title: 'Renamed' } : entry), 'T-3:Job T-3,T-2:Job T-2,T-5:Renamed,T-1:Job T-1'],
+      ['time of change', tasks.map(entry => entry.id === 'T-1' ? { ...entry, updatedAt: '2026-12-07T14:59:00.000Z' } : entry), 'T-3:Job T-3,T-1:Job T-1,T-2:Job T-2,T-5:Job T-5'],
+      ['new task', [...tasks, task('T-6', 'todo', 40)], 'T-3:Job T-3,T-6:Job T-6,T-2:Job T-2,T-5:Job T-5,T-1:Job T-1'],
+      ['removed task', tasks.slice(1), 'T-3:Job T-3,T-2:Job T-2,T-5:Job T-5'],
+    ]) { const now = listOf(await look({ tasks: changed })); check(`T-4 lists: a changed ${what} shows at the next look`, now === want, now) }
+    const inbox = page.inboxOf(all(await look({ tasks: tasks.map(entry => entry.id === 'T-2' ? { ...entry, status: 'blocked' } : entry) })).find(node => node.type === page.TasksTab).props.state)
+    check('T-4 lists: Needs you counts a task that just got stuck', inbox.needs === 2 && inbox.blocked[0].id === 'T-2', String(inbox.needs))
+    // Show finished is a filter of its own
+    tree = await look(); all(taskScreen(all(tree).find(node => node.type === page.TasksTab).props)).find(node => node.type === 'input' && node.props.type === 'checkbox').props.onChange({ target: { checked: true } })
+    check('T-4 lists: Show finished adds the finished ones', listOf(tree).endsWith('T-4:Job T-4'), listOf(tree))
+
+    // runs
+    tree = goTo(await look(), 'Runs'); runsOf(tree)
+    tree = await look({ now: '2026-12-07T15:00:09.000Z', tasks: tasks.slice(1) })
+    sorting(() => runsOf(tree))
+    check('T-4 lists: unchanged runs are not sorted again', !sorted.includes('runs'), String(sorted))
+    const running = [...workers, { ...run, root: 's2', parent: { kind: 'session', id: 's2' } }]
+    const leadsOf = shown => all(shown).filter(node => node.type?.name === 'SessionNode').map(node => `${node.props.session.id}:${node.props.state.workers.map(worker => worker.id)}`).join(' ')
+    tree = await look({ workers: running })
+    check('T-4 lists: a new run shows, and the lead that worked last comes first', leadsOf(runsOf(tree)) === 's2:w8,w9,w1 board:w8,w9,w1', leadsOf(runsOf(tree)))
+    all(runsOf(tree)).find(node => node.type === 'input').props.onChange({ target: { checked: true } })
+    check('T-4 lists: Running only leaves the running ones', leadsOf(runsOf(tree)) === 's2:w1', leadsOf(runsOf(tree)))
+    tree = await look({ workers: running.map(worker => worker.id === 'w1' ? { ...worker, status: 'done', endedAt: '2026-12-07T15:00:00.000Z' } : worker) })
+    check('T-4 lists: and a run that ends leaves them', leadsOf(runsOf(tree)) === '', leadsOf(runsOf(tree)))
+
+    // the latest runs under the map: a run that is still writing does not sort the ended ones again
+    const old = tree => all(tree).filter(node => node.props['data-k'] === 'old').map(node => text(all(node).find(part => part.type === 'time'))).length
+    const live = mount(page.LiveTab), liveOf = tree => live({ ...all(tree).find(node => node.type === page.LiveTab).props })
+    tree = goTo(await look({ workers: [...workers, busy] }), 'Collective'); liveOf(tree)
+    tree = await look({ workers: [...workers, { ...busy, tokens: 90 }] })
+    const written = sorting(() => liveOf(tree))
+    check('T-4 lists: a run that writes on does not sort the ended runs again', old(written) === 2 && !sorted.includes('runs') && text(written).includes('90 tok'), `${old(written)} ${sorted}`)
+    check('T-4 lists: one more ended run is listed', old(liveOf(await look({ workers: [...workers, ended('w10', 50)] }))) === 3)
+  } finally { globalThis.fetch = realFetch; globalThis.setTimeout = realTimer; globalThis.document = documentBefore }
 }
 
 if (!process.exitCode) console.log(`${passed} checks passed`)

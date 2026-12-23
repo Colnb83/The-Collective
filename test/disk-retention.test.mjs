@@ -4,11 +4,13 @@
 import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import fs, { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Crew } from '../lib/crew.js'
 import { Board } from '../lib/board.js'
+import { dropCopy, parkCopy, sweepIncompleteCopies } from '../lib/workspace.js'
 
 let passed = 0
 const ok = name => { passed++; console.log(`ok   ${name}`) }
@@ -112,4 +114,93 @@ const cleanup = ({ board, dir, repo }) => { board.stop(); rmSync(dir, { recursiv
   ok('at 15% free, an orphan copy is parked on its branch and removed')
 }
 
-assert.ok(passed >= 4)
+// A folder nothing can be deleted from, inside a copy that also holds ignored files. Returns the way to open it again.
+const lock = dir => {
+  appendFileSync(join(dir, '.git/info/exclude'), 'cache/\n')
+  mkdirSync(join(dir, 'cache')); writeFileSync(join(dir, 'cache/ignored.bin'), 'ignored')
+  const locked = join(dir, 'locked')
+  mkdirSync(locked); writeFileSync(join(locked, 'kept.txt'), 'kept'); chmodSync(locked, 0o555)
+  return () => chmodSync(locked, 0o755)
+}
+const REMOVED = /copy of the project (?:was|left from before a restart was) removed/
+// root may delete anything, so a removal cannot be made to fail this way
+if (process.getuid?.() !== 0) for (const [how, prepare, run] of [
+  ['a merged copy', ({ board, task }) => { board.merge(task.id, 'you'); task.status = 'done' }, ({ board, task }) => { const gone = board.dropIfMerged(task); assert.equal(gone, !existsSync(task.copy.dir), 'dropIfMerged says whether the folder went'); return gone }],
+  ['a copy kept its full time', ({ board, task }) => { board.update(task.id, { by: 'you', status: 'done' }); task.updatedAt = new Date(Date.now() - 8 * 86400000).toISOString() }, ({ board }) => { board.collectedAt = 0; board.collect() }],
+  ['an unkept attempt', ({ board, task }) => board.update(task.id, { by: 'you', status: 'cancelled' }), ({ board, task }) => board.tidyCopy(task)],
+  ['an unrecorded copy', ({ board, task }) => { board.update(task.id, { by: 'you', status: 'cancelled' }); delete task.copy; task.updatedAt = new Date(Date.now() - 40 * 60000).toISOString(); board.spaceOf = () => ({ free: 150, total: 1000 }) }, ({ board }) => board.collectOrphans()],
+]) {
+  const made = await handedIn()
+  const { board, crew, git, task } = made
+  const { dir, branch } = task.copy
+  const open = lock(dir), logged = []
+  crew.log = text => logged.push(text)
+  prepare(made)
+  const recorded = task.copy
+  for (let pass = 0; pass < 2; pass++) {
+    logged.length = 0
+    const said = run(made)
+    assert.ok(!said, `${how}: a failed removal is not called a success`)
+    assert.ok(existsSync(dir), `${how}: the folder is still there`)
+    if (pass === 0) assert.ok(logged.some(text => text.includes(task.id) && /could not be removed/.test(text)), `${how}: the reason is logged (${logged})`)
+    assert.equal(task.copy, recorded, `${how}: the task still points at its folder`)
+    assert.equal(task.thread.some(entry => REMOVED.test(entry.text ?? '')), false, `${how}: the owner is not told it was removed`)
+    assert.match(readFileSync(join(dir, 'Boss.txt'), 'utf8'), /\d/, `${how}: its files are all there`)
+    assert.equal(readFileSync(join(dir, 'cache/ignored.bin'), 'utf8'), 'ignored', `${how}: its ignored files are all there too`)
+    assert.equal(execFileSync('git', ['-C', dir, 'status', '--porcelain'], { encoding: 'utf8' }), '', `${how}: no deletion is left behind to be saved as work`)
+  }
+  if (how === 'an unkept attempt') assert.equal(task.thread.filter(entry => /could not be deleted/.test(entry.text ?? '')).length, 1, 'the owner is told once why it is still there')
+  open()
+  run(made)
+  assert.equal(existsSync(dir), false, `${how}: the next tidy removes it`)
+  assert.equal(task.copyLeft, undefined)
+  assert.deepEqual(readdirSync(join(made.dir, 'copies')), [], `${how}: nothing is left beside it`)
+  assert.match(git('show', `${how === 'a merged copy' ? 'main' : branch}:Boss.txt`), /\d/, `${how}: its work is kept`)
+  cleanup(made)
+  ok(`${how} that cannot be removed is reported, stays recorded and whole, and goes at a later tidy`)
+}
+
+{ // ---- a copy already gone is a success; a folder that is not a copy is never removed and never called removed
+  const dir = mkdtempSync(join(tmpdir(), 'not-a-copy-'))
+  dropCopy({ dir: join(dir, 'copies', 'T-1') })
+  assert.throws(() => dropCopy({ dir }), /not a copy/)
+  assert.ok(existsSync(dir))
+  rmSync(dir, { recursive: true, force: true })
+  ok('dropCopy accepts a copy already gone and refuses a folder that is not a copy')
+}
+
+// The deleting fails and git cannot mend the copy either (a stale index.lock). Whether that is seen before anything is
+// deleted or only half-way, the next tidy must not save the missing files as deletions on the branch.
+if (process.getuid?.() !== 0) for (const seen of [true, false]) {
+  const made = await handedIn()
+  const { board, git, task } = made
+  board.update(task.id, { by: 'you', status: 'done' })
+  task.updatedAt = new Date(Date.now() - 8 * 86400000).toISOString()
+  const { copy } = task, { dir, branch } = copy, copies = join(made.dir, 'copies')
+  writeFileSync(join(dir, 'fresh.txt'), 'fresh work')
+  const open = lock(dir)
+  parkCopy({ copy, message: 'parked before the removal' })
+  const files = git('ls-tree', '-r', '--name-only', branch)
+  assert.ok(['a.txt', 'fresh.txt', 'Boss.txt', 'locked/kept.txt'].every(name => files.split('\n').includes(name)), files)
+  writeFileSync(join(dir, '.git/index.lock'), '')
+  const { accessSync } = fs
+  if (!seen) { fs.accessSync = () => {}; syncBuiltinESMExports() } // the look beforehand finds nothing wrong
+  try { assert.throws(() => dropCopy(copy), /could not be removed/) } finally { fs.accessSync = accessSync; syncBuiltinESMExports() }
+  assert.equal(existsSync(dir), seen, 'only an untouched copy stays in its place')
+  if (seen) {
+    assert.equal(readFileSync(join(dir, 'cache/ignored.bin'), 'utf8'), 'ignored')
+    rmSync(join(dir, '.git/index.lock'))
+  } else assert.match(readdirSync(copies).join(), /^T-\d+\.making\.[\d.]+$/, 'what is left is off the path of the copy')
+  board.collectedAt = 0; board.collect()
+  assert.equal(git('ls-tree', '-r', '--name-only', branch), files, 'the parked branch still holds every file after the next tidy')
+  assert.equal(git('show', `${branch}:fresh.txt`), 'fresh work')
+  if (seen) open()
+  else { chmodSync(join(copies, readdirSync(copies)[0], 'locked'), 0o755); sweepIncompleteCopies(copies) }
+  board.collectedAt = 0; board.collect()
+  assert.deepEqual(readdirSync(copies), [], 'once it can be deleted it goes')
+  assert.equal(git('ls-tree', '-r', '--name-only', branch), files)
+  cleanup(made)
+  ok(`a removal that fails ${seen ? 'before anything is deleted' : 'half-way'}, with a stale index.lock, never takes files off the parked branch`)
+}
+
+assert.equal(passed, 11, 'every check ran (the failed removals cannot be tried as root)')

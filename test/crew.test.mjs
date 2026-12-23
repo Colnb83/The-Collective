@@ -3,10 +3,12 @@
 // Run with: node test/crew.test.mjs
 import './tidy.mjs'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { Crew, dshAccessPatch, keepImportant, readLine } from '../lib/crew.js'
+import { spawn, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Crew, dshAccessPatch, dshHome, dshPatch, keepImportant, readLine } from '../lib/crew.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'crew-check-'))
 const crew = new Crew({ stateDir: dir })
@@ -499,4 +501,91 @@ console.log('\ncrew wiring ok')
     rmSync(stateDir, { recursive: true, force: true })
   }
   console.log('ok   large log files read only the tail and worker.task stays compact')
+}
+
+const root = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, ''), installer = join(root, 'add-to-web.sh')
+{ // ---- DSH's home folder: one rule for the add-on and for the installer, and the same one DSH has
+  const before = { DSH_HOME: process.env.DSH_HOME, HOME: process.env.HOME }, user = mkdtempSync(join(tmpdir(), 'crew-user-'))
+  process.env.HOME = user
+  try {
+    assert.equal(homedir(), user, 'the test has a home folder of its own')
+    for (const [named, want] of [[undefined, join(user, '.dsh')], ['', join(user, '.dsh')], [' \t ', join(user, '.dsh')], ['~', user], ['~/hive', join(user, 'hive')], ['~\\hive', join(user, 'hive')], ['/srv/dsh/../hive/', '/srv/hive'], ['some/where', resolve('some/where')], ['~other/hive', resolve('~other/hive')]]) {
+      if (named === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = named
+      assert.equal(dshHome(), want, `the add-on, for ${JSON.stringify(named)}`)
+      const script = spawnSync('bash', [installer, '--home'], { env: process.env, encoding: 'utf8' })
+      assert.equal(script.stdout, `${want}\n`, `the installer, for ${JSON.stringify(named)}: ${script.stderr}`)
+    }
+    // the settings are read from there, and one run's own environment does not lead them anywhere else
+    const settings = (home, model) => { mkdirSync(join(home, 'profiles', 'web'), { recursive: true }); writeFileSync(join(home, 'profiles', 'web', 'cordis.patch.yml'), `- id: agent-default-model\n  config:\n    provider: p\n    model: ${model}\n`) }
+    settings(join(user, 'hive'), 'the-right-one'); settings(join(user, 'elsewhere'), 'the-wrong-one')
+    process.env.DSH_HOME = '~/hive'
+    assert.match(readFileSync(dshPatch(user), 'utf8'), /the-right-one/)
+    const bin = join(user, 'bin'); mkdirSync(bin); writeFileSync(join(bin, 'dsh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    const path = process.env.PATH; process.env.PATH = `${bin}:${path}`
+    const c = new Crew({ stateDir: join(user, 'state') })
+    try {
+      const worker = c.start({ cli: 'dsh', prompt: 'hello', cwd: user, env: { DSH_HOME: join(user, 'elsewhere') } }, { kind: 'session', id: 's' })
+      await c.wait([worker.id], { timeoutMs: 8000 })
+      const patch = readdirSync(join(user, 'state')).filter(name => name.endsWith('.patch.yml')).map(name => readFileSync(join(user, 'state', name), 'utf8')).join('\n')
+      assert.match(patch, /the-right-one/); assert.doesNotMatch(patch, /the-wrong-one/)
+    } finally { c.stopAll?.(); process.env.PATH = path }
+    // and the whole install, with a ~ in DSH_HOME
+    const manifest = join(user, 'hive', 'profiles', 'web', 'package.json')
+    writeFileSync(manifest, JSON.stringify({ dsh: { profile: { bundles: [] } } }))
+    const added = spawnSync('bash', [installer], { env: process.env, cwd: user, encoding: 'utf8' })
+    assert.equal(added.status, 0, added.stdout + added.stderr); assert.deepEqual(JSON.parse(readFileSync(manifest, 'utf8')).dsh.profile.bundles, ['dsh-crew'])
+    assert.ok(added.stdout.includes(join(user, 'hive', 'state', 'crew'))); assert.equal(existsSync(join(user, '~')), false)
+  } finally { for (const [name, value] of Object.entries(before)) if (value === undefined) delete process.env[name]; else process.env[name] = value }
+  console.log('ok   a blank or ~ DSH_HOME leads the add-on, its settings and the installer to the same folder as DSH')
+}
+
+{ // ---- the installer leaves another install alone, holds DSH's lock, and puts everything back when it fails
+  const home = mkdtempSync(join(tmpdir(), 'crew-install-')), profile = join(home, 'profiles', 'web'), manifest = join(profile, 'package.json'), link = join(profile, 'node_modules', 'dsh-crew')
+  const start = `${JSON.stringify({ name: 'p', dependencies: { 'dsh-crew': 'link:/other' }, dsh: { profile: { bundles: ['a', 'dsh-crew'] } } }, null, 2)}\n`
+  const env = more => ({ ...process.env, DSH_HOME: home, ...more }), run = (args = [], more) => spawnSync('bash', [installer, ...args], { env: env(more), encoding: 'utf8', timeout: 20000 })
+  const files = () => readdirSync(profile).sort().join()
+  mkdirSync(join(profile, 'node_modules'), { recursive: true }); writeFileSync(manifest, start)
+
+  const other = join(home, 'other-copy'); mkdirSync(other)
+  for (const target of [other, join(home, 'gone')]) {
+    symlinkSync(target, link)
+    for (const args of [[], ['--remove'], ['--check']]) {
+      const refused = run(args)
+      assert.equal(refused.status, 1, `${args} ${target}`); assert.match(refused.stdout, /already points at another copy/); assert.ok(refused.stdout.includes(target))
+      assert.equal(readlinkSync(link), target, 'the other link is still there'); assert.equal(readFileSync(manifest, 'utf8'), start); assert.equal(files(), 'node_modules,package.json')
+    }
+    rmSync(link)
+  }
+  assert.ok(existsSync(other))
+  symlinkSync(`${root}/lib/..`, link) // this very checkout, written another way
+  assert.equal(run().status, 0); assert.equal(run(['--remove']).status, 0); assert.equal(existsSync(link), false)
+  console.log('ok   the installer refuses to replace or remove a link to another copy, and knows its own however it is written')
+
+  rmSync(`${manifest}.bak-crew`); writeFileSync(manifest, start)
+  writeFileSync(`${manifest}.lock`, `${process.pid}\n`)
+  const waited = run()
+  assert.equal(waited.status, 1); assert.match(waited.stdout, new RegExp(`changing this DSH profile right now \\(process ${process.pid}\\)`))
+  assert.equal(readFileSync(manifest, 'utf8'), start); assert.equal(existsSync(link), false); assert.equal(readFileSync(`${manifest}.lock`, 'utf8'), `${process.pid}\n`, 'a lock of another program is never removed')
+  assert.equal(run(['--check']).status, 0, '--check changes nothing, so it waits for nothing')
+  const patient = spawn('bash', [installer], { env: env(), stdio: 'ignore' }), finished = new Promise(resolve => patient.once('exit', resolve))
+  await new Promise(resolve => setTimeout(resolve, 500))
+  assert.equal(readFileSync(manifest, 'utf8'), start, 'it changes nothing while it waits')
+  rmSync(`${manifest}.lock`)
+  assert.equal(await finished, 0, 'and carries on once the other is done'); assert.equal(existsSync(`${manifest}.lock`), false)
+
+  // the lock is there, with the installer's own number, while the file is being changed; and a failure there undoes everything
+  const bin = join(home, 'bin'), saw = join(home, 'saw'); mkdirSync(bin)
+  writeFileSync(join(bin, 'node'), `#!/bin/sh\nif [ "$1" = - ] && [ "$#" -ge 3 ]; then cat "$2.lock" > ${JSON.stringify(saw)}; echo "$PPID" >> ${JSON.stringify(saw)}; echo broken > "$2"; exit 1; fi\nexec ${JSON.stringify(process.execPath)} "$@"\n`, { mode: 0o755 })
+  const failing = { PATH: `${bin}:${process.env.PATH}` }
+  const installed = readFileSync(manifest, 'utf8'), backup = readFileSync(`${manifest}.bak-crew`, 'utf8')
+  const failed = run(['--remove'], failing)
+  assert.notEqual(failed.status, 0); assert.match(failed.stdout, /put back as it was/)
+  const [holder, script] = readFileSync(saw, 'utf8').trim().split('\n'); assert.equal(holder, script)
+  assert.equal(readFileSync(manifest, 'utf8'), installed); assert.equal(readlinkSync(link), root); assert.equal(readFileSync(`${manifest}.bak-crew`, 'utf8'), backup, 'an earlier backup is kept')
+  assert.equal(files(), 'node_modules,package.json,package.json.bak-crew')
+  rmSync(profile, { recursive: true }); mkdirSync(profile); writeFileSync(manifest, start)
+  assert.notEqual(run([], failing).status, 0)
+  assert.equal(readFileSync(manifest, 'utf8'), start); assert.equal(files(), 'package.json', 'a backup, a folder and a link made just now are gone again')
+  rmSync(home, { recursive: true, force: true })
+  console.log('ok   the installer holds the profile lock DSH uses, waits for another holder, and a failure puts everything back')
 }

@@ -4,12 +4,12 @@
 import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Crew } from '../lib/crew.js'
 import { Board } from '../lib/board.js'
-import { makeCopy, sweepIncompleteCopies } from '../lib/workspace.js'
+import { cleanBuildOutput, makeCopy, sweepIncompleteCopies } from '../lib/workspace.js'
 
 let passed = 0
 const ok = name => { passed++; console.log(`ok   ${name}`) }
@@ -30,6 +30,12 @@ const makeRepo = () => {
   git('add', '-f', 'target/keep-tracked.txt')
   git('commit', '-q', '-m', 'start')
   return { repo, git }
+}
+// The build output was last written an hour ago, so the copy counts as idle.
+const age = dir => {
+  const old = new Date(Date.now() - 3600000)
+  const walk = path => { if (!existsSync(path)) return; for (const entry of readdirSync(path, { withFileTypes: true })) entry.isDirectory() ? walk(join(path, entry.name)) : utimesSync(join(path, entry.name), old, old); utimesSync(path, old, old) }
+  walk(join(dir, 'target')); walk(join(dir, 'target-mw'))
 }
 const make = (script = 'date +%N >> "$CREW_AGENT.txt"; echo report') => {
   const crew = new Crew({ stateDir: mkdtempSync(join(tmpdir(), 'cleanup-check-')) }), board = new Board(crew)
@@ -59,7 +65,10 @@ const make = (script = 'date +%N >> "$CREW_AGENT.txt"; echo report') => {
   writeFileSync(join(dir, 'target/classes/A.class'), 'compiled')
   writeFileSync(join(dir, 'unrelated.log'), 'keep me\n')
 
-  board.collectedAt = 0; board.collect()
+  board.collectedAt = 0; board.collect(); await board.buildCleaning
+  assert.ok(existsSync(join(dir, 'target-mw/debug/artifact.bin')) && existsSync(join(dir, 'target/classes/A.class')), 'output written just now is left alone')
+  age(dir)
+  board.collectedAt = 0; board.collect(); await board.buildCleaning
 
   assert.equal(existsSync(join(dir, 'target-mw/debug/artifact.bin')), false, 'ignored target-mw output is removed')
   assert.equal(existsSync(join(dir, 'target-mw')), false, 'the emptied target-mw tree is gone')
@@ -86,11 +95,12 @@ const make = (script = 'date +%N >> "$CREW_AGENT.txt"; echo report') => {
   const { dir } = task.copy
   mkdirSync(join(dir, 'target-mw/gate-run'), { recursive: true })
   writeFileSync(join(dir, 'target-mw/gate-run/product.log'), 'PASS G1 build\n')
+  age(dir)
   task.status = 'blocked'
-  board.collectedAt = 0; board.collect()
+  board.collectedAt = 0; board.collect(); await board.buildCleaning
   assert.ok(existsSync(join(dir, 'target-mw/gate-run/product.log')), 'blocked copy keeps target-mw build output')
   task.status = 'in_progress'
-  board.collectedAt = 0; board.collect()
+  board.collectedAt = 0; board.collect(); await board.buildCleaning
   assert.ok(existsSync(join(dir, 'target-mw/gate-run/product.log')), 'in_progress copy keeps target-mw build output')
   board.stop()
   ok('blocked and in_progress copies keep target-mw build output so detached builds are never wiped')
@@ -108,7 +118,8 @@ const make = (script = 'date +%N >> "$CREW_AGENT.txt"; echo report') => {
   writeFileSync(join(dir, 'target-mw/debug/artifact.bin'), 'while running')
   mkdirSync(join(dir, 'target/classes'), { recursive: true })
   writeFileSync(join(dir, 'target/classes/A.class'), 'while running')
-  board.collectedAt = 0; board.collect()
+  age(dir)
+  board.collectedAt = 0; board.collect(); await board.buildCleaning
   assert.ok(existsSync(join(dir, 'target-mw/debug/artifact.bin')), 'the active copy keeps its target-mw output')
   assert.ok(existsSync(join(dir, 'target/classes/A.class')), 'the active copy keeps its target output')
   crew.stopAll(); await quiet(crew); board.stop()
@@ -163,4 +174,71 @@ const make = (script = 'date +%N >> "$CREW_AGENT.txt"; echo report') => {
   }
 }
 
-assert.ok(passed >= 5)
+// Copies made by hand, each with `files` old build files in it.
+const builtCopies = (repo, root, count, files) => Array.from({ length: count }, (_, index) => {
+  const dir = join(root, 'copies', `T-${index + 1}`)
+  const copy = makeCopy({ repo, dir, branch: `collective/test/T-${index + 1}` })
+  mkdirSync(join(dir, 'target-mw/debug/deps'), { recursive: true })
+  for (let n = 0; n < files; n++) writeFileSync(join(dir, `target-mw/debug/deps/${n}.o`), '')
+  age(dir)
+  return { ...copy, into: repo }
+})
+
+{ // ---- many copies are cleaned one at a time in the background, and everything else gets its turn in between
+  const { repo } = makeRepo()
+  const { board, crew } = make()
+  const copies = builtCopies(repo, crew.stateDir, 4, 20)
+  copies.forEach((copy, index) => board.tasks.set(`T-${index + 1}`, { id: `T-${index + 1}`, status: 'in_review', thread: [], runs: [], copy }))
+  const left = () => copies.filter(({ dir }) => existsSync(join(dir, 'target-mw'))).length
+  const seen = []
+  let going = true
+  const look = () => { seen.push(left()); if (going) setImmediate(look) }
+  for (const task of board.tasks.values()) { board.cleanBuildOutput(task); board.cleanBuildOutput(task) }
+  assert.equal(left(), 4, 'nothing is removed while the caller waits')
+  setImmediate(look)
+  await board.buildCleaning; going = false
+  assert.equal(left(), 0, 'every idle copy is cleaned in the end')
+  for (const many of [3, 2, 1]) assert.ok(seen.includes(many), `other work ran with ${many} copies still to clean (saw ${seen})`)
+  assert.equal(board.toClean.size, 0, 'nothing is left waiting')
+
+  // a task that is taken up again while it waits its turn keeps its build output
+  const [first, second] = board.tasks.values()
+  for (const { copy } of [first, second]) { mkdirSync(join(copy.dir, 'target-mw')); writeFileSync(join(copy.dir, 'target-mw/a.o'), ''); age(copy.dir) }
+  board.cleanBuildOutput(first); board.cleanBuildOutput(second); second.status = 'in_progress'
+  await board.buildCleaning
+  assert.equal(existsSync(join(first.copy.dir, 'target-mw')), false)
+  assert.ok(existsSync(join(second.copy.dir, 'target-mw/a.o')), 'a reopened task is not cleaned at its turn')
+  board.stop()
+  ok('a batch of copies is cleaned one at a time while other work runs, and a task reopened meanwhile is skipped')
+  rmSync(repo, { recursive: true, force: true })
+}
+
+{ // ---- one huge folder yields too, stops when told, and never follows a folder swapped for a link during a pause
+  const { repo } = makeRepo()
+  const root = mkdtempSync(join(tmpdir(), 'huge-'))
+  const [{ dir }] = builtCopies(repo, root, 1, 20000)
+  const deps = join(dir, 'target-mw/debug/deps')
+  let asked = 0
+  await cleanBuildOutput(dir, () => { asked++; return false })
+  assert.equal(asked, 1, 'it stops at the first no')
+  assert.ok(readdirSync(deps).length > 0, 'the rest is left when it is told to stop')
+
+  const outside = join(root, 'outside')
+  mkdirSync(outside)
+  for (const name of readdirSync(deps)) writeFileSync(join(outside, name), 'mine')
+  const kept = readdirSync(outside).length
+  age(dir)
+  let swapped = false
+  await cleanBuildOutput(dir, () => { if (!swapped) { swapped = true; renameSync(deps, join(root, 'moved')); symlinkSync(outside, deps) } return true })
+  assert.ok(swapped, 'the removal paused inside the folder')
+  assert.equal(readdirSync(outside).length, kept, 'nothing outside the copy is deleted')
+
+  age(dir)
+  await cleanBuildOutput(dir)
+  assert.equal(existsSync(join(dir, 'target-mw')), false, 'a later pass finishes the job')
+  assert.equal(readdirSync(outside).length, kept, 'the link itself goes, not what it points at')
+  ok('a huge build folder is removed bit by bit, stops when told, and stays inside the copy')
+  rmSync(root, { recursive: true, force: true }); rmSync(repo, { recursive: true, force: true })
+}
+
+assert.ok(passed >= 7)

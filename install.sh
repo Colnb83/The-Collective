@@ -10,7 +10,6 @@
 set -euo pipefail
 repo="${COLLECTIVE_REPO:-https://github.com/Colnb83/The-Collective.git}"
 dir="${COLLECTIVE_DIR:-$HOME/the-collective}"
-home="${DSH_HOME:-$HOME/.dsh}"
 
 for tool in git node; do
   command -v "$tool" >/dev/null || { echo "$tool is needed but was not found. Install it, then run this again."; exit 1; }
@@ -33,7 +32,8 @@ else
   git clone --quiet "$repo" "$dir"
 fi
 
-# 2. Add it to each DSH profile that exists.
+# 2. Add it to each DSH profile that exists. Where DSH keeps them is worked out in one place, add-to-web.sh.
+home="$(bash "$dir/add-to-web.sh" --home)"
 added=""; skipped=""
 for profile in web desktop; do
   [ -f "$home/profiles/$profile/package.json" ] || continue
