@@ -2,17 +2,19 @@
 // Run with: node test/scale.test.mjs
 import './tidy.mjs'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, promises, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, promises, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { Board } from '../lib/board.js'
+import { Board, STATUSES } from '../lib/board.js'
 import { Crew } from '../lib/crew.js'
 import { apply } from '../lib/index.js'
 import { writeJson, writeJsonAsync } from '../lib/store.js'
+import { copyUsage } from '../lib/workspace.js'
 
 let passed = 0
 const ok = name => { passed++; console.log(`ok   ${name}`) }
+const until = async (what, check) => { for (const end = Date.now() + 15_000; !check();) { assert.ok(Date.now() < end, `waited too long for ${what}`); await new Promise(resolve => setImmediate(resolve)) } }
 const at = '2026-01-01T00:00:00.000Z'
 const taskOf = (n, parent, more = {}) => ({ id: `T-${n}`, title: `task ${n}`, description: '', status: 'done', assignee: 'W1', parent, createdBy: 'you', createdAt: at, updatedAt: at, thread: [], runs: [], sessions: {}, seen: {}, ...more })
 const month = new Date().toISOString().slice(0, 7), earlier = '2020-02'
@@ -178,8 +180,9 @@ const save = (dir, file, value) => writeFileSync(join(dir, file), JSON.stringify
   const first = await ask('GET', 'state'), board = [...boards][0], crew = board.crew
   assert.equal(first.tasks.length, 6000)
   // A new field of the state must also be in stateStamp (lib/index.js), or the page would not hear of its changes.
-  assert.deepEqual(Object.keys(first).sort(), ['agents', 'approvals', 'builder', 'bulkStart', 'clis', 'companies', 'company', 'copyDisk', 'disk', 'dsh', 'escalation', 'goals', 'loopLimit', 'maxRunMinutes', 'maxRunning', 'modelBook', 'now', 'pageVersion', 'projects', 'queen',
-    'quietMinutes', 'rankNames', 'ranks', 'routines', 'rules', 'runners', 'sessions', 'settings', 'spendUsd', 'statuses', 'tag', 'tasks', 'team', 'toolLimits', 'voice', 'workers'].filter(key => key in first).sort())
+  // `builder` is only there while the collective builder is open.
+  assert.deepEqual(Object.keys(first).sort(), ['agents', 'approvals', 'bulkStart', 'clis', 'companies', 'company', 'copyDisk', 'disk', 'dsh', 'escalation', 'goals', 'loopLimit', 'maxRunMinutes', 'maxRunning', 'modelBook', 'now', 'pageVersion', 'projects', 'queen',
+    'quietMinutes', 'rankNames', 'ranks', 'routines', 'rules', 'runners', 'sessions', 'settings', 'spendUsd', 'statuses', 'tag', 'tasks', 'team', 'toolLimits', 'voice', 'workers'].sort())
   let tag = first.tag
   const quiet = async what => { built = summed = 0; assert.deepEqual(await ask('GET', `state?since=${tag}`), { same: true, tag }, what); assert.equal(built + summed, 0, `${what}: the state was not built`) }
   const news = async (what, change, check) => {
@@ -227,26 +230,45 @@ const save = (dir, file, value) => writeFileSync(join(dir, file), JSON.stringify
   promises.readdir = (path, ...rest) => { if (path === copies) walks++; return readdir(path, ...rest) }
   for (const [id, size] of [['T-7', 1 << 20], ['T-9999', 2 << 20]]) { mkdirSync(join(copies, id, 'target'), { recursive: true }); writeFileSync(join(copies, id, 'target', 'out'), Buffer.alloc(size)) }
   for (const who of [{ pass: 'pass-of-w2' }, { pass: 'pass-of-w2', headers: { 'x-crew-request': '1' } }, { headers: { 'x-crew-request': '' } }, { headers: { origin: 'http://elsewhere.example' } }]) await ask('GET', 'copies?refresh=1', { ...who, expect: 403 })
+  // the health counts: right on a large board, with no summary, no list of agents and no look at the copies
+  T('T-11').status = 'blocked'; T('T-12').queued = true; built = summed = 0
+  const health = await ask('GET', 'health')
+  assert.equal(built + summed, 0, 'health builds no summaries')
+  const { uptimeSeconds, stateFiles, ...counts } = health
+  assert.deepEqual(counts, { tasksByStatus: Object.fromEntries(STATUSES.map(status => [status, board.list().filter(task => task.status === status).length])), running: 1, queued: 1, blocked: 1, maxRunning: crew.maxRunning, toolLimits: {} })
+  assert.ok(counts.tasksByStatus.done > 5900 && Number.isInteger(uptimeSeconds)); assert.deepEqual(Object.keys(stateFiles), ['board.json', 'workers.json'])
+  T('T-11').status = 'done'; delete T('T-12').queued
   crew.get('w2').status = 'done'
   const unmeasured = await ask('GET', 'state'); tag = unmeasured.tag
   assert.equal(unmeasured.copyDisk, null); assert.ok(Array.isArray(unmeasured.disk)); await quiet('nothing measured')
-  assert.equal(walks, 0, 'neither a refused request nor the state measures')
-  assert.deepEqual(await ask('GET', 'copies'), { copies: [], measuredAt: null, scanning: true })
+  assert.equal(walks, 0, 'neither a refused request nor the state nor health measures')
+  assert.deepEqual(await ask('GET', 'copies'), { copies: [], measuredAt: null, scanning: true, unreadable: false })
   let list
   const listed = async () => { for (const end = Date.now() + 15_000; (list = await ask('GET', 'copies')).scanning;) { assert.ok(Date.now() < end, 'waited too long for the sizes'); await new Promise(resolve => setTimeout(resolve, 2)) } }
   await news('the copies measured', listed, next => { assert.deepEqual(next.copyDisk, { count: 2, totalMb: 3, at: list.measuredAt }); assert.deepEqual(next.disk, unmeasured.disk) })
-  assert.deepEqual(list.copies, [{ id: 'T-9999', status: 'gone', totalMb: 2, targetMb: 2, targetMwMb: 0 }, { id: 'T-7', status: T('T-7').status, totalMb: 1, targetMb: 1, targetMwMb: 0 }])
+  assert.deepEqual(list.copies, [{ id: 'T-9999', status: 'no longer on the board', totalMb: 2, targetMb: 2, targetMwMb: 0 }, { id: 'T-7', status: T('T-7').status, totalMb: 1, targetMb: 1, targetMwMb: 0 }])
   assert.equal(walks, 1)
   assert.deepEqual(await ask('GET', 'copies?refresh=1'), { ...list, scanning: true }); await listed(); assert.equal(walks, 2)
+  // a folder that cannot be read: the earlier sizes with a note, or an error when there are none
+  const before = list
+  renameSync(copies, `${copies}-aside`); writeFileSync(copies, ''); await ask('GET', 'copies?refresh=1'); await listed()
+  const { note, ...kept } = list
+  assert.deepEqual(kept, { ...before, unreadable: true }); assert.match(note, /could not be read/)
+  assert.deepEqual((await ask('GET', 'state')).copyDisk, { count: 2, totalMb: 3, at: before.measuredAt })
+  rmSync(copies); renameSync(`${copies}-aside`, copies); await ask('GET', 'copies?refresh=1'); await listed()
+  assert.equal(list.unreadable, false); assert.equal('note' in list, false)
+  writeFileSync(join(dir, 'companies', 'second', 'copies'), '')
+  assert.deepEqual(await ask('GET', 'copies?c=second'), { copies: [], measuredAt: null, scanning: true, unreadable: false })
+  await until('the second folder to be tried', () => !copyUsage(join(dir, 'companies', 'second', 'copies')).scanning)
+  assert.deepEqual(await ask('GET', 'copies?c=second', { expect: 503 }), { error: 'The copies folder could not be read.' })
   promises.readdir = readdir
   Board.prototype.summary = real; Board.prototype.agents = agents
   await shutDown(); rmSync(dir, { recursive: true, force: true })
-  ok('an unchanged state is answered without being built; every kind of change sends a new one; an agent never gets the owner\'s answer; only the owner\'s own question measures the copies')
+  ok('an unchanged state is answered without being built; every kind of change sends a new one; an agent never gets the owner\'s answer; only the owner\'s own question measures the copies; health only counts')
 }
 
 // ---- saving in the background
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-const until = async (what, check) => { for (const end = Date.now() + 15_000; !check();) { assert.ok(Date.now() < end, `waited too long for ${what}`); await new Promise(resolve => setImmediate(resolve)) } }
 const parsed = (...path) => JSON.parse(readFileSync(join(...path), 'utf8'))
 const settled = async owner => { await until('the timer', () => owner.saving); await until('the write', () => !owner.saving) }
 const leftovers = dir => readdirSync(dir).filter(name => name.includes('.tmp'))

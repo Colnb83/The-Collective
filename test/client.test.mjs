@@ -4905,4 +4905,104 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
   } finally { globalThis.fetch = realFetch; globalThis.setTimeout = realTimer; globalThis.clearTimeout = realClear; globalThis.document = documentBefore; globalThis.window.addEventListener = listenerBefore }
 }
 
+// ==== T-33: the open agent can be moved to another model after its run, and a waiting switch can be cancelled. ====
+{
+  let page, active, effects = []
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const { hooks } = active, at = active.at++; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const { hooks } = active, at = active.at++; return hooks[at] ??= { current: start } },
+    useEffect: (fn, deps) => { const { hooks } = active, at = active.at++, old = hooks[at]; if (!old || !deps || deps.some((dep, index) => !Object.is(dep, old[index]))) effects.push(fn); hooks[at] = deps ?? [] },
+    useLayoutEffect() {}, useMemo: make => make() })) } }
+  new Function(readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8'))()
+  page.setPrefs({ mode: 'full', layout: '', hints: { setup: false } })
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; return Component(props) } }
+  const settle = async () => { for (let turn = 0; turn < 3; turn++) await new Promise(resolve => setImmediate(resolve)) }
+  const button = (tree, words) => all(tree).find(node => node.type === 'button' && text(node) === words)
+  const fieldOf = (tree, label) => all(all(tree).find(node => node.type === 'label' && text(node.children[0]) === label)).find(node => node.type === 'select' || node.type === 'input')
+
+  const agent = (name, more = {}) => ({ name, role: 'works', cli: 'claude', model: 'opus', extraArgs: ['--old'], running: [], paused: false, ...more })
+  const stateOf = (...agents) => ({ company: 'main', companies: [{ id: 'main', name: 'Main' }], agents, team: agents, tasks: [], workers: [], approvals: [], sessions: [], goals: [], projects: [], routines: [], statuses: [], rules: [],
+    runners: [{ id: 'claude', label: 'Claude' }, { id: 'grok', label: 'Grok' }, { id: 'dsh', label: 'DSH' }], clis: ['claude', 'grok', 'dsh'], dsh: { models: [{ value: 'local:small', label: 'Small' }] }, modelBook: { models: [], uses: [] }, now: '2026-12-23T15:00:00.000Z' })
+  // the panel that opens in the Org view, and the switch card inside it, each keeping its own state between draws
+  const open = name => {
+    let refreshed = 0, panel, card
+    const org = mount(page.OrgTab), drawn = {}
+    const flush = () => { const due = effects; effects = []; for (const effect of due) effect() }
+    const draw = state => {
+      const once = () => {
+        const inOrg = all(org({ state, nav: { agent: name }, go() {}, refresh: () => { refreshed++ } })).find(node => node.type?.name === 'AgentPanel')
+        drawn.panel = (panel ??= mount(inOrg.type))(inOrg.props)
+        const inPanel = all(drawn.panel).find(node => node.type?.name === 'SwitchCard')
+        drawn.card = inPanel && (card ??= mount(inPanel.type))(inPanel.props)
+      }
+      once(); flush(); once(); flush()
+      return drawn
+    }
+    return { draw, refreshed: () => refreshed }
+  }
+
+  const realFetch = globalThis.fetch
+  let calls = [], answer = {}
+  globalThis.fetch = async (url, options) => { calls.push({ path: String(url).replace(/^.*\/crew\/api\//, '').replace(/\?.*$/, ''), method: options.method, body: options.body && JSON.parse(options.body) }); return answer.error ? { ok: false, status: 400, json: async () => answer } : { ok: true, json: async () => answer } }
+  const press = async (tree, words) => { calls = []; button(tree, words).props.onClick(); await settle() }
+  try {
+    const name = 'Top & Co', busy = stateOf(agent(name)), waiting = stateOf(agent(name, { pendingSwitch: { cli: 'grok', model: 'grok-4.7' } }))
+    const view = open(name)
+    let { card, panel } = view.draw(busy)
+    check('T-33 the open agent shows "Switch after run" under its heading', Boolean(button(card, 'Switch after run')) && text(all(card).find(node => node.type === 'h3')) === 'Switch after this run')
+    check('T-33 the help says nothing is stopped and no money is spent', ['finishes what it is doing', 'an idle agent moves now', 'Nothing that is running is stopped', 'does not spend money'].every(words => text(card).includes(words)), text(card))
+    check('T-33 no Cancel switch when nothing waits', !button(card, 'Cancel switch'))
+    check('T-33 the choices start from what the agent runs on now', fieldOf(card, 'Runs on').props.value === 'claude' && fieldOf(card, 'Model').props.value === 'opus')
+    const listed = tree => all(fieldOf(tree, 'Runs on')).filter(node => node.type === 'option' && node.props.value).map(node => node.props.value).join()
+    check('T-33 the tools are the ones the settings offer', listed(card) === 'claude,grok,dsh' && listed(card) === listed(panel), listed(card))
+    const adding = open('+').draw(busy)
+    check('T-33 the Add-agent form has no switch', !adding.card && Boolean(button(adding.panel, 'Add agent')) && !button(adding.panel, 'Switch after run'))
+
+    fieldOf(card, 'Runs on').props.onChange({ target: { value: 'grok' } }); ({ card } = view.draw(busy))
+    check('T-33 another tool does not keep the old tool\'s model', fieldOf(card, 'Model').props.value === '')
+    answer = { pending: true }
+    await press(card, 'Switch after run')
+    check('T-33 no model chosen is sent as an empty string', JSON.stringify(calls[0].body) === '{"cli":"grok","model":""}', JSON.stringify(calls))
+    fieldOf(card, 'Model').props.onChange({ target: { value: 'grok-4.7' } }); ({ card } = view.draw(busy))
+    const before = view.refreshed()
+    await press(card, 'Switch after run')
+    check('T-33 the press posts the chosen tool and model to that agent, and nothing else', JSON.stringify(calls) === JSON.stringify([{ path: `agents/${encodeURIComponent(name)}/switch`, method: 'POST', body: { cli: 'grok', model: 'grok-4.7' } }]), JSON.stringify(calls))
+    check('T-33 the page refreshes after the press', view.refreshed() === before + 1);
+    ({ card } = view.draw(waiting))
+    check('T-33 a waiting switch is told in a note', text(card).includes('It will switch after this run.'), text(card))
+
+    answer = { cancelled: true }
+    await press(card, 'Cancel switch')
+    check('T-33 Cancel switch sends only the cancel', JSON.stringify(calls) === JSON.stringify([{ path: `agents/${encodeURIComponent(name)}/switch`, method: 'POST', body: { cancel: true } }]), JSON.stringify(calls))
+    check('T-33 the page refreshes after a cancel, and the note says so', view.refreshed() === before + 2 && text(view.draw(busy).card).includes('The waiting switch is cancelled.'))
+    answer = { cancelled: false }
+    await press(view.draw(waiting).card, 'Cancel switch')
+    check('T-33 a cancel that came too late says nothing was waiting', text(view.draw(waiting).card).includes('There was no switch waiting.'))
+    answer = { applied: true }
+    await press(view.draw(busy).card, 'Switch after run')
+    check('T-33 an idle agent is told to have switched', text(view.draw(busy).card).includes('It has switched.'))
+    answer = { error: 'No tool called grok' }
+    await press(view.draw(busy).card, 'Switch after run')
+    check('T-33 a refused switch shows why', text(view.draw(busy).card).includes('No tool called grok') && !text(view.draw(busy).card).includes('It has switched.'))
+
+    answer = { ok: true }
+    const saving = open(name)
+    await press(saving.draw(busy).panel, 'Save')
+    check('T-33 Save still saves the team and fires no switch', calls.length === 1 && calls[0].path === 'team' && calls[0].method === 'PUT', JSON.stringify(calls))
+    // the run ended while the settings were open: the agent is on its new model, and Save must not take it back
+    answer = { pending: true }
+    await press(saving.draw(busy).card, 'Switch after run')
+    saving.draw(waiting)
+    const moved = saving.draw(stateOf(agent(name, { cli: 'grok', model: 'grok-4.7', extraArgs: undefined })))
+    check('T-33 the waiting note goes once the switch has happened', !text(moved.card).includes('It will switch after this run.'))
+    answer = { ok: true }
+    await press(moved.panel, 'Save')
+    const kept = calls[0].body.team[0]
+    check('T-33 Save after a switch keeps the new tool and model, without the old flags', kept.cli === 'grok' && kept.model === 'grok-4.7' && kept.extraArgs === '', JSON.stringify(kept))
+  } finally { globalThis.fetch = realFetch }
+}
+
 if (!process.exitCode) console.log(`${passed} checks passed`)

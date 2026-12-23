@@ -17,6 +17,10 @@ Agents can run on **any model your DSH knows** (local models included), or on th
 - **Collectives.** Separate teams, tasks and goals, with a switcher.
 - **Live runs.** Every run of every agent, as a tree, with live activity and a Stop button.
 - **The Collective.** The whole collective as a live picture: who reports to whom, and who is working right now.
+- **Large collectives stay quick.** Looking at the page does not rebuild every task when nothing has changed.
+- **DSH 0.3.** It works on DSH 0.3 as well as 0.2.
+- **Switch after this run.** From the Agents page (**Org** in the full view) you can move an agent to another model. A busy agent finishes its current run first, and you can cancel the switch while it waits.
+- **Disk and usage limits.** See how much disk the task copies use, and when a tool has hit its usage limit.
 
 ## What it looks like
 
@@ -424,7 +428,7 @@ Anything outside your chosen limit waits for you. Only you can turn the switch o
 
 ### Check the morning list
 
-When there is anything to show, the morning list is the first thing on the page, newest first. Each decision says what was asked, what the Queen answered, why, and how to undo it. It also lists what is waiting that only you can do. Only you can clear the list. Every action the Queen takes is visible both on the task she touched and in this list: there are no hidden decisions.
+When there is anything to show, the morning list is the first thing on the page, newest first. Each decision says what was asked, what the Queen answered, why, and how to undo it. It also lists what is waiting that only you can do. Only you can clear the list. Every action the Queen takes is visible both on the task she touched and in this list: there are no hidden decisions. If a tool hits a usage limit, the morning list says so once, and nothing is changed for you.
 
 ### What she never does
 

@@ -4,6 +4,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { Board } from '../lib/board.js'
+import { Crew, portableMember } from '../lib/crew.js'
 import { apply } from '../lib/index.js'
 import { Queen } from '../lib/queen.js'
 
@@ -1461,6 +1463,120 @@ await scenario('the Queen\'s desk: a folder with her instructions, and one saved
   assert.equal(Object.keys({ ...queen.retried, ...queen.nudged, ...queen.noted }).some(key => /^main:T-1(:|$)/.test(key)), false, 'a task that closes later loses its keys at the next save')
   queen.stop(); rmSync(dir, { recursive: true, force: true })
   ok('closed tasks leave the noted, retried and nudged books; open tasks never do, across save and load')
+}
+
+// ==== T-31: one morning note per tool that hit its usage limit, and a team that never brings a waiting switch along. ====
+
+/** Two collectives with real boards and one Queen over them. `fail` runs a stand-in tool that stops on its usage limit. */
+const limitHive = settings => {
+  const dir = mkdtempSync(join(tmpdir(), 'queen-limits-')), companies = new Map()
+  writeFileSync(join(dir, 'queen.json'), JSON.stringify({ settings }))
+  for (const [id, name] of [['main', 'Main'], ['second', 'Second']]) {
+    const crew = new Crew({ stateDir: join(dir, id) }), board = new Board(crew)
+    for (const [tool, label] of [['spent', 'Spent Tool'], ['empty', 'Empty Tool']]) crew.addRunner({ id: tool, label, bin: 'sh', argv: ['-c', 'echo "usage limit reached" >&2; exit 1', '{prompt}'] })
+    companies.set(id, { id, name, crew, board })
+  }
+  const h = { companies, main: companies.get('main'), queen: new Queen({ baseDir: dir, companies }) }
+  h.until = async (check, what) => {
+    for (const end = Date.now() + 8000; Date.now() < end;) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 25)) }
+    assert.fail(`timed out waiting for: ${what}`)
+  }
+  h.quiet = () => h.until(() => [...companies.values()].every(({ crew }) => !crew.running().length), 'the runs to end')
+  h.fail = async (cli, { crew } = h.main) => { crew.start({ cli, prompt: 'x' }, { kind: 'session', id: 's' }); await h.quiet() }
+  h.notes = () => h.queen.morning.map(entry => `${entry.collective.id}: ${entry.what}`)
+  h.restart = () => { h.queen.stop(); h.queen = new Queen({ baseDir: dir, companies }) }
+  h.close = async () => {
+    h.queen.stop()
+    for (const { crew, board } of companies.values()) { board.stop(); crew.stopAll() }
+    await h.quiet(); rmSync(dir, { recursive: true, force: true })
+  }
+  return h
+}
+const limitCheck = async (name, settings, body) => {
+  const h = limitHive(settings)
+  try { await body(h); ok(name) } finally { await h.close() }
+}
+const SPENT = 'Spent Tool hit its usage limit. Nothing was changed.', EMPTY = 'Empty Tool hit its usage limit. Nothing was changed.'
+
+await limitCheck('a usage limit gives one morning note per collective and tool in two hours, also across a restart', { cli: 'queen-double', model: 'm' }, async h => {
+  await h.queen.watch()
+  assert.deepEqual(h.notes(), [], 'no limit, no note')
+  await h.fail('spent')
+  await h.queen.watch()
+  assert.deepEqual(h.notes(), [`main: ${SPENT}`])
+  const [note] = h.queen.view().morning
+  assert.equal(note.taskId, undefined, 'it is about a tool, not a task')
+  assert.ok(note.why && note.undo, 'the page shows both, so neither is empty')
+  await h.queen.watch(); await h.fail('spent'); await h.queen.watch()
+  assert.equal(h.notes().length, 1, 'neither a second watch nor a second hit repeats it')
+  await h.fail('empty'); await h.queen.watch()
+  assert.deepEqual(h.notes(), [`main: ${EMPTY}`, `main: ${SPENT}`], 'another tool has its own note')
+  await h.fail('spent', h.companies.get('second')); await h.queen.watch()
+  assert.deepEqual(h.notes(), [`second: ${SPENT}`, `main: ${EMPTY}`, `main: ${SPENT}`], 'another collective has its own note')
+  h.queen.morningClear(); h.restart(); await h.queen.watch()
+  assert.deepEqual(h.notes(), [], 'neither a restart nor a cleared list repeats it')
+
+  const minutesAgo = minutes => { h.queen.noted['main:tool-limit:spent'] = Date.now() - minutes * 60000 }
+  minutesAgo(119); await h.queen.watch()
+  assert.deepEqual(h.notes(), [], 'not yet two hours')
+  minutesAgo(121); await h.queen.watch(); await h.queen.watch()
+  assert.deepEqual(h.notes(), ['main: Spent Tool hit its usage limit and 2 runs stopped. Nothing was changed.'], 'one new note, not a pile')
+})
+
+for (const [when, settings] of [['she is off', {}], ['she is off with away switched on', { away: true, limit: 'questions' }],
+  ['away is off', { cli: 'queen-double', model: 'm', away: false, limit: 'questions' }], ['her limit is nothing', { cli: 'queen-double', model: 'm', away: true, limit: 'nothing' }]]) {
+  await limitCheck(`the usage-limit note is written when ${when}, and changes nothing else`, settings, async h => {
+    const { crew, board } = h.main
+    crew.setTeam([{ name: 'Worker', role: 'works', cli: 'spent', model: 'its-model', budgetUsd: 5 }])
+    const task = board.create({ title: 'stopped by the limit', assignee: 'Worker', by: 'you' })
+    await h.until(() => task.runs.length && !crew.running().length && board.toolLimits().spent && task.failed, 'the run to stop on its limit')
+    const seen = () => structuredClone({ settings: h.queen.settings, team: crew.team, spend: board.spend('Worker'), runs: crew.workers.size,
+      task: { thread: task.thread, status: task.status, runs: task.runs, waiting: task.waiting }, books: [h.queen.retried, h.queen.nudged] })
+    const before = seen()
+    await h.queen.watch()
+    assert.deepEqual(h.notes(), [`main: ${SPENT}`])
+    assert.deepEqual(seen(), before)
+    assert.equal(crew.member('Worker').pendingSwitch, undefined)
+  })
+}
+
+await limitCheck('a stopped Queen writes no usage-limit note', { cli: 'queen-double', model: 'm', away: true, limit: 'reports' }, async h => {
+  await h.fail('spent')
+  h.queen.stopEverything(); await h.queen.watch()
+  assert.deepEqual(h.notes(), [])
+})
+
+{
+  const dir = mkdtempSync(join(tmpdir(), 'queen-portable-')), crew = new Crew({ stateDir: dir })
+  const arrived = { cli: 'grok', model: 'from-the-file' }, waiting = { cli: 'kimi', model: 'from-the-server' }
+  const kept = { name: 'Mover', role: 'moves things', reportsTo: 'Boss', cli: 'claude', model: 'old', extraArgs: ['--one'], instructions: 'Move with care.',
+    startStep: 1, maxStep: 3, noRules: true, stepUp: [{ cli: 'codex', model: 'bigger', extraArgs: ['--deep'] }], access: 'routine', budgetUsd: 12, maxRunsMonth: 30, priceIn: 1, priceCached: 0.1, priceOut: 4 }
+  const live = { ...kept, pendingSwitch: arrived, escalationCount: 3, paused: true, pausedWhy: 'budget' }
+
+  const portable = portableMember(live)
+  assert.deepEqual(portable, kept)
+  assert.equal('pendingSwitch' in portable, false)
+  portable.stepUp[0].model = 'edited'; portable.extraArgs.push('--two')
+  assert.deepEqual([live.stepUp[0].model, live.extraArgs], ['bigger', ['--one']], 'the record is a copy, not a hold on the live team')
+  ok('the portable record of an agent keeps its settings and leaves out a waiting switch and whatever else is of the moment')
+
+  crew.setTeam([{ ...kept, pendingSwitch: arrived }])
+  assert.equal(crew.member('Mover').pendingSwitch, undefined)
+  assert.deepEqual(portableMember(crew.member('Mover')), kept, 'the real settings survive')
+  assert.doesNotMatch(readFileSync(join(dir, 'team.json'), 'utf8'), /pendingSwitch|from-the-file/, 'nor is it on disk')
+  crew.setTeam([{ name: 'Plain', cli: 'claude' }])
+  const plain = portableMember(crew.member('Plain'))
+  assert.deepEqual([plain.startStep, plain.maxStep, plain.noRules], [0, undefined, undefined], 'a start step of 0 is kept; what was never set stays unset')
+  crew.setTeam([kept])
+  ok('a new agent whose record brings a waiting switch is stored without it, with its real settings')
+
+  crew.member('Mover').pendingSwitch = waiting
+  crew.setTeam([{ ...kept, role: 'edited', pendingSwitch: arrived }])
+  assert.deepEqual([crew.member('Mover').role, crew.member('Mover').pendingSwitch], ['edited', waiting])
+  crew.setTeam([{ ...kept, model: 'other', pendingSwitch: arrived }])
+  assert.equal(crew.member('Mover').pendingSwitch, undefined, 'a save that changes the model is the switch')
+  ok('a save keeps the server\'s own waiting switch and never takes one from the record')
+  rmSync(dir, { recursive: true, force: true })
 }
 
 console.log(`\n${passed} Queen checks passed`)

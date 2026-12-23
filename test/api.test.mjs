@@ -1407,6 +1407,22 @@ for (const name of ['Boss', 'W1', 'W2']) {
   assert.deepEqual([waiting.cli, waiting.model, waiting.extraArgs], ['toolone', 'old', ['--one']])
   assert.deepEqual(waiting.pendingSwitch, { cli: 'tooltwo', model: 'newer', extraArgs: ['--two'] })
   assert.equal((await good('GET', `tasks/${task.id}?c=${c}`, { as: 'page' })).runs.length, 1)
+
+  // the owner takes a waiting switch back
+  const cancel = { cancel: true }, saved = () => JSON.parse(readFileSync(join(dir, 'companies', c, 'team.json'), 'utf8')).find(entry => entry.name === 'Busy').pendingSwitch
+  for (const who of [{ as: busyPass }, {}, { as: busyPass, page: true }, { as: 'page', origin: 'http://elsewhere.example' }]) assert.equal((await ask('POST', `agents/Busy/switch?c=${c}`, { ...who, body: cancel })).status, 403)
+  assert.equal((await ask('POST', `agents/Nobody/switch?c=${c}`, { as: 'page', body: cancel })).status, 404)
+  assert.equal((await ask('POST', `agents/Busy/switch?c=${c}`, { as: 'page', body: { ...cancel, ...to } })).status, 400)
+  assert.equal((await ask('POST', `agents/switch?c=${c}`, { as: 'page', body: { ...cancel, names: ['Busy'] } })).status, 400, 'one agent at a time')
+  assert.deepEqual(await member('Busy'), waiting, 'a refused cancel changes nothing'); assert.deepEqual(saved(), waiting.pendingSwitch)
+  const { pendingSwitch, ...stays } = waiting
+  assert.deepEqual(await good('POST', `agents/Busy/switch?c=${c}`, { as: 'page', body: cancel }), { agent: stays, cancelled: true })
+  assert.deepEqual(await member('Busy'), stays); assert.equal(saved(), undefined, 'and it is saved')
+  assert.deepEqual(await good('POST', `agents/Busy/switch?c=${c}`, { as: 'page', body: cancel }), { agent: stays, cancelled: false })
+  assert.equal((await good('GET', `health?c=${c}`, { as: 'page' })).running, 1, 'the run goes on')
+  assert.equal((await good('POST', `agents/Busy/switch?c=${c}`, { as: 'page', body: pendingSwitch })).pending, true)
+  ok('only the owner\'s page cancels a waiting switch; the agent and its run stay as they are, and with none waiting nothing changes')
+
   writeFileSync(go, '')
   await until(async () => !(await member('Busy')).pendingSwitch, 'the switch to follow the run')
   const moved = await member('Busy')
@@ -1423,9 +1439,40 @@ for (const name of ['Boss', 'W1', 'W2']) {
   rmSync(go); rmSync(ticket)
   await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'one more', assignee: 'Busy', cwd: dir } })
   await until(() => existsSync(ticket) && readFileSync(ticket, 'utf8').trim(), 'the switched agent to start again')
-  assert.equal('toolLimits' in await good('GET', 'state', { as: readFileSync(ticket, 'utf8').trim() }), false)
-  writeFileSync(go, '')
+  const runningPass = readFileSync(ticket, 'utf8').trim()
+  assert.equal('toolLimits' in await good('GET', 'state', { as: runningPass }), false)
   ok('the owner\'s state shows a tool that hit its usage limit; an agent\'s does not')
+
+  // the health counts, for the owner only
+  await good('PUT', `settings?c=${c}`, { as: 'page', body: { maxRunning: 1 } })
+  await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'waits for a place', assignee: 'Idle', cwd: dir } })
+  for (const status of ['blocked', 'cancelled']) await good('PATCH', `tasks/${(await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: status } })).id}?c=${c}`, { as: 'page', body: { status } })
+  const { stateFiles, uptimeSeconds, ...counts } = await good('GET', `health?c=${c}`, { as: 'page' })
+  const shown = await good('GET', `state?c=${c}`, { as: 'page' }), having = status => shown.tasks.filter(entry => entry.status === status).length
+  assert.deepEqual(counts, { tasksByStatus: { todo: having('todo'), in_progress: having('in_progress'), in_review: having('in_review'), blocked: having('blocked'), done: having('done'), cancelled: 1 },
+    running: 1, queued: 1, blocked: having('blocked'), maxRunning: 1, toolLimits: shown.toolLimits })
+  assert.ok(counts.blocked >= 1); assert.equal(counts.toolLimits.spent.count, 1)
+  assert.ok(Number.isInteger(uptimeSeconds) && uptimeSeconds >= 0 && uptimeSeconds <= process.uptime())
+  for (const key of ['tasksByStatus', 'stateFiles', 'uptimeSeconds']) assert.equal(key in shown, false, 'the state itself stays as it was')
+  // the collective saves these files by itself now and then, so each look comes straight after they are put in place
+  const files = ['board.json', 'workers.json'].map(name => join(dir, 'companies', c, name))
+  const sizes = async (...expected) => { const got = (await good('GET', `health?c=${c}`, { as: 'page' })).stateFiles; return JSON.stringify(got) === JSON.stringify({ 'board.json': expected[0], 'workers.json': expected[1] }) }
+  await until(() => { writeFileSync(files[0], 'x'.repeat(1234)); writeFileSync(files[1], 'é'.repeat(50)); return sizes(1234, 100) }, 'the sizes of the files, in bytes')
+  await until(() => { for (const file of files) rmSync(file, { force: true }); return sizes(0, 0) }, 'missing files to count as nothing')
+  assert.deepEqual(Object.keys(stateFiles), ['board.json', 'workers.json'])
+  for (const who of [{ as: runningPass }, {}, { as: runningPass, page: true }, { as: 'page', origin: 'http://elsewhere.example' }]) {
+    const refused = await ask('GET', `health?c=${c}`, who)
+    assert.equal(refused.status, 403); assert.deepEqual(Object.keys(refused.value), ['error'])
+  }
+  ok('health gives the owner, and nobody else, the counts, the limits and the sizes of the saved files')
+
+  // a cancelled switch does not happen when the run ends
+  assert.equal((await good('POST', `agents/Busy/switch?c=${c}`, { as: 'page', body: { cli: 'toolone' } })).pending, true)
+  assert.equal((await good('POST', `agents/Busy/switch?c=${c}`, { as: 'page', body: { cancel: true } })).cancelled, true)
+  writeFileSync(go, '')
+  await until(async () => (await good('GET', `state?c=${c}`, { as: 'page' })).workers.every(run => run.member !== 'Busy' || run.status !== 'running'), 'the run to end')
+  assert.deepEqual(await member('Busy'), moved)
+  ok('a run that ends after its switch was cancelled leaves the agent on its tool')
 }
 
 shutDown()
