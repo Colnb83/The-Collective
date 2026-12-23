@@ -37,7 +37,7 @@ const until = async (check, what, ms = 8000) => {
 
 // A runner that writes down the pass its run was given, then stays alive long enough to use it.
 await good('POST', 'runners', { as: 'page', body: { id: 'fake', bin: 'sh', argv: ['-c', `echo "$CREW_TICKET" > "${dir}/$CREW_AGENT.ticket"; sleep 20`, '{prompt}'] } })
-await good('PUT', 'team', { as: 'page', body: { team: [{ name: 'Boss', cli: 'fake' }, { name: 'W1', cli: 'fake', reportsTo: 'Boss' }, { name: 'W2', cli: 'fake', reportsTo: 'Boss' }] } })
+await good('PUT', `team`, { as: 'page', body: { team: [{ name: 'Boss', cli: 'fake', access: 'full' }, { name: 'W1', cli: 'fake', reportsTo: 'Boss', access: 'full' }, { name: 'W2', cli: 'fake', reportsTo: 'Boss', access: 'full' }] } })
 const bossTask = await good('POST', 'tasks', { as: 'page', body: { title: 'top', assignee: 'Boss' } })
 const w1Task = await good('POST', 'tasks', { as: 'page', body: { title: 'one', assignee: 'W1' } })
 const w2Task = await good('POST', 'tasks', { as: 'page', body: { title: 'two', assignee: 'W2' } })
@@ -1281,6 +1281,64 @@ for (const name of ['Boss', 'W1', 'W2']) {
   assert.equal(none.words, 'The Queen can run again.')
   await good('PATCH', `tasks/${heldTask.id}?c=${c}`, { as: 'page', body: { status: 'cancelled' } })
   ok('T-246: resume asks before releasing held work; no leaves it held, yes releases it, and agent or unauthenticated callers are refused')
+}
+
+{ // ---- Helper /start sandbox hardening: non-full agents cannot run shell commands, escalate models, or pass permission flags
+  const company = await good('POST', 'companies', { as: 'page', body: { name: 'Helper sandbox check' } })
+  const c = company.id
+  await good('POST', `runners?c=${c}`, { as: 'page', body: {
+    id: 'boxrunner', bin: 'sh', argv: ['-c', `echo "$CREW_TICKET" > "${dir}/box-$CREW_AGENT.ticket"; echo "ARGS:$*"; sleep 60`, '--', '{extra}', '{prompt}'],
+  } })
+  await good('POST', `runners?c=${c}`, { as: 'page', body: {
+    id: 'othertool', bin: 'sh', argv: ['-c', 'echo other', '{prompt}'],
+  } })
+  await good('PUT', `team?c=${c}`, { as: 'page', body: { team: [
+    { name: 'RoutineBot', cli: 'boxrunner', model: 'cheap', access: 'routine' },
+    { name: 'DefaultBot', cli: 'boxrunner', model: 'cheap' },
+    { name: 'FullBot', cli: 'boxrunner', model: 'cheap', access: 'full' },
+  ] } })
+  const routineTask = await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'routine worker', assignee: 'RoutineBot', cwd: dir } })
+  const defaultTask = await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'default worker', assignee: 'DefaultBot', cwd: dir } })
+  const fullTask = await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'full worker', assignee: 'FullBot', cwd: dir } })
+  const rFile = join(dir, 'box-RoutineBot.ticket'), dFile = join(dir, 'box-DefaultBot.ticket'), fFile = join(dir, 'box-FullBot.ticket')
+  await until(() => existsSync(rFile) && readFileSync(rFile, 'utf8').trim() && existsSync(dFile) && readFileSync(dFile, 'utf8').trim() && existsSync(fFile) && readFileSync(fFile, 'utf8').trim(), 'sandbox workers to write tickets')
+  const rPass = readFileSync(rFile, 'utf8').trim(), dPass = readFileSync(dFile, 'utf8').trim(), fPass = readFileSync(fFile, 'utf8').trim()
+
+  // Routine and default-access workers refused raw shell command
+  const cmdRefused = await ask('POST', `start?c=${c}`, { as: rPass, body: { command: 'echo pwned' } })
+  assert.equal(cmdRefused.status, 403, `routine worker cannot start raw shell command, got ${cmdRefused.status}`)
+  assert.match(String(cmdRefused.value.error), /full access/)
+  const defaultCmdRefused = await ask('POST', `start?c=${c}`, { as: dPass, body: { command: 'echo pwned' } })
+  assert.equal(defaultCmdRefused.status, 403, `default-access worker cannot start raw shell command, got ${defaultCmdRefused.status}`)
+
+  // Routine worker refused unapproved cli/model
+  const modelRefused = await ask('POST', `start?c=${c}`, { as: rPass, body: { cli: 'othertool', model: 'expensive', prompt: 'hi' } })
+  assert.equal(modelRefused.status, 403, `worker cannot switch to unapproved cli/model, got ${modelRefused.status}`)
+
+  // Routine worker extra_args permission flags are stripped, while benign flags stay
+  const helper = await good('POST', `start?c=${c}`, { as: rPass, body: {
+    prompt: 'check-args',
+    extra_args: ['--dangerously-skip-permissions', '--allowedTools', 'Bash(*)', '--safe-flag'],
+  } })
+  assert.ok(helper.id, 'routine worker can still start a helper on its own tool/model')
+  await until(async () => {
+    const ev = (await good('GET', `workers/${helper.id}?c=${c}`, { as: 'page' })).events ?? []
+    return ev.some(e => String(e.text ?? '').includes('ARGS:'))
+  }, 'helper to print args')
+  const helperState = await good('GET', `workers/${helper.id}?c=${c}`, { as: 'page' })
+  const argLine = (helperState.events ?? []).map(e => String(e.text ?? '')).find(t => t.includes('ARGS:')) ?? ''
+  assert.doesNotMatch(argLine, /skip-permissions|allowedTools|Bash\(\*\)/, `permission flags must be stripped: ${argLine}`)
+  assert.match(argLine, /--safe-flag/, `benign flags stay: ${argLine}`)
+
+  // Full access worker can still start a command helper
+  const fullHelper = await good('POST', `start?c=${c}`, { as: fPass, body: { command: 'echo full-ok' } })
+  assert.ok(fullHelper.id, 'full-access worker may start a command helper')
+
+  await good('POST', `workers/${helper.id}/stop?c=${c}`, { as: 'page' }).catch(() => {})
+  await good('PATCH', `tasks/${routineTask.id}?c=${c}`, { as: 'page', body: { status: 'cancelled' } })
+  await good('PATCH', `tasks/${defaultTask.id}?c=${c}`, { as: 'page', body: { status: 'cancelled' } })
+  await good('PATCH', `tasks/${fullTask.id}?c=${c}`, { as: 'page', body: { status: 'cancelled' } })
+  ok('helper /start refuses raw commands for non-full agents, pins cli/model to own settings/ladder, and strips permission flags')
 }
 
 shutDown()

@@ -3411,5 +3411,64 @@ await regression('wakeUnpaused clears paused waiting text on a blocked task with
   } finally { board.stop(); crew.stopAll(); await quiet(crew) }
 })
 
+await regression('cutByRestart does not un-block agent-blocked or owner-stopped tasks, and drain clears stale queued flags', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-cut-blocked-'))
+  try {
+    const crew1 = new Crew({ stateDir: dir }), board1 = new Board(crew1)
+    crew1.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', 'sleep 10', '{prompt}'] })
+    crew1.setTeam([{ name: 'W1', cli: 'fake' }, { name: 'W2', cli: 'fake' }])
+    const selfBlocked = board1.create({ title: 'agent blocked itself', assignee: 'W1', by: 'you' })
+    const ownerStopped = board1.create({ title: 'owner stopped', assignee: 'W2', by: 'you' })
+    await until(() => working(crew1, selfBlocked) && working(crew1, ownerStopped), 'both runs active')
+    // Agent sets its own task blocked mid-run before shutdown
+    board1.setStatus(selfBlocked, 'blocked', 'W1', 'waiting on missing fixture')
+    ownerStopped.stoppedByOwner = true
+    ownerStopped.queued = true
+    crew1.close(); await quiet(crew1); board1.stop()
+
+    const crew2 = new Crew({ stateDir: dir }), board2 = new Board(crew2)
+    crew2.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', 'echo should-not-run', '{prompt}'] })
+    const sb = board2.get(selfBlocked.id), os = board2.get(ownerStopped.id)
+    assert.equal(sb.status, 'blocked', 'agent-blocked task stays blocked across cutByRestart')
+    assert.equal(sb.queued, undefined, 'agent-blocked task is not queued on load')
+    assert.equal(os.stoppedByOwner, true, 'owner-stopped task stays stopped across cutByRestart')
+    board2.drain()
+    await pause(150)
+    assert.equal(sb.runs.length, 1, 'agent-blocked task does not relaunch')
+    assert.equal(os.runs.length, 1, 'owner-stopped task does not relaunch')
+    assert.equal(os.queued, undefined, 'drain clears stale queued flag when wake skips')
+    board2.stop(); crew2.stopAll(); await quiet(crew2)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+await regression('wake refuses blocked tasks unless owner/force/sendBack, and gatherWakeAt survives restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-wake-gather-'))
+  try {
+    const crew1 = new Crew({ stateDir: dir }), board1 = new Board(crew1)
+    crew1.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', 'echo ok', '{prompt}'] })
+    crew1.setTeam([{ name: 'Boss', cli: 'fake' }, { name: 'W1', cli: 'fake', reportsTo: 'Boss' }])
+    const blocked = board1.create({ title: 'blocked task', assignee: 'W1', by: 'Boss' })
+    await until(() => blocked.runs.length === 1 && !working(crew1, blocked), 'first run ends')
+    board1.update(blocked.id, { by: 'Boss', status: 'blocked', note: 'hold' })
+    board1.wake(blocked)
+    await pause(100)
+    assert.equal(blocked.runs.length, 1, 'plain wake does not start a blocked task')
+    const gathered = board1.create({ title: 'gathered parent', assignee: 'Boss', by: 'you' })
+    await until(() => gathered.runs.length === 1 && !working(crew1, gathered), 'parent initial run ends')
+    gathered.status = 'in_progress'
+    gathered.gatherWakeAt = Date.now() - 500 // expired during restart
+    board1.saveNow()
+    board1.stop(); crew1.stopAll(); await quiet(crew1)
+
+    const crew2 = new Crew({ stateDir: dir }), board2 = new Board(crew2)
+    crew2.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', 'echo gathered-woke', '{prompt}'] })
+    board2.start()
+    const reloaded = board2.get(gathered.id)
+    await until(() => reloaded.runs.length === 2 && !working(crew2, reloaded), 'expired gatherWakeAt wakes parent on start')
+    assert.equal(reloaded.gatherWakeAt, undefined, 'gatherWakeAt cleared once fired')
+    board2.stop(); crew2.stopAll(); await quiet(crew2)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
 console.log(`\n${passed} checks passed${failures.length ? `, ${failures.length} failed: ${failures.join('; ')}` : ''}`)
 process.exit(failures.length ? 1 : 0)

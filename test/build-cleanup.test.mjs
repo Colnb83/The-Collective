@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Crew } from '../lib/crew.js'
 import { Board } from '../lib/board.js'
+import { makeCopy, sweepIncompleteCopies } from '../lib/workspace.js'
 
 let passed = 0
 const ok = name => { passed++; console.log(`ok   ${name}`) }
@@ -133,4 +134,33 @@ const make = (script = 'date +%N >> "$CREW_AGENT.txt"; echo report') => {
   rmSync(repo, { recursive: true, force: true })
 }
 
-assert.ok(passed >= 4)
+{ // ---- sweepIncompleteCopies removes leftover .making folders and unrecorded base-less git clones, keeping valid copies and plain folders
+  const { repo } = makeRepo()
+  const copies = mkdtempSync(join(tmpdir(), 'copies-sweep-'))
+  try {
+    const valid = join(copies, 'T-1')
+    makeCopy({ repo, dir: valid, branch: 'collective/test/T-1' })
+    const making1 = join(copies, 'T-2.making')
+    const making2 = join(copies, 'T-3.making.99999.12345')
+    const partial = join(copies, 'T-4')
+    const plain = join(copies, 'T-5')
+    mkdirSync(making1, { recursive: true }); writeFileSync(join(making1, 'x'), '1')
+    mkdirSync(making2, { recursive: true }); writeFileSync(join(making2, 'x'), '2')
+    execFileSync('git', ['clone', '-q', repo, partial]) // has .git, no refs/collective/base
+    mkdirSync(join(plain, 'in-the-way'), { recursive: true }) // non-git folder: must not be touched
+
+    const removed = sweepIncompleteCopies(copies, id => id === 'T-1')
+    assert.equal(removed, 3, 'swept both .making folders and the half-cloned git copy')
+    assert.equal(existsSync(making1), false, 'old .making removed')
+    assert.equal(existsSync(making2), false, 'per-pid .making removed')
+    assert.equal(existsSync(partial), false, 'unrecorded base-less git copy removed')
+    assert.equal(existsSync(valid), true, 'recorded valid copy kept')
+    assert.equal(existsSync(plain), true, 'non-git folder left untouched')
+    ok('sweepIncompleteCopies cleans leftover .making and base-less clones without touching valid copies')
+  } finally {
+    rmSync(copies, { recursive: true, force: true })
+    rmSync(repo, { recursive: true, force: true })
+  }
+}
+
+assert.ok(passed >= 5)
