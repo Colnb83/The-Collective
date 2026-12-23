@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlink
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Crew, dshAccessPatch, dshHome, dshPatch, keepImportant, readLine } from '../lib/crew.js'
+import { Crew, dshHome, dshModels, dshPatch, keepImportant, readLine } from '../lib/crew.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'crew-check-'))
 const crew = new Crew({ stateDir: dir })
@@ -421,9 +421,6 @@ console.log('\ncrew wiring ok')
   for (const end = Date.now() + 8000; Date.now() < end && !existsSync(join(accessDir, 'started.args')); ) await new Promise(resolve => setTimeout(resolve, 50))
   await new Promise(resolve => setTimeout(resolve, 100))
   assert.ok(readFileSync(join(accessDir, 'started.args'), 'utf8').includes('--routine-mode'), 'unset, an agent in its own copy works at routine level')
-  const routinePatch = readFileSync(dshAccessPatch(accessDir, 'routine'), 'utf8')
-  assert.match(routinePatch, /sandbox: workspace-write/); assert.match(routinePatch, /approval: never/)
-  assert.match(routinePatch, /^- id: permission\n/, 'DSH matches a patch on its id: without it the row is skipped and the agent keeps asking')
   assert.deepEqual(c.runnerList().find(runner => runner.id === 'echoer').access, ['routine', 'full'], 'the page is told which levels each tool has')
   assert.deepEqual(c.runnerList().find(runner => runner.id === 'claude').access, ['routine', 'full'])
   assert.deepEqual(c.runnerList().find(runner => runner.id === 'kimi').access, [], 'Kimi has no levels: it refuses --yolo and --auto in prompt mode')
@@ -571,6 +568,88 @@ console.log('\ncrew wiring ok')
     assert.equal(loud.worker.status, 'done', 'a long line on the error channel fails nothing'); assert.equal(loud.worker.result, 'fine')
   } finally { c.close(); rmSync(dir, { recursive: true, force: true }) }
   console.log('ok   a data record over 8,000,000 characters fails the run and says why, and is never shown as speech')
+}
+
+{ // ---- the built-in runner: its access flags, fresh and resumed, and the settings of the profile and of DSH's home folder
+  const dir = mkdtempSync(join(tmpdir(), 'crew-dsh-')), bin = join(dir, 'bin'), home = join(dir, 'home'), state = join(dir, 'state'), saw = join(dir, 'saw')
+  mkdirSync(bin); mkdirSync(join(home, 'profiles', 'web'), { recursive: true })
+  writeFileSync(join(bin, 'dsh'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(saw)}, JSON.stringify({ argv: process.argv.slice(2), env: process.env }))\n`, { mode: 0o755 })
+  const set = { DSH_HOME: home, PATH: `${bin}:${process.env.PATH}`, CHECK_PROFILE_KEY: 'profile', CHECK_SHARED_KEY: 'shared', CHECK_HOME_KEY: 'home', CHECK_INSERT_KEY: 'insert' }
+  const before = Object.fromEntries(Object.keys(set).map(name => [name, process.env[name]]))
+  Object.assign(process.env, set)
+  const c = new Crew({ stateDir: state })
+  try {
+    c.setTeam([{ name: 'Default', cli: 'dsh' }, { name: 'Routine', cli: 'dsh', access: 'routine', extraArgs: ['--own'] }, { name: 'Full', cli: 'dsh', access: 'full' }])
+    const seen = async request => {
+      rmSync(saw, { force: true })
+      const worker = c.start({ prompt: '- hello', cwd: dir, ...request }, { kind: 'session', id: 's' })
+      await c.wait([worker.id], { timeoutMs: 20000 })
+      return JSON.parse(readFileSync(saw, 'utf8'))
+    }
+    // every argument in its place; the last one is the prompt, with the board's own words around it
+    const patch = join(state, 'dsh-agent-default.patch.yml'), start = ['--profile', 'headless', '--patch', patch]
+    const routine = ['--permission-mode', 'workspace-write', '--approval-policy', 'never'], full = ['--permission-mode', 'danger-full-access', '--approval-policy', 'never']
+    const resumed = ['--session-id', 'session-1']
+    for (const [how, request, want] of [
+      ['routine', { as: 'Routine', extra_args: ['--more'] }, [...start, ...routine, '--json', '--own', '--more', '--']],
+      ['routine, resumed', { as: 'Routine', resume: 'session-1' }, [...start, ...routine, '--json', ...resumed, '--own', '--']],
+      ['full', { as: 'Full' }, [...start, ...full, '--json', '--']],
+      ['full, resumed', { as: 'Full', resume: 'session-1' }, [...start, ...full, '--json', ...resumed, '--']],
+      ['no level', { as: 'Default' }, [...start, '--json', '--']],
+      ['no level, resumed', { as: 'Default', resume: 'session-1' }, [...start, '--json', ...resumed, '--']],
+      ['no level, in its own copy', { as: 'Default', inCopy: true }, [...start, ...routine, '--json', '--']],
+      ['nobody on the team, with the owner\'s choice', { cli: 'dsh', access: 'full' }, [...start, ...full, '--json', '--']],
+    ]) {
+      const { argv } = await seen(request)
+      assert.deepEqual(argv.slice(0, -1), want, how); assert.match(argv.at(-1), /- hello/, how)
+    }
+    assert.deepEqual(readdirSync(state).filter(name => name.endsWith('.patch.yml')), ['dsh-agent-default.patch.yml'], 'no access patch is written')
+    console.log('ok   a DSH run gets its access level as flags, fresh or resumed, and none without a level')
+
+    const signIns = '- id: credentials\n  disabled: false\n- id: authorization\n  disabled: false\n- id: deepseek-account\n  disabled: false\n'
+    const written = model => readFileSync(dshPatch(state, model), 'utf8')
+    const provider = (name, model, key) => `      ${name}:\n        apiKeyEnv: ${key}\n        models:\n          - id: ${model}\n`
+    const models = (...providers) => `- id: llm-pi-ai\n  config:\n    providers:\n${providers.join('')}`
+    const chosen = (name, model) => `- id: agent-default-model\n  config:\n    provider: ${name}\n    model: ${model}\n`
+    const explicit = "- id: agent-default-model\n  name: '@deepseek-ai/dsh-agent-default-model'\n  config:\n    provider: \"other\"\n    model: \"m:1\"\n"
+    const profileFile = join(home, 'profiles', 'web', 'cordis.patch.yml'), homeFile = join(home, 'cordis.patch.yml')
+    assert.equal(written().trimStart(), signIns, 'no settings file at all'); assert.equal(written('other:m:1'), explicit + signIns)
+    assert.deepEqual(dshModels(), { models: [], fallback: undefined })
+
+    const oldModels = models(provider('mine', 'old', 'CHECK_PROFILE_KEY')), oldChoice = chosen('mine', 'old')
+    writeFileSync(profileFile, `# the profile\n${oldModels}${oldChoice}`)
+    const profileOnly = { models: [{ value: 'mine:old', label: 'mine · old' }], fallback: 'mine:old' }
+    const same = (text, want, why) => assert.equal(text.replace(/\n+/g, '\n'), want, why)
+    assert.deepEqual(dshModels(), profileOnly); same(written(), oldModels + oldChoice + signIns, 'no home file'); same(written('other:m:1'), oldModels + explicit + signIns)
+    for (const empty of ['', '# nothing yet\n', '[]\n']) {
+      writeFileSync(homeFile, empty)
+      assert.deepEqual(dshModels(), profileOnly); same(written(), oldModels + oldChoice + signIns, 'a home file with nothing in it')
+    }
+
+    // the home file wins block by block; what only one side has is kept
+    writeFileSync(homeFile, oldChoice.replace('old', 'new').trimEnd())
+    assert.deepEqual(dshModels(), { models: profileOnly.models, fallback: 'mine:new' })
+    same(written(), oldModels + chosen('mine', 'new') + signIns)
+
+    const newModels = models(provider('mine', 'new', 'CHECK_SHARED_KEY'), provider('added', 'extra', 'CHECK_HOME_KEY')), insert = '- insert:\n    - id: tool\n      config:\n        apiKeyEnv: CHECK_INSERT_KEY\n'
+    writeFileSync(homeFile, `---\n# the home file\n${insert}${newModels}${insert}${chosen('added', 'extra')}`)
+    assert.deepEqual(dshModels(), { models: [{ value: 'mine:new', label: 'mine · new' }, { value: 'added:extra', label: 'added · extra' }], fallback: 'added:extra' })
+    same(written(), newModels + chosen('added', 'extra') + signIns, 'and a row that is no `- id:` block is never copied along')
+    same(written('other:m:1'), newModels + explicit + signIns, 'a model that was asked for replaces only the default')
+    const { env } = await seen({ as: 'Default' })
+    assert.equal(env.CHECK_HOME_KEY, 'home', 'a key named only in the home file reaches the run'); assert.equal(env.CHECK_SHARED_KEY, 'shared'); assert.equal(env.CHECK_INSERT_KEY, 'insert')
+    assert.equal(env.CHECK_PROFILE_KEY, undefined, 'one named only in a block that was replaced does not')
+
+    writeFileSync(homeFile, oldModels); writeFileSync(profileFile, `${insert}${oldChoice}`)
+    assert.deepEqual(dshModels(), profileOnly, 'one block from each'); same(written(), oldModels + oldChoice + signIns)
+    rmSync(profileFile); writeFileSync(homeFile, oldModels + oldChoice)
+    assert.deepEqual(dshModels(), profileOnly, 'a home file and no profile file')
+  } finally {
+    c.close()
+    for (const [name, value] of Object.entries(before)) if (value === undefined) delete process.env[name]; else process.env[name] = value
+    rmSync(dir, { recursive: true, force: true })
+  }
+  console.log('ok   DSH\'s home settings win over the profile\'s, block by block, and saved sign-ins are on in every patch')
 }
 
 { // ---- the built-in runner is found only when its program is on the PATH

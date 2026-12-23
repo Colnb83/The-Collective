@@ -4654,6 +4654,25 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
     tree = await look({ workers: running.map(worker => worker.id === 'w1' ? { ...worker, status: 'done', endedAt: '2026-12-07T15:00:00.000Z' } : worker) })
     check('T-4 lists: and a run that ends leaves them', leadsOf(runsOf(tree)) === '', leadsOf(runsOf(tree)))
 
+    // T-20: who is working now, by tool, on the strip at the top
+    const toolsOf = tree => all(tree).filter(node => node.props.className === 'crew-tools').map(text).join('|')
+    const workingOf = tree => all(tree).filter(node => node.props.className === 'crew-stat').map(text).find(words => words.startsWith('Working'))
+    const titleOf = tree => text(all(tree).find(node => node.props.className === 'crew-title'))
+    const going = (...tools) => tools.map((cli, at) => ({ ...run, id: `r${at}`, name: `r${at}`, cli }))
+    const ownTitle = titleOf(await look())
+    const mixed = [...going('grok', 'claude', 'dsh', 'claude', 'agy', 'grok', 'claude', undefined), { ...ended('w11', 30), cli: 'codex' }]
+    tree = await look({ workers: mixed })
+    check('T-20 header: the tools at work, the most first, then by name', toolsOf(tree) === 'claude: 3 · grok: 2 · agy: 1 · dsh: 1', toolsOf(tree))
+    check('T-20 header: Working still counts every running worker, one with no tool too', workingOf(tree) === 'Working08' && titleOf(tree) === 'The Collective8 working', `${workingOf(tree)} ${titleOf(tree)}`)
+    const strip = sorting(() => toolsOf(pageNow()))
+    check('T-20 header: drawing the line sorts no tasks and no runs', strip === toolsOf(tree) && !sorted.length, String(sorted))
+    tree = await look({ workers: mixed.map(worker => worker.cli === 'claude' ? { ...worker, status: 'done', endedAt: '2026-12-07T15:00:00.000Z' } : worker) })
+    check('T-20 header: the line follows the next look', toolsOf(tree) === 'grok: 2 · agy: 1 · dsh: 1' && workingOf(tree) === 'Working05', `${toolsOf(tree)} ${workingOf(tree)}`)
+    tree = await look({ workers: going(undefined) })
+    check('T-20 header: no line when no running worker names a tool', !all(tree).some(node => node.props.className === 'crew-tools') && workingOf(tree) === 'Working01', workingOf(tree))
+    tree = await look()
+    check('T-20 header: no line when nobody is working', !all(tree).some(node => node.props.className === 'crew-tools') && workingOf(tree) === 'Working00' && titleOf(tree) === ownTitle, `${toolsOf(tree)} ${titleOf(tree)}`)
+
     // the latest runs under the map: a run that is still writing does not sort the ended ones again
     const old = tree => all(tree).filter(node => node.props['data-k'] === 'old').map(node => text(all(node).find(part => part.type === 'time'))).length
     const live = mount(page.LiveTab), liveOf = tree => live({ ...all(tree).find(node => node.type === page.LiveTab).props })
@@ -4705,6 +4724,51 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
   check('T-13 with every finished task drawn the button is gone', rows(tree).length === tasks.length && !more(tree), String(rows(tree).length))
   showFinished(false); tree = showFinished(true)
   check('T-13 Show finished starts from the first 200 again', drawn(tree, 'done', 'cancelled') === 200, String(drawn(tree, 'done', 'cancelled')))
+
+  // ==== T-20: the pills above the list, each with its real total, over the same pages of finished tasks ====
+  showFinished(false)
+  const pills = tree => all(tree).find(node => node.props.className === 'crew-inline crew-pills').children
+  const pillCounts = tree => pills(tree).map(pill => `${pill.children[0]}:${text(pill.children[1])}`).join()
+  const pressed = tree => pills(tree).filter(pill => pill.props['aria-pressed']).map(pill => pill.children[0]).join()
+  const choose = name => { pills(draw()).find(pill => pill.children[0] === name).props.onClick(); return draw() }
+  const ids = tree => rows(tree).map(task => task.id).join()
+  tree = draw()
+  const atFirst = ids(tree)
+  check('T-20 pills carry the real totals, finished tasks among them', pillCounts(tree) === 'All:715,Working:5,Ready:5,Stuck:5,Done:450', pillCounts(tree))
+  check('T-20 All is chosen at first and hides finished work', pressed(tree) === 'All' && rows(tree).length === open.length && allOpen(tree) && !more(tree), `${pressed(tree)} ${rows(tree).length}`)
+  for (const [name, status] of [['Working', 'in_progress'], ['Ready', 'in_review'], ['Stuck', 'blocked']]) {
+    tree = choose(name)
+    check(`T-20 ${name} shows only its own status, all of it`, pressed(tree) === name && rows(tree).length === 5 && drawn(tree, status) === 5 && !more(tree), `${pressed(tree)} ${ids(tree)}`)
+    check(`T-20 ${name} leaves the counts as they were`, pillCounts(tree) === 'All:715,Working:5,Ready:5,Stuck:5,Done:450', pillCounts(tree))
+  }
+  tree = showFinished(true)
+  check('T-20 Show finished adds nothing to Stuck', rows(tree).length === 5 && drawn(tree, 'blocked') === 5 && !more(tree), ids(tree))
+  showFinished(false); tree = choose('Done')
+  check('T-20 Done shows the first 200 finished tasks with Show finished off', all(tree).find(node => node.type === 'input' && node.props.type === 'checkbox').props.checked === false && rows(tree).length === 200 && drawn(tree, 'done') === 200 && Boolean(more(tree)), String(rows(tree).length))
+  check('T-20 Done counts every finished task, not the ones drawn', pillCounts(tree).endsWith('Done:450') && counts(tree) === '390,60', `${pillCounts(tree)} ${counts(tree)}`)
+  more(tree).props.onClick(); tree = draw()
+  check('T-20 Show more under Done draws the next 200, cancelled after done', rows(tree).length === 400 && drawn(tree, 'done') === 390 && drawn(tree, 'cancelled') === 10 && Boolean(more(tree)), String(rows(tree).length))
+  tree = choose('Done')
+  check('T-20 pressing the chosen pill again keeps the pages already open', rows(tree).length === 400, String(rows(tree).length))
+  more(tree).props.onClick(); tree = draw()
+  check('T-20 with every finished task drawn under Done the button is gone', rows(tree).length === 450 && !more(tree), String(rows(tree).length))
+  tree = choose('All')
+  check('T-20 back to All is the list as it was', ids(tree) === atFirst && !more(tree), String(rows(tree).length))
+  tree = showFinished(true)
+  check('T-20 Show finished still draws the first 200 after the pills', allOpen(tree) && drawn(tree, 'done', 'cancelled') === 200 && Boolean(more(tree)), String(rows(tree).length))
+  more(tree).props.onClick(); tree = draw()
+  check('T-20 and Show more still draws the next 200', allOpen(tree) && drawn(tree, 'done', 'cancelled') === 400 && Boolean(more(tree)), String(rows(tree).length))
+  // the next look brings a changed status: the counts and the chosen list follow
+  choose('Working')
+  const allTasks = props.state.tasks
+  props.state = { ...props.state, tasks: allTasks.map(task => task.id === 'T-1' ? { ...task, status: 'in_progress' } : task.status === 'blocked' ? { ...task, status: 'done' } : task) }
+  tree = draw()
+  check('T-20 a changed status moves the counts', pillCounts(tree) === 'All:715,Working:6,Ready:4,Stuck:0,Done:455', pillCounts(tree))
+  check('T-20 and the task joins the chosen list', rows(tree).length === 6 && rows(tree).some(task => task.id === 'T-1'), ids(tree))
+  tree = choose('Stuck')
+  check('T-20 an empty pill says so', rows(tree).length === 0 && text(tree).includes('Nothing here right now.'))
+  props.state = { ...props.state, tasks: allTasks }
+  choose('Done') // the search below must not be narrowed by it
 
   // search asks the server and shows all it answers, a finished task past the first 200 among them
   const realFetch = globalThis.fetch, realTimer = globalThis.setTimeout, documentBefore = globalThis.document

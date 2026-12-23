@@ -2,13 +2,14 @@
 // Run with: node test/scale.test.mjs
 import './tidy.mjs'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { Board } from '../lib/board.js'
 import { Crew } from '../lib/crew.js'
 import { apply } from '../lib/index.js'
+import { writeJson, writeJsonAsync } from '../lib/store.js'
 
 let passed = 0
 const ok = name => { passed++; console.log(`ok   ${name}`) }
@@ -223,6 +224,130 @@ const save = (dir, file, value) => writeFileSync(join(dir, file), JSON.stringify
   Board.prototype.summary = real; Board.prototype.agents = agents
   await shutDown(); rmSync(dir, { recursive: true, force: true })
   ok('an unchanged state is answered without being built; every kind of change sends a new one; an agent never gets the owner\'s answer')
+}
+
+// ---- saving in the background
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const until = async (what, check) => { for (const end = Date.now() + 15_000; !check();) { assert.ok(Date.now() < end, `waited too long for ${what}`); await new Promise(resolve => setImmediate(resolve)) } }
+const parsed = (...path) => JSON.parse(readFileSync(join(...path), 'utf8'))
+const settled = async owner => { await until('the timer', () => owner.saving); await until('the write', () => !owner.saving) }
+const leftovers = dir => readdirSync(dir).filter(name => name.includes('.tmp'))
+const megabytes = 'x'.repeat(4 << 20)
+
+{ // ---- the store alone
+  const dir = mkdtempSync(join(tmpdir(), 'scale-store-')), path = join(dir, 'a.json')
+  const order = [], live = { n: 'as asked' }
+  const writes = [megabytes, 'short', megabytes.slice(9), 'last'].map((text, n) => writeJsonAsync(path, { n, text }).then(done => { order.push(n); return done }))
+  writes.push(writeJsonAsync(path, live).then(done => { order.push(4); return done }))
+  live.n = 'as its turn came'
+  assert.deepEqual(await Promise.all(writes), [true, true, true, true, true])
+  assert.deepEqual(order, [0, 1, 2, 3, 4], 'they settle in the order asked for')
+  assert.deepEqual(parsed(path), { n: 'as its turn came' }); assert.deepEqual(parsed(`${path}.bak`), { n: 3, text: 'last' }); assert.deepEqual(leftovers(dir), [])
+
+  let ticks = 0, done = false
+  const clock = setInterval(() => { ticks++ }, 0)
+  const zero = new Promise(resolve => setTimeout(() => resolve(done), 0))
+  const slow = writeJsonAsync(path, megabytes).then(() => { done = true })
+  assert.equal(await zero, false, 'a timer runs before the write is over'); await slow; clearInterval(clock); assert.ok(ticks > 0)
+
+  // one under way and one still waiting when the immediate write comes: neither may land on it
+  const older = [writeJsonAsync(path, { old: megabytes }), writeJsonAsync(path, { old: 2 })]
+  await until('the temporary file', () => existsSync(`${path}.tmp-async`))
+  writeJson(path, { now: true }); assert.deepEqual(parsed(path), { now: true })
+  assert.deepEqual(await Promise.all(older), [false, false])
+  assert.deepEqual(parsed(path), { now: true }); assert.equal(parsed(`${path}.bak`), megabytes); assert.deepEqual(leftovers(dir), [])
+  assert.equal(await writeJsonAsync(path, { later: true }), true); assert.deepEqual(parsed(path), { later: true })
+
+  // a write that fails says so, leaves the file alone, and does not hold up the next one
+  const failing = writeJsonAsync(path, { big: 1n }), next = writeJsonAsync(path, { after: true })
+  await assert.rejects(failing, TypeError); assert.equal(await next, true)
+  assert.deepEqual(parsed(path), { after: true }); assert.deepEqual(parsed(`${path}.bak`), { later: true })
+  rmSync(dir, { recursive: true, force: true })
+  ok('background writes to one path go in order, let timers run, and never replace an immediate write made after them')
+}
+
+{ // ---- the board and the crew, through their own save() and saveNow()
+  const dir = mkdtempSync(join(tmpdir(), 'scale-saves-')), logged = []
+  save(dir, 'team.json', [{ name: 'W1', cli: 'fake' }])
+  save(dir, 'board.json', { tasks: Array.from({ length: 2000 }, (_, i) => taskOf(i + 1, undefined, { description: 'y'.repeat(2000) })), counter: 2000 })
+  save(dir, 'workers.json', Array.from({ length: 1500 }, (_, i) => runOf(`w${i}`, { task: 'z'.repeat(2000) })))
+  const crew = new Crew({ stateDir: dir, log: message => logged.push(message) }), board = new Board(crew)
+  const kinds = [
+    { what: 'board', owner: board, file: 'board.json', set: text => { board.get('T-1').title = text; board.get('T-2000').title = text }, read: file => { const { tasks } = parsed(dir, file); assert.equal(tasks.length, 2000); assert.equal(tasks[0].title, tasks[1999].title); return tasks[0].title } },
+    { what: 'crew', owner: crew, file: 'workers.json', set: text => { crew.get('w0').name = text; crew.get('w1499').name = text }, read: file => { const runs = parsed(dir, file); assert.equal(runs.length, 1500); assert.equal(runs[0].name, runs[1499].name); return runs[0].name } },
+  ]
+  for (const { what, owner, file, set, read } of kinds) {
+    set('first'); owner.saveNow(); assert.equal(read(file), 'first')
+    for (let n = 0; n < 20; n++) { set(`burst ${n}`); owner.save() }
+    assert.equal(read(file), 'first', `${what}: save() itself writes nothing`)
+    await settled(owner)
+    assert.equal(read(file), 'burst 19', what); assert.equal(read(`${file}.bak`), 'first', `${what}: the one before is the backup, whole`)
+
+    // changed and saved again while a write is under way
+    set('under way'); owner.save(); await until('the timer', () => owner.saving)
+    set('newer'); owner.saveInBackground(); set('newest'); owner.saveInBackground()
+    await until('both writes', () => !owner.saving)
+    assert.equal(read(file), 'newest', what); assert.equal(read(`${file}.bak`), 'under way', `${what}: what piled up is one write`)
+
+    // an immediate save overtakes the one under way, and a later one may replace it
+    set('slow'); owner.save(); await until('the timer', () => owner.saving)
+    set('at once'); owner.saveNow(); assert.equal(read(file), 'at once', what)
+    set('not saved yet'); await until('the write', () => !owner.saving)
+    assert.equal(read(file), 'at once', `${what}: the older write did not land on it`); assert.equal(read(`${file}.bak`), 'newest')
+    set('afterwards'); owner.save(); await settled(owner)
+    assert.equal(read(file), 'afterwards', what)
+  }
+  const before = board.revision
+  board.save(); assert.equal(board.revision, before + 1); await settled(board); assert.equal(board.revision, before + 2, 'the write counts once more')
+  board.saveNow(); assert.equal(board.revision, before + 3)
+  assert.deepEqual(leftovers(dir), []); assert.deepEqual(logged, [])
+
+  // a write that cannot be made is logged, not thrown, and the next one works
+  mkdirSync(join(dir, 'board.json.tmp-async')); board.save(); await settled(board)
+  assert.match(logged.join(), /could not save the board/); assert.equal(kinds[0].read('board.json'), 'afterwards')
+  rmSync(join(dir, 'board.json.tmp-async'), { recursive: true, force: true })
+
+  // shutting down, with only a timer set and then with a write under way
+  const close = { board: () => board.stop(), crew: () => crew.close() }
+  for (const { what, owner, file, set, read } of kinds) {
+    set('timer set'); owner.save(); close[what](); assert.equal(read(file), 'timer set', what)
+    owner.save(); await until('the timer', () => owner.saving)
+    set('last words'); close[what](); assert.equal(read(file), 'last words', what)
+    await until('the write', () => !owner.saving); await sleep(20)
+    assert.equal(read(file), 'last words', `${what}: nothing lands on it afterwards`)
+  }
+  assert.deepEqual(leftovers(dir), [])
+  rmSync(dir, { recursive: true, force: true })
+  ok('the board and the crew: a burst is one whole write, saveNow() wins over a write under way, and shutting down leaves the newest on disk')
+}
+
+{ // ---- logs of runs that fall out of workers.json
+  const dir = mkdtempSync(join(tmpdir(), 'scale-logs-')), logged = [], log = id => join(dir, 'logs', `${id}.ndjson`)
+  const old = { startedAt: `${earlier}-01T00:00:00.000Z` }
+  save(dir, 'workers.json', Array.from({ length: 2000 }, (_, i) => runOf(`w${i}`, { ...old, task: 'z'.repeat(1000) })))
+  const crew = new Crew({ stateDir: dir, log: message => logged.push(message) })
+  mkdirSync(join(dir, 'logs'), { recursive: true })
+  for (let i = 0; i < 5; i++) writeFileSync(log(`w${i}`), '{}\n')
+  const add = id => crew.workers.set(id, runOf(id, old))
+  add('n0'); add('n1'); crew.get('w1').status = 'running'
+  crew.save(); await until('the timer', () => crew.saving)
+  assert.ok(existsSync(log('w0')), 'the log stays until the file is written')
+  await until('the write', () => !crew.saving)
+  assert.ok(!existsSync(log('w0')) && !crew.get('w0'), 'dropped after the write'); assert.ok(existsSync(log('w1')) && crew.get('w1'), 'a running one stays')
+  assert.ok(!parsed(dir, 'workers.json').some(run => run.id === 'w0'))
+
+  mkdirSync(join(dir, 'workers.json.tmp-async')); add('n2'); crew.save(); await settled(crew)
+  assert.match(logged.join(), /could not save crew state/); assert.ok(existsSync(log('w2')) && crew.get('w2'), 'a failed write drops nothing')
+  rmSync(join(dir, 'workers.json.tmp-async'), { recursive: true, force: true })
+
+  // w2 is on its way out when a saveNow() keeps it (it counts for this month now): the overtaken write must leave it alone
+  crew.save(); await until('the timer', () => crew.saving)
+  crew.get('w2').startedAt = `${month}-01T00:00:00.000Z`; crew.saveNow()
+  await until('the write', () => !crew.saving)
+  assert.ok(existsSync(log('w2')) && crew.get('w2') && parsed(dir, 'workers.json').some(run => run.id === 'w2'), 'what the newer save kept is still there')
+  add('n3'); crew.saveNow(); assert.ok(!existsSync(log('w3')) && !crew.get('w3'), 'saveNow() drops at once')
+  crew.close(); rmSync(dir, { recursive: true, force: true })
+  ok('a run that falls out of workers.json loses its log only after a write that succeeded and was not overtaken')
 }
 
 console.log(`\n${passed} checks passed`)
