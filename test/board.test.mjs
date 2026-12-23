@@ -3393,5 +3393,23 @@ await regression('a blocked task whose run was lost on restart is not re-queued 
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
+await regression('wakeUnpaused clears paused waiting text on a blocked task without launching it', async () => {
+  const { crew, board } = make({ seconds: 1 })
+  try {
+    crew.setTeam([{ name: 'Boss', cli: 'fake' }, { name: 'W1', cli: 'fake', reportsTo: 'Boss', paused: true }])
+    const task = board.create({ title: 'paused then blocked', assignee: 'W1', by: 'Boss' })
+    assert.equal(task.waiting, 'W1 is paused')
+    board.update(task.id, { by: 'Boss', status: 'blocked', note: 'put on hold' })
+    assert.equal(task.waiting, undefined, 'blocking clears paused waiting text')
+    // Also simulate pre-existing blocked + "is paused" waiting text from before this fix
+    task.waiting = 'W1 is paused'
+    delete crew.member('W1').paused
+    board.wakeUnpaused()
+    await pause(150)
+    assert.equal(task.runs.length, 0, 'wakeUnpaused must never launch a blocked task')
+    assert.equal(task.waiting, undefined, 'wakeUnpaused clears stale paused waiting text on blocked task')
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
 console.log(`\n${passed} checks passed${failures.length ? `, ${failures.length} failed: ${failures.join('; ')}` : ''}`)
 process.exit(failures.length ? 1 : 0)
