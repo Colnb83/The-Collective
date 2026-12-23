@@ -475,3 +475,28 @@ console.log('\ncrew wiring ok')
   }
   console.log('ok   Models-page prices price ordinary runs automatically when the agent has no per-agent price')
 }
+
+{ // ---- Large log files read only the tail and worker.task stays compact
+  const stateDir = mkdtempSync(join(tmpdir(), 'crew-tail-'))
+  const c = new Crew({ stateDir })
+  c.addRunner({ id: 'echoer', bin: 'sh', argv: ['-c', 'echo ok', '{prompt}'] })
+  c.setTeam([{ name: 'Tailer', cli: 'echoer' }])
+  try {
+    const longPrompt = 'X'.repeat(5000)
+    const w = c.start({ as: 'Tailer', prompt: longPrompt, cwd: stateDir }, { kind: 'session', id: 's' })
+    assert.ok(w.task.length <= 1050, `worker.task must stay compact (got ${w.task.length})`)
+    for (const end = Date.now() + 8000; Date.now() < end && w.status === 'running'; ) await new Promise(resolve => setTimeout(resolve, 25))
+    // Write a >4 MB log file for a synthetic finished worker and verify eventsOf reads the tail cleanly
+    mkdirSync(join(stateDir, 'logs'), { recursive: true })
+    const logPath = join(stateDir, 'logs', 'w-big.ndjson')
+    const pad = JSON.stringify({ n: 1, at: '2026-01-01T00:00:00Z', kind: 'say', text: 'A'.repeat(2000) }) + '\n'
+    const last = JSON.stringify({ n: 9999, at: '2026-01-01T00:00:01Z', kind: 'say', text: 'TAIL-MARKER' }) + '\n'
+    writeFileSync(logPath, pad.repeat(2400) + last)
+    const ev = c.eventsOf('w-big')
+    assert.ok(ev.length > 0 && ev.at(-1).text === 'TAIL-MARKER', 'large log tail read returns the final event cleanly')
+  } finally {
+    c.stopAll?.()
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+  console.log('ok   large log files read only the tail and worker.task stays compact')
+}
