@@ -4964,6 +4964,32 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
       ['neither kind known', { workRatio24h: { ...ratio, done: 1, docOrTestOnly: 0, productCode: 0 } }, 'In the last 24 hours: 1 done, 2 cancelled, 1 blocked, and 3 waiting for you to check.'],
     ]) { const lines = linesOf(await drawerWith({ workHealth })); check(`T-60 the 24 hour summary with ${what}`, lines.includes(line), lines.join('|')) }
 
+    // T-83: who is on each tool, and how many tasks have their own copy
+    const underHeading = (tree, title) => {
+      const nodes = all(tree).filter(node => node.type === 'h3' || node.type === 'p'), from = nodes.findIndex(node => node.type === 'h3' && text(node) === title)
+      const rest = nodes.slice(from + 1), end = rest.findIndex(node => node.type === 'h3')
+      return from < 0 ? 'no such heading' : rest.slice(0, end < 0 ? undefined : end).map(text).join('|')
+    }
+    const claudeSeats = { total: 4, active: 2, idle: 1, paused: 1, pendingSwitch: 0 }, noTool = { total: 1, active: 0, idle: 1, paused: 0, pendingSwitch: 2 }
+    const CLAUDE = 'claude: 4 seats, 2 working, 1 idle, 1 paused, 0 waiting to switch.', NO_TOOL = 'no tool: 1 seat, 0 working, 1 idle, 0 paused, 2 waiting to switch.'
+    for (const [what, teamBalance, lines] of [
+      ['two tools, one of them no tool', { byTool: { '(none)': noTool, claude: claudeSeats }, pendingSwitches: 2 }, `${CLAUDE}|${NO_TOOL}|Waiting to switch: 2.`],
+      ['tools out of order', { byTool: { kimi: claudeSeats, claude: claudeSeats }, pendingSwitches: 0 }, `${CLAUDE}|${CLAUDE.replace('claude', 'kimi')}|Waiting to switch: 0.`],
+      ['no number waiting to switch', { byTool: { claude: claudeSeats } }, CLAUDE],
+      ['nobody on a tool', { byTool: {}, pendingSwitches: 0 }, 'Nobody is on a tool yet.|Waiting to switch: 0.'],
+      ['no balance', undefined, 'The model balance is not in this answer.'],
+    ]) {
+      const before = healthCalls(), tree = await drawerWith({ teamBalance }), shown = underHeading(tree, 'Model balance')
+      check(`T-83 the model balance with ${what}`, shown === lines, shown)
+      check(`T-83 the drawer with ${what} asks for health once and shows no raw names`, healthCalls() === before + 1 && !/teamBalance|byTool|pendingSwitch|activeCopies|\(none\)|undefined|\bcli\b|[{}]/.test(text(tree)), text(tree))
+    }
+    for (const [activeCopies, line] of [
+      [0, 'No task has its own copy right now.'],
+      [1, '1 task has its own copy of a project right now.'],
+      [3, '3 tasks have their own copy of a project right now.'],
+      [undefined, 'The copy count is not in this answer.'],
+    ]) { const shown = underHeading(await drawerWith({ activeCopies }), 'Copies'); check(`T-83 the copy count when it is ${activeCopies ?? 'missing'}`, shown === line, shown) }
+
     // T-67: a calm note when most of the last day's sorted work was only notes or tests
     const DRIFT = 'Most of the last day\'s sorted work only changed notes or tests.'
     for (const [what, workHealth, shows] of [

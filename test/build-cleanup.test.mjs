@@ -3,8 +3,9 @@
 // Run with: node test/build-cleanup.test.mjs
 import './tidy.mjs'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import childProcess, { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Crew } from '../lib/crew.js'
@@ -322,6 +323,54 @@ const builtCopies = (repo, root, count, files) => Array.from({ length: count }, 
   assert.deepEqual(sizes['T-2'], { totalMb: 4, targetMb: 3, targetMwMb: 1 }, 'top-level trees count as before, and a tree inside one stays in its count')
   ok('nested and top-level build trees are both counted in the disk figures')
   rmSync(root, { recursive: true, force: true })
+}
+
+{ // ---- the ignored files are listed by a git that is not waited for, in the background and when called directly
+  const { repo } = makeRepo()
+  const { board, crew } = make()
+  const [copy, direct] = builtCopies(repo, crew.stateDir, 2, 5)
+  for (const { dir } of [copy, direct]) { mkdirSync(join(dir, 'pkg/target/debug'), { recursive: true }); writeFileSync(join(dir, 'pkg/target/debug/a.o'), ''); writeFileSync(join(dir, 'build.log'), 'ignored, not build output'); age(dir); utimesSync(join(dir, 'pkg/target/debug/a.o'), new Date(0), new Date(0)); utimesSync(join(dir, 'pkg/target/debug'), new Date(0), new Date(0)); utimesSync(join(dir, 'pkg/target'), new Date(0), new Date(0)) }
+  const task = { id: 'T-1', status: 'in_review', thread: [], runs: [], copy }
+  board.tasks.set(task.id, task)
+  const real = { execFile: childProcess.execFile, execFileSync: childProcess.execFileSync }
+  const calls = { waited: [], notWaited: [] }
+  const lists = args => Array.isArray(args) && args.includes('ls-files') && args.includes('--ignored')
+  childProcess.execFileSync = (file, args, ...rest) => { if (file === 'git') calls.waited.push(args); return real.execFileSync(file, args, ...rest) }
+  childProcess.execFile = (file, args, ...rest) => { if (file === 'git') calls.notWaited.push(args); return real.execFile(file, args, ...rest) }
+  syncBuiltinESMExports()
+  let removed, turns = 0, counting = true
+  try {
+    board.cleanBuildOutput(task)
+    const tick = () => { turns++; if (counting) setImmediate(tick) }
+    setImmediate(tick)
+    await board.buildCleaning; counting = false
+    assert.equal(calls.notWaited.filter(lists).length, 1, 'the background clean lists the ignored files once, through execFile')
+    assert.equal(calls.waited.filter(lists).length, 0, 'and never through execFileSync')
+    assert.ok(calls.notWaited.find(lists).includes(':(glob)**/target-mw/**'), 'it is the same listing of target and target-mw')
+    assert.ok(turns > 1, 'other work had its turn while git listed them')
+    calls.waited.length = calls.notWaited.length = 0
+    removed = await cleanBuildOutput(direct.dir)
+    assert.equal(calls.notWaited.filter(lists).length, 1, 'a direct call lists them the same way')
+    assert.equal(calls.waited.filter(lists).length, 0)
+  } finally { Object.assign(childProcess, real); syncBuiltinESMExports() }
+  for (const { dir } of [copy, direct]) {
+    assert.equal(existsSync(join(dir, 'target-mw')), false, 'the ignored target-mw tree is removed')
+    assert.equal(existsSync(join(dir, 'pkg/target')), false, 'and a nested ignored target tree')
+    assert.equal(readFileSync(join(dir, 'target/keep-tracked.txt'), 'utf8'), 'tracked in target\n', 'a tracked file in target stays')
+    assert.ok(existsSync(join(dir, 'build.log')) && existsSync(join(dir, 'a.txt')), 'other ignored files and the source stay')
+    assert.equal(execFileSync('git', ['-C', dir, 'status', '--porcelain'], { encoding: 'utf8' }), '', 'nothing tracked was touched')
+  }
+  assert.equal(removed, 2, 'a direct call still answers with how many it removed: the two whole folders')
+  assert.equal(await cleanBuildOutput(direct.dir), 0, 'and with nothing left there is nothing to count')
+
+  // a run that starts in the copy while git is listing it keeps its build output
+  mkdirSync(join(direct.dir, 'target-mw')); writeFileSync(join(direct.dir, 'target-mw/a.o'), ''); age(direct.dir)
+  let asked = 0
+  assert.equal(await cleanBuildOutput(direct.dir, () => { asked++; return false }), 0)
+  assert.equal(asked, 1); assert.ok(existsSync(join(direct.dir, 'target-mw/a.o')), 'nothing is removed once the copy is no longer idle')
+  board.stop()
+  ok('the ignored build output is listed through async execFile, never execFileSync, and is still removed')
+  rmSync(repo, { recursive: true, force: true })
 }
 
 assert.ok(passed >= 9)

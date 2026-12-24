@@ -932,6 +932,13 @@ const root = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, ''), i
 
     const born = startOf(bystander.pid)
     assert.ok(born)
+    // start times are told in hundredths of a second: wait until a program started now gets another one than the bystander
+    for (let turn = 0, same = true; same && turn < 100; turn++) {
+      await new Promise(done => setTimeout(done, 20))
+      const probe = spawn('sleep', ['60'], { stdio: 'ignore' })
+      same = startOf(probe.pid) === born
+      probe.kill('SIGKILL')
+    }
     const reused = ending(() => true, run => { assert.notEqual(run.pidStart, born); run.pid = bystander.pid }) // as if the number had been given out again
     assert.equal(reused.group, bystander.pid); assert.equal(reused.booked.length, 1, 'a number held by another program is not a group that has gone: the later look is still booked')
     assert.deepEqual(reused.sent, [], 'and the program that holds the number now is signalled neither at once nor later')

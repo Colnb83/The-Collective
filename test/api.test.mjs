@@ -1515,7 +1515,7 @@ for (const name of ['Boss', 'W1', 'W2']) {
   await good('PUT', `settings?c=${c}`, { as: 'page', body: { maxRunning: 1 } })
   await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'waits for a place', assignee: 'Idle', cwd: dir } })
   for (const status of ['blocked', 'cancelled']) await good('PATCH', `tasks/${(await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: status } })).id}?c=${c}`, { as: 'page', body: { status } })
-  const { stateFiles, uptimeSeconds, recent24h, stalled, workHealth, ...counts } = await good('GET', `health?c=${c}`, { as: 'page' })
+  const { stateFiles, uptimeSeconds, recent24h, stalled, workHealth, teamBalance, activeCopies, ...counts } = await good('GET', `health?c=${c}`, { as: 'page' })
   const shown = await good('GET', `state?c=${c}`, { as: 'page' }), having = status => shown.tasks.filter(entry => entry.status === status).length
   assert.deepEqual(counts, { tasksByStatus: { todo: having('todo'), in_progress: having('in_progress'), in_review: having('in_review'), blocked: having('blocked'), done: having('done'), cancelled: 1 },
     running: 1, queued: 1, blocked: having('blocked'), maxRunning: 1, toolLimits: shown.toolLimits })
@@ -2011,7 +2011,7 @@ for (const name of ['Boss', 'W1', 'W2']) {
   Board.prototype.workHealth = function () { counted++; return drift ?? workHealth.call(this) }
   try {
     const health = await good('GET', `health?c=${c}`, { as: 'page' })
-    assert.equal(counted, 1); assert.deepEqual(Object.keys(health), ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth'], 'health is as it was')
+    assert.equal(counted, 1); assert.deepEqual(Object.keys(health), ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth', 'teamBalance', 'activeCopies'], 'health keeps every old key, and adds the seats and the copies')
     counted = 0
     const first = await good('GET', `state?c=${c}`, { as: 'page' })
     assert.equal(counted, 1, 'the owner\'s state counts once')
@@ -2031,6 +2031,102 @@ for (const name of ['Boss', 'W1', 'W2']) {
   ok('Wave 11: the owner\'s state and its stamp carry who has stalled and the last day\'s work; an agent\'s state does not, and health is unchanged')
 }
 
+{ // ---- Wave 12: health carries the seats per tool and how many tasks have a copy recorded, for the owner only
+  const c = (await good('POST', 'companies', { as: 'page', body: { name: 'W12 seats' } })).id
+  const ticket = join(dir, 'w12.ticket'), { toolLimits } = Board.prototype
+  let board
+  Board.prototype.toolLimits = function () { board = this; return toolLimits.call(this) }
+  let empty
+  try { empty = await good('GET', `health?c=${c}`, { as: 'page' }) } finally { Board.prototype.toolLimits = toolLimits }
+  assert.deepEqual(empty.teamBalance, { byTool: {}, pendingSwitches: 0 }, 'an empty team'); assert.equal(empty.activeCopies, 0, 'no copies is a real answer')
+  await good('POST', `runners?c=${c}`, { as: 'page', body: { id: 'w12hold', bin: 'sh', argv: ['-c', `echo "$CREW_TICKET" > "${ticket}"; sleep 20`, '{prompt}'] } })
+  await good('PUT', `team?c=${c}`, { as: 'page', body: { team: [{ name: 'Seated', cli: 'w12hold', access: 'full' }, { name: 'Spare', cli: 'w12hold' }, { name: 'Resting', cli: 'claude', paused: true }] } })
+  await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'sit', assignee: 'Seated', cwd: dir } })
+  await until(() => existsSync(ticket) && readFileSync(ticket, 'utf8').trim(), 'the run to start')
+  const seated = readFileSync(ticket, 'utf8').trim()
+  const [gone, there, none] = await Promise.all(['its folder is gone', 'its folder is there', 'no copy'].map(title => good('POST', `tasks?c=${c}`, { as: 'page', body: { title } })))
+  const before = (await good('GET', `health?c=${c}`, { as: 'page' })).activeCopies
+  board.tasks.get(gone.id).copy = { dir: join(dir, 'w12-no-such-copy'), branch: 'w12/gone' }
+  board.tasks.get(there.id).copy = { dir: mkdtempSync(join(dir, 'w12-copy-')), branch: 'w12/there' }
+  try {
+    const health = await good('GET', `health?c=${c}`, { as: 'page' })
+    assert.deepEqual(health.teamBalance, JSON.parse(JSON.stringify(board.teamBalance())), 'the seats are the board\'s own count')
+    assert.deepEqual(health.teamBalance, { byTool: { w12hold: { total: 2, active: 1, idle: 1, paused: 0, pendingSwitch: 0 }, claude: { total: 1, active: 0, idle: 0, paused: 1, pendingSwitch: 0 } }, pendingSwitches: 0 })
+    assert.equal(existsSync(board.tasks.get(gone.id).copy.dir), false); assert.equal(board.tasks.get(none.id).copy, undefined)
+    assert.equal(health.activeCopies, before + 2, 'a recorded copy counts with or without its folder; a task with none does not')
+    assert.equal(health.activeCopies, [...board.tasks.values()].filter(task => task.copy).length)
+    assert.deepEqual(Object.keys(health), ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth', 'teamBalance', 'activeCopies'])
+    const shown = await good('GET', `state?c=${c}`, { as: 'page' }), mine = await good('GET', 'state', { as: seated })
+    for (const state of [shown, mine]) for (const key of ['teamBalance', 'activeCopies']) assert.equal(key in state, false, `the state has no ${key}`)
+    for (const who of [{ as: seated }, { as: seated, page: true }, {}, { as: 'page', origin: 'http://elsewhere.example' }]) {
+      const refused = await ask('GET', `health?c=${c}`, who)
+      assert.equal(refused.status, 403); assert.deepEqual(Object.keys(refused.value), ['error'])
+    }
+  } finally { delete board.tasks.get(gone.id).copy; delete board.tasks.get(there.id).copy }
+  ok('Wave 12: health gives the owner the seats per tool and the count of recorded copies, and a worker is still refused')
+}
+
+// The session tools judge their own process: these three names are set as given for one check, and put back after it.
+const asProcess = async (names, run) => {
+  const judged = ['CREW_TICKET', 'CREW_WORKER_ID', 'CREW_AGENT'], kept = judged.map(name => process.env[name])
+  const put = values => judged.forEach((name, at) => { if (values[at] === undefined) delete process.env[name]; else process.env[name] = values[at] })
+  put(judged.map(name => names[name]))
+  try { return await run() } finally { put(kept) }
+}
+
+{ // ---- Wave 12: only the owner's own chat adds a tool or starts a raw shell command from a session
+  const home = mkdtempSync(join(tmpdir(), 'crew-w12-tools-')), tools = {}, made = name => join(home, `${name}.made`)
+  let stop
+  writeFileSync(join(home, 'team.json'), JSON.stringify([{ name: 'Routine', cli: 'echoer', access: 'routine' }, { name: 'Full', cli: 'echoer', access: 'full' }]))
+  const session = { id: 'w12-session', status: 'idle', session: { header: { cwd: home } }, ctx: { tools: { register: tool => { tools[tool.name] = tool; return () => {} } } } }
+  const toolCtx = { logger: { warn() {}, info() {} }, agents: { list: () => [session], get: () => undefined }, on() {}, get: () => undefined,
+    webServer: { getOrigin: () => 'http://127.0.0.1:3080', register: () => () => {} }, effect: make => { stop = make() } }
+  await apply(toolCtx, { stateDir: home, toolCheckTimeoutMs: 400 })
+  const runner = id => ({ id, bin: 'sh', argv: ['-c', 'echo READY', '{prompt}'] })
+  const customIds = async () => (await tools.runner_list.execute({})).custom.map(entry => entry.id), started = async () => (await tools.worker_list.execute({})).workers.length
+  const refusal = async (run, sentence) => {
+    const error = await run().then(() => undefined, caught => caught)
+    assert.ok(error, 'it is refused'); assert.equal(Object.getPrototypeOf(error), Error.prototype, 'a plain Error'); assert.deepEqual(Object.keys(error), [])
+    assert.equal(error.message, sentence); assert.match(error.message, /^[^.\n]+\.$/, 'one plain sentence, with no stack trace in it')
+  }
+  const outside = ['CREW_TICKET', 'CREW_WORKER_ID', 'CREW_AGENT'], before = { ...process.env }
+  const ADD = 'Only the owner\'s own chat may add a tool, not a worker\'s session.', COMMAND = 'Only the owner\'s own chat may start a raw shell command, not a worker\'s session.'
+  try {
+    await asProcess({}, async () => {
+      assert.deepEqual((await tools.worker_list.execute({})).team.map(member => member.name), ['Routine', 'Full'])
+      assert.equal((await tools.runner_add.execute(runner('echoer'))).id, 'echoer')
+      assert.equal(JSON.parse(readFileSync(join(home, 'runners.json'), 'utf8'))[0].id, 'echoer', 'the owner\'s chat stores a runner')
+      // a CREW_ name in the arguments is not the process: it is dropped, and the owner's chat is still the owner's chat
+      const raw = await tools.worker_start.execute({ command: `echo raw > "${made('owner')}"`, wait_s: 20, env: { CREW_TICKET: 'stolen', CREW_WORKER_ID: 'w-stolen' } })
+      assert.equal(raw.status, 'done', JSON.stringify(raw)); assert.equal(readFileSync(made('owner'), 'utf8').trim(), 'raw', 'and starts a raw command')
+    })
+    const saved = readFileSync(join(home, 'runners.json'), 'utf8')
+    const workers = [
+      ['a routine member with a pass', { CREW_TICKET: 'pass-of-routine', CREW_WORKER_ID: 'w-routine', CREW_AGENT: 'Routine' }],
+      ['a full-access member with a pass', { CREW_TICKET: 'pass-of-full', CREW_WORKER_ID: 'w-full', CREW_AGENT: 'Full' }],
+      ['a pass alone', { CREW_TICKET: 'pass-of-nobody' }], ['a worker id alone', { CREW_WORKER_ID: 'w-alone' }],
+      ['a routine member with no pass', { CREW_AGENT: 'Routine' }],
+    ]
+    for (const [who, names] of workers) await asProcess(names, async () => {
+      const key = who.replaceAll(' ', '-'), count = await started()
+      await refusal(() => tools.runner_add.execute(runner(`own-${workers.length}`)), ADD)
+      await refusal(() => tools.worker_start.execute({ command: `echo raw > "${made(key)}"`, wait_s: 5 }), COMMAND)
+      assert.deepEqual(await customIds(), ['echoer'], `${who} stores nothing`); assert.equal(readFileSync(join(home, 'runners.json'), 'utf8'), saved)
+      assert.equal(await started(), count, `${who} starts nothing`)
+      const report = await tools.worker_start.execute({ cli: 'echoer', prompt: 'say it', wait_s: 20 })
+      assert.equal(report.status, 'done', `${who} still starts a worker with cli and prompt: ${JSON.stringify(report)}`); assert.equal(await started(), count + 1)
+      await new Promise(resolve => setTimeout(resolve, 100))
+      assert.equal(existsSync(made(key)), false, 'the shell never ran')
+    })
+    assert.deepEqual(outside.map(name => process.env[name]), outside.map(name => before[name]), 'the process is left as it was found')
+    // with no pass, a full-access name is not a worker's session, and neither is a name that is not on the team
+    for (const CREW_AGENT of ['Full', 'Nobody']) await asProcess({ CREW_AGENT }, async () => {
+      assert.equal((await tools.worker_start.execute({ command: `echo raw > "${made(CREW_AGENT)}"`, wait_s: 20 })).status, 'done'); assert.ok(existsSync(made(CREW_AGENT)))
+    })
+    ok('Wave 12: the owner\'s chat adds a tool and starts a raw command; a worker\'s session, routine or full, is refused both in one plain sentence and still starts a worker with cli and prompt')
+  } finally { stop?.(); rmSync(home, { recursive: true, force: true }) }
+}
+
 { // ---- Wave 11: the session tools: runner_list leaves the environment out, and worker_start takes none from its caller
   const home = mkdtempSync(join(tmpdir(), 'crew-w11-tools-')), tools = {}, out = join(home, 'env.txt')
   let stop
@@ -2038,7 +2134,7 @@ for (const name of ['Boss', 'W1', 'W2']) {
   const toolCtx = { logger: { warn() {}, info() {} }, agents: { list: () => [session], get: () => undefined }, on() {}, get: () => undefined,
     webServer: { getOrigin: () => 'http://127.0.0.1:3080', register: () => () => {} }, effect: make => { stop = make() } }
   await apply(toolCtx, { stateDir: home, toolCheckTimeoutMs: 400 })
-  try {
+  try { await asProcess({}, async () => { // the owner's own chat: no pass in the process, whoever runs this check
     assert.equal('env' in tools.worker_start.parameters.properties, false, 'the tool offers no env')
     const stored = await tools.runner_add.execute({ id: 'vault', bin: 'sh', env: { SECRET: 'hunter2' }, argv: ['-c', `env > "${out}"`, '{prompt}'] })
     assert.equal(stored.env.SECRET, 'hunter2')
@@ -2055,7 +2151,7 @@ for (const name of ['Boss', 'W1', 'W2']) {
     assert.ok(child.PATH.startsWith(`${fileURLToPath(new URL('../bin', import.meta.url))}:`), child.PATH); assert.equal(child.PATH.includes('/evil'), false)
     assert.equal(child.SECRET, 'hunter2', 'the runner\'s own environment is still applied')
     ok('Wave 11: runner_list shows no environment values, and worker_start drops an env its caller sends')
-  } finally { stop?.(); rmSync(home, { recursive: true, force: true }) }
+  }) } finally { stop?.(); rmSync(home, { recursive: true, force: true }) }
 }
 
 shutDown()

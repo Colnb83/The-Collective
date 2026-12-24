@@ -20,7 +20,9 @@ Agents can run on **any model your DSH knows** (local models included), or on th
 - **Large collectives stay quick.** Looking at the page does not rebuild every task when nothing has changed.
 - **DSH 0.3.** It works on DSH 0.3 as well as 0.2.
 - **Switch after this run.** From the Agents page (**Org** in the full view) you can move an agent to another model. A busy agent finishes its current run first, and you can cancel the switch while it waits.
-- **Disk and usage limits.** See how much disk the task copies use, and when a tool has hit its usage limit.
+- **Health drawer.** Press **Health** at the top to see stalled workers, whether most of the day's sorted work was only notes or tests, who is on each tool right now, and how many tasks have their own copy. You can also back up the board there and check a backup.
+- **Usage-limit notice.** When a tool has hit its usage limit, the page names it, so you can move agents to another tool.
+- **Copies and disk.** See how much disk the task copies use, and clear idle build folders. A task that is still running, or was built in the last 10 minutes, is left alone.
 
 ## What it looks like
 

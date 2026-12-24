@@ -236,13 +236,13 @@ const save = (dir, file, value) => writeFileSync(join(dir, file), JSON.stringify
   T('T-11').status = 'blocked'; T('T-12').queued = true; built = summed = 0
   const health = await ask('GET', 'health')
   assert.equal(built + summed, 0, 'health builds no summaries')
-  const { uptimeSeconds, stateFiles, recent24h, stalled, workHealth, ...counts } = health
+  const { uptimeSeconds, stateFiles, recent24h, stalled, workHealth, teamBalance, activeCopies, ...counts } = health
   assert.deepEqual(counts, { tasksByStatus: Object.fromEntries(STATUSES.map(status => [status, board.list().filter(task => task.status === status).length])), running: 1, queued: 1, blocked: 1, maxRunning: crew.maxRunning, toolLimits: {} })
   assert.ok(counts.tasksByStatus.done > 5900 && Number.isInteger(uptimeSeconds)); assert.deepEqual(Object.keys(stateFiles), ['board.json', 'workers.json'])
   for (const key of ['runs', 'done', 'failed', 'stopped']) assert.equal(typeof recent24h[key], 'number', key)
   assert.ok(recent24h.byTool && typeof recent24h.byTool === 'object')
   // the stalled workers and the last day's work, counted once and passed on whole, after everything that was there
-  assert.deepEqual(Object.keys(health), ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth'])
+  assert.deepEqual(Object.keys(health), ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth', 'teamBalance', 'activeCopies'])
   assert.deepEqual(Object.keys(workHealth), ['stalled', 'workRatio24h']); assert.deepEqual(stalled, workHealth.stalled)
   assert.equal(stalled.length, 1); assert.deepEqual(Object.keys(stalled[0]), ['member', 'runMinutes', 'quietMinutes']); assert.equal(stalled[0].member, 'W2')
   assert.ok(Number.isInteger(stalled[0].runMinutes) && Number.isInteger(stalled[0].quietMinutes) && stalled[0].quietMinutes >= 0)
@@ -753,6 +753,63 @@ const megabytes = 'x'.repeat(4 << 20)
   assert.equal(git('status', '--porcelain'), '')
   board.stop(); crew.close?.(); rmSync(dir, { recursive: true, force: true }); rmSync(repo, { recursive: true, force: true })
   ok('collectAsync: a save made in a copy while it is being stored keeps the copy, is never recorded as merged, and is on the branch before the copy goes')
+}
+
+{ // ---- how many agents each tool has and what they are doing: from memory only, and fast on a team of thousands
+  const dir = mkdtempSync(join(tmpdir(), 'scale-balance-'))
+  const crew = new Crew({ stateDir: dir }), board = new Board(crew)
+  assert.deepEqual(board.teamBalance(), { byTool: {}, pendingSwitches: 0 }, 'an empty team')
+
+  const going = (id, more) => crew.workers.set(id, runOf(id, { status: 'running', ...more }))
+  crew.team = [
+    { name: 'Worker', cli: 'claude' }, { name: 'Helped', cli: 'claude' }, { name: 'Idle', cli: 'claude' }, { name: 'Ended', cli: 'claude' },
+    { name: 'Paused', cli: 'claude', paused: true, pausedWhy: 'by you' }, { name: 'PausedAtWork', cli: 'codex', paused: true, pausedWhy: 'budget' },
+    { name: 'Switching', cli: 'codex', pendingSwitch: { cli: 'claude' } }, { name: 'SwitchLater', cli: 'codex', pendingSwitch: { cli: 'claude' } },
+    { name: 'PausedSwitch', cli: 'claude', paused: true, pendingSwitch: { cli: 'codex' } }, { name: 'Loose' }, { name: 'LooseAtWork', cli: '' }]
+  going('r1', { member: 'worker' }); going('r2', { actsFor: 'Helped' }); going('r3', { member: 'PausedAtWork' }); going('r4', { member: 'Switching' }); going('r5', { member: 'LooseAtWork' })
+  going('r6', { member: 'Worker' }); going('r7', { member: 'Nobody' }); going('r8', {}); crew.workers.set('r9', runOf('r9', { member: 'Ended' }))
+  const balance = board.teamBalance()
+  assert.deepEqual(balance, {
+    byTool: {
+      claude: { total: 6, active: 2, idle: 2, paused: 2, pendingSwitch: 1 },
+      codex: { total: 3, active: 1, idle: 1, paused: 1, pendingSwitch: 2 },
+      '(none)': { total: 2, active: 1, idle: 1, paused: 0, pendingSwitch: 0 },
+    },
+    pendingSwitches: 3,
+  }, 'a pause wins over a run, a name is matched whatever its case, and a helper counts for whom it works')
+  for (const member of crew.team) {
+    const state = member.paused ? 'paused' : board.atWork(member.name) ? 'active' : 'idle'
+    assert.ok(balance.byTool[member.cli || '(none)'][state] > 0, `${member.name} is counted as ${state}`)
+  }
+  for (const tool of Object.values(balance.byTool)) assert.equal(tool.active + tool.idle + tool.paused, tool.total, 'everyone is in exactly one of the three')
+  assert.equal(typeof balance.pendingSwitches, 'number'); assert.equal(typeof balance.byTool.claude.pendingSwitch, 'number')
+  ok('teamBalance: working, idle, paused, waiting to switch and without a tool are each counted once per tool')
+
+  const tools = ['claude', 'codex', 'gemini', undefined]
+  crew.workers.clear()
+  crew.team = Array.from({ length: 6000 }, (_, i) => ({ name: `Agent${i}`, cli: tools[i % 4], ...(i % 10 === 0 ? { paused: true } : {}), ...(i % 25 === 0 ? { pendingSwitch: { cli: 'codex' } } : {}) }))
+  for (let i = 0; i < 300; i++) going(`w${i}`, { member: `agent${i * 20 + 1}` }) // none of these is paused
+  for (let i = 0; i < 2500; i++) crew.workers.set(`old${i}`, runOf(`old${i}`, { member: `Agent${i}` }))
+  const real = { ...fs }, exec = { execFile: childProcess.execFile, execFileSync: childProcess.execFileSync, spawn: childProcess.spawn, changes: Board.prototype.changes, list: board.list }
+  let looked = 0
+  const count = call => (...args) => { looked++; return call(...args) }
+  const reads = ['statSync', 'lstatSync', 'existsSync', 'readdirSync', 'readFileSync', 'accessSync', 'realpathSync', 'openSync']
+  for (const name of reads) fs[name] = count(real[name])
+  for (const name of ['execFile', 'execFileSync', 'spawn']) childProcess[name] = count(exec[name])
+  Board.prototype.changes = function (...args) { looked++; return exec.changes.apply(this, args) }
+  board.list = (...args) => { looked++; return exec.list.apply(board, args) }
+  syncBuiltinESMExports()
+  let big, took = Infinity
+  try { for (let n = 0; n < 50; n++) { const start = performance.now(); big = board.teamBalance(); took = Math.min(took, performance.now() - start) } }
+  finally { for (const name of reads) fs[name] = real[name]; Object.assign(childProcess, { execFile: exec.execFile, execFileSync: exec.execFileSync, spawn: exec.spawn }); syncBuiltinESMExports(); Board.prototype.changes = exec.changes; delete board.list }
+  assert.equal(looked, 0, 'no file, no folder, no git, no look through the tasks')
+  assert.ok(took < 1, `under 1 ms on a team of 6,000 with 300 at work: ${took.toFixed(3)} ms`)
+  assert.deepEqual(Object.keys(big.byTool), ['claude', 'codex', 'gemini', '(none)'])
+  const sum = key => Object.values(big.byTool).reduce((all, tool) => all + tool[key], 0)
+  assert.deepEqual([sum('total'), sum('active'), sum('paused'), sum('idle'), sum('pendingSwitch'), big.pendingSwitches], [6000, 300, 600, 5100, 240, 240])
+  assert.deepEqual(big.byTool.codex, { total: 1500, active: 300, idle: 1200, paused: 0, pendingSwitch: 60 }, 'every run was of an agent on that tool')
+  board.stop(); crew.close?.(); rmSync(dir, { recursive: true, force: true })
+  ok('teamBalance: a team of 6,000 is counted in under a millisecond from memory alone')
 }
 
 console.log(`\n${passed} checks passed`)
