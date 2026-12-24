@@ -11,7 +11,17 @@ case "${1:-}" in
   -h|--help) echo "Usage: ./add-to-web.sh            add The Collective to DSH's web profile"; echo "       ./add-to-web.sh --check    show what it would change, and change nothing"; echo "       ./add-to-web.sh --remove   take it out again"; exit 0 ;;
   *) echo "Unknown option: $1. Use no option to add, --check to see what it would change, or --remove to take it out."; exit 2 ;;
 esac
-here="$(cd "$(dirname "$0")" && pwd)"
+# Where this copy is. When the script was started through a link to it, the link is followed first: the folder the
+# link happens to sit in is not The Collective, and must never be what DSH is pointed at. Each link is read from the
+# real folder it is in (cd -P), so that a ".." in it means what the link's maker meant, also inside a linked folder.
+self="$0"; hops=0
+while [ -L "$self" ]; do
+  hops=$((hops + 1))
+  if [ "$hops" -gt 40 ]; then echo "$0 is a link that leads round in a circle, so this copy could not be found. Nothing was changed."; exit 1; fi
+  target="$(readlink "$self")"
+  case "$target" in /*) self="$target" ;; *) self="$(cd -P "$(dirname "$self")" && pwd -P)/$target" ;; esac
+done
+if [ "$hops" -gt 0 ]; then here="$(cd -P "$(dirname "$self")" && pwd -P)"; else here="$(cd "$(dirname "$self")" && pwd)"; fi
 # Which DSH profile: web by default; install.sh also passes desktop, for the DSH desktop app.
 profile_name="${COLLECTIVE_PROFILE:-web}"
 case "$profile_name" in *[!a-zA-Z0-9_-]*|"") echo "COLLECTIVE_PROFILE must be a plain profile name such as web or desktop. Nothing was changed."; exit 2 ;; esac

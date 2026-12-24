@@ -4768,6 +4768,88 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
   tree = choose('Stuck')
   check('T-20 an empty pill says so', rows(tree).length === 0 && text(tree).includes('Nothing here right now.'))
   props.state = { ...props.state, tasks: allTasks }
+
+  // ==== T-130: waiting and on-hold tasks carry an amber badge, and one button shows only those ====
+  {
+    const plain = rows(choose('All')).length
+    const heldButton = tree => all(tree).find(node => node.type === 'button' && node.props['data-k'] === 'hold')
+    const badgeOf = task => { const row = all(draw()).find(node => node.type?.name === 'TaskRow' && node.props.task.id === task) ?? { type: all(draw()).find(node => node.type?.name === 'TaskRow').type, props: { task: props.state.tasks.find(entry => entry.id === task), go: () => {} } }; return all(row.type(row.props)).filter(node => node.props.className === 'crew-chip') }
+    check('T-130 with nothing waiting or on hold there is no filter button and no badge', !heldButton(draw()) && rows(draw()).every(task => badgeOf(task.id).length === 0))
+    const mark = { 'T-3001': { waiting: 'Waiting for a free place: 12 agents are already working. It starts by itself when one finishes.' }, 'T-2001': { waiting: 'Ada is paused' }, 'T-2002': { waiting: 'old words', running: 'w-9' }, 'T-1001': { withBoss: true }, 'T-1002': { setAside: '2026-12-07T10:00:00.000Z' }, 'T-1': { setAside: '2026-12-07T10:00:00.000Z' }, 'T-2': { withBoss: true }, 'T-5000': { waiting: 'left over', setAside: '2026-12-07T10:00:00.000Z' }, 'T-6000': { waiting: 'left over' } }
+    const heldState = { ...props.state, tasks: allTasks.map(task => mark[task.id] ? { ...task, ...mark[task.id] } : task) }
+    props.state = heldState
+    tree = draw()
+    const badge = id => badgeOf(id).map(chip => `${chip.props['data-s']}:${text(chip)}`).join()
+    check('T-130 a task with the server\'s reason to wait carries the amber waiting badge', badge('T-3001') === 'hold:waiting' && badge('T-2001') === 'hold:waiting', `${badge('T-3001')} ${badge('T-2001')}`)
+    check('T-130 the waiting badge keeps the server\'s reason, word for word', badgeOf('T-3001')[0].props.title === mark['T-3001'].waiting)
+    check('T-130 a stuck task with its boss, and one set aside, carry the amber on hold badge', badge('T-1001') === 'hold:on hold' && badge('T-1002') === 'hold:on hold' && badge('T-1') === 'hold:on hold', `${badge('T-1001')} ${badge('T-1002')} ${badge('T-1')}`)
+    check('T-130 a task being worked on, a review only said to be with its boss, and a plain task carry no badge', badge('T-2002') === '' && badge('T-2') === '' && badge('T-1003') === '' && badge('T-3002') === '', `${badge('T-2002')}|${badge('T-2')}`)
+    check('T-130 a finished task never carries the badge', badge('T-5000') === '' && badge('T-6000') === '')
+    check('T-130 the badge sits between the title and who has the task', (() => { const row = all(tree).find(node => node.type?.name === 'TaskRow' && node.props.task.id === 'T-3001'), line = row.type(row.props).children[0].children.filter(Boolean).map(part => part.props.className); return line.join() === 'crew-dot,crew-name,crew-role,crew-chip,crew-meta' })())
+    check('T-130 the filter button shows with the real count, not pressed', text(heldButton(tree)) === 'Waiting or on hold5' && heldButton(tree).props['aria-pressed'] === false, text(heldButton(tree)))
+    check('T-130 the filter button is no pill and leaves the pill counts alone', pillCounts(tree) === 'All:715,Working:5,Ready:5,Stuck:5,Done:450' && rows(tree).length === plain && allOpen(tree), `${pillCounts(tree)} ${rows(tree).length}`)
+    const went = []; props.go = to => went.push(to)
+    heldButton(tree).props.onClick(); tree = draw()
+    check('T-130 pressing it shows only the waiting and on-hold tasks, under their own headings', ids(tree) === 'T-1,T-1001,T-1002,T-2001,T-3001' && heldButton(tree).props['aria-pressed'] === true && counts(tree) === '1,2,1,1', `${ids(tree)} ${counts(tree)}`)
+    check('T-130 the pills still count every task while it is on', pillCounts(tree) === 'All:715,Working:5,Ready:5,Stuck:5,Done:450', pillCounts(tree))
+    tree = choose('Stuck')
+    check('T-130 a pill narrows the filtered list further', ids(tree) === 'T-1001,T-1002', ids(tree))
+    tree = choose('Done')
+    check('T-130 a pill with nothing waiting in it says so', rows(tree).length === 0 && text(tree).includes('Nothing is waiting or on hold here right now.') && !text(tree).includes('Nothing here right now.'))
+    tree = choose('All')
+    const sameList = rows(tree)
+    props.state = { ...heldState, now: '2026-12-07T15:00:02.000Z' }
+    let filtered = 0; const realFilter = Array.prototype.filter
+    Array.prototype.filter = function (...given) { if (this === heldState.tasks) filtered++; return realFilter.apply(this, given) }
+    try { tree = draw() } finally { Array.prototype.filter = realFilter }
+    check('T-130 a look with the same tasks does not pick them out again', filtered === 0 && rows(tree).every((task, at) => task === sameList[at]) && rows(tree).length === 5, String(filtered))
+    props.state = { ...heldState, tasks: heldState.tasks.map(task => task.id === 'T-3001' ? { ...task, waiting: undefined } : task) }
+    tree = draw()
+    check('T-130 a task that starts leaves the filtered list and the count', ids(tree) === 'T-1,T-1001,T-1002,T-2001' && text(heldButton(tree)) === 'Waiting or on hold4', ids(tree))
+    props.state = { ...props.state, tasks: allTasks }
+    tree = draw()
+    check('T-130 with the filter on and nothing left, the button stays so it can be switched off', rows(tree).length === 0 && text(heldButton(tree)) === 'Waiting or on hold0' && heldButton(tree).props['aria-pressed'] === true)
+    heldButton(tree).props.onClick(); tree = draw()
+    check('T-130 switching it off brings every open task back and takes the button away', rows(tree).length === plain && allOpen(tree) && !heldButton(tree), String(rows(tree).length))
+    check('T-130 pressing the button itself goes nowhere', went.length === 0, JSON.stringify(went))
+
+    // the overview: its own amber panel, and a link that opens the list already filtered
+    const moves = [], home = state => mount(page.Home)({ state: { ...state, approvals: [] }, go: to => moves.push(to), actions: { run: () => {} }, refresh: () => {}, change: () => {} })
+    const panelOf = tree => all(tree).find(node => node.props.className === 'crew-panel' && node.children[0]?.type === 'h2' && text(node.children[0]).startsWith('Waiting or on hold'))
+    check('T-130 the overview has no waiting panel when nothing waits', !panelOf(home(props.state)))
+    const panel = panelOf(home(heldState)), heading = panel.children[0]
+    check('T-130 the overview counts what is waiting or on hold on an amber badge', all(heading).some(node => node.props.className === 'crew-chip' && node.props['data-s'] === 'hold' && text(node) === '5'), text(heading))
+    check('T-130 the overview lists them as task rows', all(panel).filter(node => node.type?.name === 'TaskRow').map(node => node.props.task.id).sort().join() === 'T-1,T-1001,T-1002,T-2001,T-3001')
+    all(heading).find(node => node.type === 'button' && text(node) === 'show all').props.onClick()
+    check('T-130 show all goes to the task list with the filter asked for', JSON.stringify(moves) === JSON.stringify([{ tab: 'tasks', held: true }]) && 'task' in moves[0], JSON.stringify(moves))
+    const more = { ...heldState, tasks: heldState.tasks.map(task => task.status === 'todo' ? { ...task, waiting: 'Ada is paused' } : task) }
+    check('T-130 the overview draws five rows at most, with the whole count', all(panelOf(home(more))).filter(node => node.type?.name === 'TaskRow').length === 5 && text(panelOf(home(more)).children[0]).includes('254'), text(panelOf(home(more)).children[0]))
+    const arriving = mount(page.TasksTab), arrive = nav => arriving({ ...props, state: heldState, nav })
+    check('T-130 arriving from the overview shows the list already filtered', rows(arrive({ held: true })).length === 5 && heldButton(arrive({ held: true })).props['aria-pressed'] === true)
+    effects = []; went.length = 0; arrive({ held: true }); for (const effect of effects) effect()
+    check('T-130 the asking is forgotten once taken up, so leaving and coming back starts unfiltered', went.length === 1 && 'held' in went[0] && went[0].held === undefined && rows(arrive({ held: undefined })).length === 5 && rows(mount(page.TasksTab)({ ...props, state: heldState, nav: {} })).length === open.length, JSON.stringify(went))
+    effects = []; went.length = 0; mount(page.TasksTab)({ ...props, state: heldState, nav: {} }); for (const effect of effects) effect()
+    check('T-130 arriving without the asking sends nothing', !went.some(to => 'held' in to), JSON.stringify(went))
+    effects = []
+    check('T-130 arriving any other way shows every open task', rows(mount(page.TasksTab)({ ...props, state: heldState, nav: {} })).length === open.length)
+    const css = readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
+    check('T-130 the badge and the filter button are drawn in the warning colour', css.includes(".crew-chip[data-s='hold'] { flex: none; color: var(--warn-text, var(--warn)); border-color: var(--warn); font-weight: 700; }") && css.includes(".crew-btn[data-k='hold'] { color: var(--warn-text, var(--warn)); border-color: var(--warn); }") && css.includes(".crew[data-layout='next'][data-deco='tech'] .crew-chip[data-s='hold'] { color: var(--on-warn); background: var(--warn); border-color: var(--warn); }"))
+    // the pressed button is amber in every layout: each rule that paints a pressed button green is answered by a later, stronger one
+    const weight = selector => (selector.match(/\.[\w-]+|\[[^\]]+\]|:(?!not\b)[\w-]+/g) ?? []).length
+    const rules = [...css.slice(0, css.indexOf('</style>') < 0 ? undefined : css.indexOf('</style>')).matchAll(/^\s*([^{}\n@]+)\{([^}]*)\}/gm)].flatMap(([, selectors, body], at) => selectors.split(',').map(selector => ({ selector: selector.trim(), body, at })))
+    const HOLD = ".crew-btn[data-k='hold']", AMBER = 'color: var(--on-warn, var(--on-live)); background: var(--warn); border-color: var(--warn);'
+    const beats = (mine, other) => weight(mine.selector) > weight(other.selector) || (weight(mine.selector) === weight(other.selector) && mine.at > other.at)
+    const rule = selector => rules.find(each => each.selector === selector)
+    const pressedHold = rule(`${HOLD}[aria-pressed='true']`), paneHold = rule(`.crew[data-layout='next'] .crew-pane .crew-inline > ${HOLD}[aria-pressed='true']`), techHold = rule(`.crew[data-layout='next'][data-deco='tech'] ${HOLD}[aria-pressed='true']`), techPlain = rule(`.crew[data-layout='next'][data-deco='tech'] ${HOLD}`)
+    check('T-130 the pressed filter button is filled amber with dark words, in each layout', [pressedHold, paneHold, techHold].every(found => found?.body.includes(AMBER)), [pressedHold, paneHold, techHold].map(found => found?.body).join('|'))
+    check('T-130 in the Today layout the amber fill beats the green of any pressed button', beats(pressedHold, rule(".crew-btn[aria-pressed='true']")) && beats(rule(`${HOLD}[aria-pressed='true']:hover`), rule(".crew-btn[aria-pressed='true']:hover")) && pressedHold.body.includes('box-shadow: none'))
+    const green = rules.filter(each => /\.crew-btn\[aria-pressed='true'\](:hover|:active)?$/.test(each.selector) && !each.selector.includes('data-k') && !/crew-steps|crew-hands|crew-card|crew-voice/.test(each.selector) && /(^|[;\s])(color|background):/.test(each.body))
+    const answer = each => rule(`.crew[data-layout='next'] .crew-pane .crew-inline > ${HOLD}[aria-pressed='true']${/:hover$/.test(each.selector) ? ':hover' : ''}`)
+    check('T-130 every rule that colours a pressed button is beaten where the filter button sits', green.length >= 6 && green.every(each => each.selector === ".crew-btn[aria-pressed='true']" || each.selector === ".crew-btn[aria-pressed='true']:hover" || beats(answer(each), each)), green.filter(each => !beats(answer(each), each)).map(each => each.selector).join(' ; '))
+    check('T-130 in the Improved tech layout the unpressed button keeps its amber words', techPlain?.body.includes('color: var(--warn-text, var(--warn))') && beats(techPlain, rule(".crew[data-layout='next'][data-deco='tech'] .crew-btn")))
+    check('T-130 and pressed there it is amber, at rest, under the pointer and while pressed', ['', ':hover', ':active'].every(state => beats(rule(`.crew[data-layout='next'][data-deco='tech'] ${HOLD}[aria-pressed='true']${state}`), rule(`.crew[data-layout='next'][data-deco='tech'] .crew-btn[aria-pressed='true']${state || ':hover'}`))) && techHold.body.includes('box-shadow: none'))
+    props.go = () => {}
+  }
   choose('Done') // the search below must not be narrowed by it
 
   // search asks the server and shows all it answers, a finished task past the first 200 among them
@@ -5024,6 +5106,66 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
       const after = drawPage(), tasksTab = all(after).find(node => node.type === page.TasksTab)
       check('T-94 on the page itself the drawer shuts and the tasks screen has that task open', !healthDrawer(after) && tasksTab?.props.nav?.task === 'T-12')
       effects = []
+
+      // T-130: the runs that failed in the chosen window, each a way straight to its task
+      {
+        const FAILED = 'Recent failed runs', now = '2026-12-07T12:00:00.000Z', back = minutes => new Date(Date.parse(now) - minutes * 60000).toISOString()
+        const ran = (id, status, minutes, more = {}) => ({ id, name: `${id}-run`, member: 'Ada', status, startedAt: back(minutes + 5), endedAt: back(minutes), parent: { kind: 'board' }, ...more })
+        const workers = [ran('w1', 'failed', 5, { taskId: 'T-12', failedWhy: 'limit' }), ran('w2', 'done', 4, { taskId: 'T-13' }), ran('w3', 'failed', 90, { member: 'Bob', taskId: 'T-3', failedWhy: 'other' }), ran('w4', 'lost', 30, { member: undefined, taskId: 'T-4' }), ran('w5', 'failed', 2, { member: 'Cy', failedWhy: 'sign-in' }), ran('w6', 'failed', 3000, { taskId: 'T-6', failedWhy: 'not-found' }), ran('w7', 'running', 1, { taskId: 'T-7', endedAt: undefined }), ran('w8', 'stopped', 1, { taskId: 'T-8' }), ran('w9', 'failed', 1, { name: 'Queen', member: 'Queen', taskId: 'T-9' })]
+        const fresh = () => { const moves = []; return { moves, node: { props: { close: () => moves.push('close'), go: next => moves.push(next), workers, now } } } }
+        const sectionOf = tree => all(tree).find(node => node.props['data-k'] === 'failed-runs'), rowsOf = tree => sectionOf(tree)?.children.filter(Boolean) ?? []
+        health = async () => ({ ok: true, json: async () => figures })
+        for (const [what, node] of [['no runs handed over', rowNode], ['no failed run among the runs', { props: { ...rowNode.props, workers: [workers[1], workers[6], workers[7]], now } }], ['an empty list from the server', undefined]]) {
+          const tree = node ? (await openHealth(node)).tree : await (async () => { health = async () => ({ ok: true, json: async () => ({ ...figures, failedRuns: [] }) }); return (await openHealth(fresh().node)).tree })()
+          check(`T-130 ${what} says no runs failed, with no warning box`, underHeading(tree, FAILED) === 'No runs failed in the last 24 hours.' && !sectionOf(tree), underHeading(tree, FAILED))
+        }
+        health = async () => ({ ok: true, json: async () => figures })
+        const day = fresh(), opened = await openHealth(day.node)
+        check('T-130 the failed runs of the last 24 hours are listed, the latest first, with why when that is known', underHeading(opened.tree, FAILED) === 'Cy failed 2m 00s ago: sign-in.|Ada on T-12 failed 5m 00s ago: usage limit.|w4-run on T-4 failed 30m 00s ago: lost when DSH restarted.|Bob on T-3 failed 1h 30m ago.', underHeading(opened.tree, FAILED))
+        check('T-130 the list sits in the amber box, under Stalled workers', sectionOf(opened.tree).props.style.border === '1px solid var(--warn)' && text(opened.tree).indexOf('Stalled workers') < text(opened.tree).indexOf(FAILED) && text(opened.tree).indexOf(FAILED) < text(opened.tree).indexOf('Model balance'))
+        const controls = rowsOf(opened.tree).map(row => all(row).filter(node => node.type === 'button' || node.props?.onClick))
+        check('T-130 a failed run with a task is one button holding the whole sentence', controls[1].length === 1 && controls[1][0].type === 'button' && controls[1][0].props.className === 'crew-link' && text(controls[1][0]) === 'Ada on T-12 failed 5m 00s ago: usage limit.' && controls[1][0].props.title === 'Open T-12')
+        check('T-130 a failed run without a task is plain text', controls[0].length === 0 && text(rowsOf(opened.tree)[0]) === 'Cy failed 2m 00s ago: sign-in.')
+        check('T-130 drawing the failed runs moves nothing', day.moves.length === 0)
+        controls[1][0].props.onClick()
+        check('T-130 pressing a failed run opens its task and closes the drawer', JSON.stringify(day.moves) === JSON.stringify([{ tab: 'tasks', task: 'T-12' }, 'close']), JSON.stringify(day.moves))
+        check('T-130 the stalled workers are still told apart from the failed runs', underHeading(opened.tree, 'Stalled workers') === 'No workers look stalled.')
+
+        const windowButton = (tree, label) => all(tree).find(node => node.type === 'button' && text(node) === label)
+        windowButton(opened.tree, '1h').props.onClick(); await run(); let narrowed = opened.draw(); await run(); narrowed = opened.draw()
+        check('T-130 the 1h window keeps only the runs that failed in the last hour', underHeading(narrowed, FAILED) === 'Cy failed 2m 00s ago: sign-in.|Ada on T-12 failed 5m 00s ago: usage limit.|w4-run on T-4 failed 30m 00s ago: lost when DSH restarted.', underHeading(narrowed, FAILED))
+        windowButton(narrowed, '7d').props.onClick(); await run(); let wide = opened.draw(); await run(); wide = opened.draw()
+        check('T-130 the 7d window brings back the older ones', underHeading(wide, FAILED).endsWith('Bob on T-3 failed 1h 30m ago.|Ada on T-6 failed 50h 00m ago: tool not found.') && rowsOf(wide).length === 5, underHeading(wide, FAILED))
+        const quiet = { props: { ...fresh().node.props, workers: [workers[5]] } }
+        check('T-130 a window with no failed run names that window', underHeading((await openHealth(quiet)).tree, FAILED) === 'No runs failed in the last 24 hours.')
+
+        // the server's own list, when its answer carries one, is used as it is
+        health = async () => ({ ok: true, json: async () => ({ ...figures, failedRuns: [{ id: 'x1', member: 'Dee', taskId: 'T-40', endedAt: back(10), reason: 'model' }, null, { id: 'x2', name: 'lone-run', endedAt: back(1), failedWhy: 'odd-new-kind' }, { id: 'x3', member: 'Eve', taskId: 'T-41' }] }) })
+        const sent = fresh(), fromServer = await openHealth(sent.node)
+        check('T-130 a list in the health answer is shown and not the runs on the page', underHeading(fromServer.tree, FAILED) === 'lone-run failed 1m 00s ago: odd new kind.|Dee on T-40 failed 10m 00s ago: model name.|Eve on T-41 failed.', underHeading(fromServer.tree, FAILED))
+        all(rowsOf(fromServer.tree)[1]).find(node => node.type === 'button').props.onClick()
+        health = async () => ({ ok: true, json: async () => ({ ...figures, failedRuns: [{ id: 'q1', name: 'Queen', member: 'Queen', taskId: 'T-50', endedAt: back(1) }, { id: 'x1', member: 'Dee', taskId: 'T-40', endedAt: back(10) }] }) })
+        check('T-130 the Queen\'s own runs are left out of the server\'s list too', underHeading((await openHealth(fresh().node)).tree, FAILED) === 'Dee on T-40 failed 10m 00s ago.')
+        check('T-130 its rows open their tasks the same way', JSON.stringify(sent.moves) === JSON.stringify([{ tab: 'tasks', task: 'T-40' }, 'close']), JSON.stringify(sent.moves))
+        health = async () => ({ ok: true, json: async () => ({ ...figures, failedRuns: 'none' }) })
+        check('T-130 a field that is not a list falls back to the runs on the page', rowsOf((await openHealth(fresh().node)).tree).length === 4)
+
+        health = async () => ({ ok: true, json: async () => figures })
+        const crowd = { props: { ...fresh().node.props, workers: Array.from({ length: 11 }, (_, at) => ran(`c${at}`, 'failed', at + 1, { taskId: `T-${at}` })) } }, crowded = (await openHealth(crowd)).tree
+        check('T-130 only the latest eight are drawn, and the rest are counted', all(sectionOf(crowded)).filter(node => node.type === 'button').length === 8 && underHeading(crowded, FAILED).endsWith('|And 3 more.') && underHeading(crowded, FAILED).startsWith('Ada on T-0 failed 1m 00s ago.'), underHeading(crowded, FAILED))
+        health = async () => ({ ok: false, status: 500, json: async () => ({}) })
+        check('T-130 when the figures cannot be loaded no failed runs are claimed', !text((await openHealth(fresh().node)).tree).includes(FAILED))
+
+        health = async () => ({ ok: true, json: async () => figures })
+        const { draw: drawPage, tree: before } = await openPage({ now, tasks: [{ id: 'T-12', title: 'Broke', status: 'blocked' }], workers: workers.map(worker => ({ root: worker.id, ...worker })) })
+        all(before).find(node => node.type === 'button' && text(node) === 'Health').props.onClick()
+        const inPage = healthDrawer(drawPage())
+        check('T-130 the page hands the drawer its runs and its clock', inPage.props.workers.length === 8 && inPage.props.now === now, String(inPage.props.workers?.length))
+        all((await openHealth(inPage)).tree).find(node => node.type === 'button' && text(node).startsWith('Ada on T-12 failed')).props.onClick()
+        const after = drawPage()
+        check('T-130 on the page itself a failed run shuts the drawer and opens its task', !healthDrawer(after) && all(after).find(node => node.type === page.TasksTab)?.props.nav?.task === 'T-12')
+        effects = []
+      }
 
       const dayOf = async recent24h => underHeading(await drawerWith({ recent24h }), 'Last 24 hours, by tool')
       const byTool = figures.recent24h.byTool, PLAIN = 'claude: 7 of 9 runs succeeded|grok: 0 of 1 run succeeded'

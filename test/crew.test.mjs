@@ -9,6 +9,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Crew, dshHome, dshModels, dshPatch, keepImportant, killGroup, readLine, startOf } from '../lib/crew.js'
+import { MAX_OUTPUT_BYTES } from '../lib/runners.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'crew-check-'))
 const crew = new Crew({ stateDir: dir })
@@ -288,6 +289,69 @@ console.log('ok   a run that is not on the team cannot propose one')
     assert.ok(saved.some(worker => worker.id === run.id && worker.pid), 'the pid is on disk before the run can be lost')
   } finally { c.close() }
   console.log('ok   a started run is on disk at once, with its pid')
+}
+
+// ---- Wave 17: a result over 8 MB, or one runaway event, is cut with a note of the bytes left out; what fits is untouched
+{
+  const capDir = mkdtempSync(join(tmpdir(), 'crew-cap-'))
+  const c = new Crew({ stateDir: capDir })
+  const bytes = text => Buffer.byteLength(text)
+  // what the cut leaves out of `total` bytes of one-byte letters when at most `max` may stay, the note included
+  const omitted = (total, max) => total - (max - bytes(`\n[truncated: ${total} bytes omitted]`))
+  c.addRunner({ id: 'probe-big', bin: 'sh', stream: 'ndjson', parse: 'claude', argv: ['-c',
+    `printf '{"type":"result","result":"'; yes é | head -n 5000000 | tr -d '\\n'; echo '","is_error":false}'`, '{prompt}'] })
+  try {
+    assert.equal(MAX_OUTPUT_BYTES, 8 * 1024 * 1024)
+    const sleeper = () => c.start({ command: 'sleep 30', cwd: capDir }, { kind: 'session', id: 's' })
+    const over = sleeper(), total = MAX_OUTPUT_BYTES + 1024 * 1024
+    c.finish(over, 'done', { result: 'x'.repeat(total), after: 'Exit code: 0' })
+    assert.ok(over.result.includes(`\n[truncated: ${omitted(total, MAX_OUTPUT_BYTES)} bytes omitted]\n`), `a 9 MB result says what was left out: …${over.result.slice(-160)}`)
+    assert.ok(over.result.endsWith('Exit code: 0'), 'the exit code still comes last')
+    assert.ok(over.result.length < 61000, 'and it is then trimmed as any long result is')
+
+    const exact = sleeper()
+    c.finish(exact, 'done', { result: `${'y'.repeat(MAX_OUTPUT_BYTES - 6)}\nERROR` })
+    assert.ok(!exact.result.includes('[truncated:'), 'a result of exactly 8 MB is not cut')
+    assert.ok(exact.result.endsWith('ERROR'), 'so its last line is still there')
+
+    const usual = sleeper(), words = `ünïcödé ✓ 日本語\n${'line\n'.repeat(2000)}end`
+    c.finish(usual, 'done', { result: words })
+    assert.equal(usual.result, words, 'a result of ordinary size is kept byte for byte')
+
+    // one event: 256 KiB at most, in memory and in the log
+    const talker = sleeper(), limit = 256 * 1024, fits = `é${'z'.repeat(200 * 1024)}`, runaway = 'w'.repeat(limit + 5000)
+    c.add(talker, { kind: 'say', text: fits })
+    c.add(talker, { kind: 'say', text: runaway })
+    const [kept, cut] = c.eventsOf(talker.id).filter(event => event.kind === 'say')
+    assert.equal(kept.text, fits, 'an event under the limit is kept byte for byte')
+    assert.ok(bytes(cut.text) <= limit && bytes(cut.text) > limit - 8, `a runaway event is held to the limit, its note included: ${bytes(cut.text)}`)
+    assert.ok(cut.text.endsWith(`\n[truncated: ${omitted(limit + 5000, limit)} bytes omitted]`), `and says what was left out: …${cut.text.slice(-60)}`)
+    const logged = readFileSync(join(capDir, 'logs', `${talker.id}.ndjson`), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    assert.equal(logged.find(event => event.n === cut.n).text, cut.text, 'the log holds the same cut event, not the whole of it')
+    assert.equal(logged.find(event => event.n === kept.n).text, fits)
+    // what is kept beside the event (the last line shown, the record of its last commands) is from the cut text too
+    const long = `${'v'.repeat(3 * 1024 * 1024)}\nlast line`
+    c.add(talker, { kind: 'say', text: long })
+    assert.ok(talker.lastLine.length <= 220 && talker.lastLine.startsWith('vvv'), 'the last line shown comes from the held text')
+    c.add(talker, { kind: 'tool', text: long }) // no key: the text itself tells commands apart
+    c.add(talker, { kind: 'result', text: long })
+    const seen = c.lastTools.get(talker.id)
+    for (const held of [...seen.keys, seen.last, ...seen.shown, ...seen.answers.keys()]) assert.ok(bytes(held) <= limit, `nothing over the limit is kept to tell commands apart: ${bytes(held)}`)
+    assert.ok(seen.last.endsWith('bytes omitted]'), 'the command is told apart by its cut text')
+    assert.ok(bytes(JSON.stringify(c.eventsOf(talker.id))) < 5 * limit + 4096, 'five events, none over the limit')
+    c.finish(talker, 'stopped')
+
+    // a real run: one data record whose answer is 10 MB of two-byte letters (5,000,000 characters, so the record is read)
+    const run = c.start({ cli: 'probe-big', prompt: 'TASK', cwd: capDir }, { kind: 'session', id: 's' })
+    await c.wait([run.id], { timeoutMs: 60000 })
+    assert.equal(run.status, 'done')
+    const left = /\n\[truncated: (\d+) bytes omitted\]$/.exec(run.result)
+    assert.ok(left, `a 10 MB answer from a CLI is cut with the note: …${run.result.slice(-80)}`)
+    const most = MAX_OUTPUT_BYTES - bytes(`\n[truncated: 10000000 bytes omitted]`), stays = most - most % 2 // never half a letter
+    assert.equal(Number(left[1]), 10000000 - stays, 'the note counts the bytes exactly, and no letter is cut in half')
+    assert.ok(!run.result.includes('\uFFFD'), 'no broken letter is left at the cut')
+  } finally { c.close(); rmSync(capDir, { recursive: true, force: true }) }
+  console.log('ok   Wave 17: a result over 8 MB and a runaway event are cut with "[truncated: N bytes omitted]", and what fits is unchanged')
 }
 
 // ---- a run that ends is saved by the timer, not by a rewrite of every run on the spot; close() writes the last word

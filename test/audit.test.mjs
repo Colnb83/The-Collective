@@ -3,11 +3,12 @@
 import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Crew, readLine } from '../lib/crew.js'
+import { Crew, dshHome, homePath, readLine } from '../lib/crew.js'
+import { stateBase } from '../lib/index.js'
 import { Board, MODEL_SESSION_FLAGS, MODEL_SESSION_VALUE_FLAGS, PERMISSION_FLAGS, PERMISSION_VALUE_FLAGS } from '../lib/board.js'
 import { readJson, writeJson } from '../lib/store.js'
 
@@ -1030,6 +1031,153 @@ esac
   for (const word of ['--safe-flag', '-monitor', 'words']) assert.equal(PERMISSION_FLAGS.test(word), false, word)
   for (const flag of flags) assert.equal(PERMISSION_FLAGS.test(flag), false, `${flag} is not a permission flag: it has its own test`)
   ok('Wave 15: --model, -m, --config, -c, --resume and --continue count only as a whole argument or as --flag=value, and the permission flags are unchanged')
+}
+
+{ // ---- Wave 17: a ~ in DSH_HOME or in stateDir is the home folder, never a folder called ~
+  const before = { DSH_HOME: process.env.DSH_HOME, HOME: process.env.HOME }, user = mkdtempSync(join(tmpdir(), 'audit-user-')), cwd = process.cwd()
+  const work = mkdtempSync(join(tmpdir(), 'audit-cwd-'))
+  process.env.HOME = user; process.chdir(work)
+  try {
+    assert.equal(homedir(), user, 'the test has a home folder of its own')
+    for (const [named, want] of [['~', user], ['~/kept', join(user, 'kept')], ['~\\kept', join(user, 'kept')], ['~/a/../kept/', join(user, 'kept')], ['/srv/x/../kept', '/srv/kept'], ['rel/kept', resolve('rel/kept')], ['~other/kept', resolve('~other/kept')]]) assert.equal(homePath(named), want, JSON.stringify(named))
+    // stateDir of the settings: typed by a person, so spaces round it are dropped and blank is not set
+    process.env.DSH_HOME = '~/hive'
+    for (const [named, want] of [[undefined, join(user, 'hive', 'state', 'crew')], ['', join(user, 'hive', 'state', 'crew')], [' \t ', join(user, 'hive', 'state', 'crew')], [42, join(user, 'hive', 'state', 'crew')],
+      ['~', user], ['~/kept', join(user, 'kept')], ['  ~/kept \n', join(user, 'kept')], [' ~ ', user], [' /srv/kept ', '/srv/kept'], ['rel/kept', resolve('rel/kept')]]) assert.equal(stateBase({ stateDir: named }), want, `stateDir ${JSON.stringify(named)}`)
+    assert.equal(stateBase(), join(user, 'hive', 'state', 'crew')); assert.equal(stateBase(null), join(user, 'hive', 'state', 'crew'))
+    // DSH_HOME: exactly DSH's own reading, in the add-on and in the installer alike, so both look where DSH looks
+    for (const [named, want] of [['~', user], ['~/hive', join(user, 'hive')], ['~/hive/', join(user, 'hive')], [' \n ', join(user, '.dsh')], ['', join(user, '.dsh')]]) {
+      process.env.DSH_HOME = named
+      assert.equal(dshHome(), want, `the add-on, for ${JSON.stringify(named)}`)
+      const script = spawnSync('bash', [join(root, 'add-to-web.sh'), '--home'], { env: process.env, encoding: 'utf8' })
+      assert.equal(script.stdout, `${want}\n`, `the installer, for ${JSON.stringify(named)}: ${script.stderr}`)
+      assert.equal(stateBase({}), join(want, 'state', 'crew'))
+    }
+    // a crew that is given no folder keeps its work under that same home, not under ~/.dsh whatever DSH_HOME says
+    process.env.DSH_HOME = '~/hive'
+    const crew = new Crew()
+    assert.equal(crew.stateDir, join(user, 'hive', 'state', 'crew')); assert.ok(existsSync(join(user, 'hive', 'state', 'crew', 'logs')))
+    assert.equal(existsSync(join(user, '.dsh')), false)
+    assert.deepEqual(readdirSync(work), [], 'nothing was made where the program was started, least of all a folder called ~')
+  } finally { process.chdir(cwd); for (const [name, value] of Object.entries(before)) if (value === undefined) delete process.env[name]; else process.env[name] = value }
+  rmSync(user, { recursive: true, force: true }); rmSync(work, { recursive: true, force: true })
+  ok('Wave 17: a leading ~ in DSH_HOME or stateDir is the home folder for the add-on, a crew with no folder of its own and the installer, and no folder called ~ is made')
+}
+
+{ // ---- Wave 17: install.sh with a ~, a link, a worktree, a broken link, a foreign repository, and a profile it cannot change
+  const home = mkdtempSync(join(tmpdir(), 'audit-install17-')), user = join(home, 'user'), work = join(home, 'work')
+  const origin = join(home, 'origin.git'), seed = join(home, 'seed')
+  for (const made of [user, work]) mkdirSync(made)
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin])
+  execFileSync('git', ['clone', '-q', origin, seed], { stdio: 'ignore' })
+  for (const f of ['add-to-web.sh', 'install.sh']) writeFileSync(join(seed, f), readFileSync(join(root, f)))
+  const git = (at, ...a) => execFileSync('git', ['-C', at, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+  git(seed, 'add', '-A'); git(seed, 'commit', '-qm', 'seed'); git(seed, 'push', '-q', 'origin', 'HEAD:main')
+  const start = `${JSON.stringify({ name: 'p', dsh: { profile: { bundles: ['a'] } } }, null, 2)}\n`
+  const dshAt = (at, profiles = ['web', 'desktop']) => { for (const p of profiles) { mkdirSync(join(at, 'profiles', p), { recursive: true }); writeFileSync(join(at, 'profiles', p, 'package.json'), start) } return at }
+  const install = (env = {}) => spawnSync('bash', [join(root, 'install.sh')], { cwd: work, env: { ...process.env, HOME: user, COLLECTIVE_REPO: origin, ...env }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000 })
+  const bundles = (dsh, p) => JSON.parse(readFileSync(join(dsh, 'profiles', p, 'package.json'), 'utf8')).dsh.profile.bundles
+  const linkOf = (dsh, p) => join(dsh, 'profiles', p, 'node_modules', 'dsh-crew')
+  const leftovers = at => readdirSync(at).filter(name => name.includes('.download.'))
+
+  // a ~ that the shell did not expand (it was in quotes), with spaces round it, in both settings
+  dshAt(join(user, 'dsh'))
+  const tilde = { DSH_HOME: '~/dsh', COLLECTIVE_DIR: '  ~/tc/ ' }
+  const first = install(tilde); assert.equal(first.status, 0, first.stdout + first.stderr)
+  assert.match(first.stdout, /Done\. The Collective was added to: web desktop/); assert.ok(first.stdout.includes(`Downloading The Collective to ${join(user, 'tc')}\n`))
+  assert.ok(existsSync(join(user, 'tc', '.git'))); assert.deepEqual(readdirSync(work), [], 'no folder called ~ where it was run'); assert.deepEqual(leftovers(user), [])
+  for (const p of ['web', 'desktop']) { assert.deepEqual(bundles(join(user, 'dsh'), p), ['a', 'dsh-crew']); assert.equal(readlinkSync(linkOf(join(user, 'dsh'), p)), join(user, 'tc')) }
+  for (const named of ['~/tc', ' ~/tc', '~/tc///']) {
+    const again = install({ ...tilde, COLLECTIVE_DIR: named }); assert.equal(again.status, 0, again.stdout + again.stderr); assert.match(again.stdout, /Updating The Collective/)
+    for (const p of ['web', 'desktop']) { assert.deepEqual(bundles(join(user, 'dsh'), p), ['a', 'dsh-crew']); assert.equal(readlinkSync(linkOf(join(user, 'dsh'), p)), join(user, 'tc')) }
+  }
+  assert.deepEqual(readdirSync(work), [])
+  const bare = install({ DSH_HOME: '~/dsh', COLLECTIVE_DIR: ' \t ', HOME: join(home, 'user2') }) // blank is not set: ~/the-collective
+  assert.equal(bare.status, 1); assert.match(bare.stdout, /No DSH profile was found/); assert.ok(existsSync(join(home, 'user2', 'the-collective', '.git'))); assert.deepEqual(readdirSync(work), [])
+  const relative = install({ DSH_HOME: join(user, 'dsh'), COLLECTIVE_DIR: 'deep/er/copy' })
+  assert.ok(relative.stdout.includes(`Downloading The Collective to ${join(work, 'deep', 'er', 'copy')}\n`), relative.stdout + relative.stderr); assert.ok(existsSync(join(work, 'deep', 'er', 'copy', '.git')))
+  assert.equal(relative.status, 1, 'both profiles already lead to the first copy'); assert.match(relative.stdout, /already points at another copy/)
+  assert.match(relative.stdout, /The Collective was not added to: web desktop\./); assert.doesNotMatch(relative.stdout, /Done\./)
+  for (const p of ['web', 'desktop']) assert.equal(readlinkSync(linkOf(join(user, 'dsh'), p)), join(user, 'tc'), 'the link to the first copy is kept')
+  rmSync(join(work, 'deep'), { recursive: true, force: true })
+  ok('Wave 17: install.sh reads a quoted or padded ~ in COLLECTIVE_DIR and DSH_HOME as the home folder, makes no folder called ~, and runs again cleanly however the folder is written')
+
+  // a link to the copy is the copy; a link to nothing, and a download that fails, change nothing and leave nothing behind
+  const viaLink = join(home, 'link-to-copy'); symlinkSync(join(user, 'tc'), viaLink)
+  const dsh2 = dshAt(join(home, 'dsh2'))
+  for (let run = 0; run < 2; run++) {
+    const linked = install({ DSH_HOME: dsh2, COLLECTIVE_DIR: viaLink }); assert.equal(linked.status, 0, linked.stdout + linked.stderr); assert.match(linked.stdout, /Updating The Collective/)
+    for (const p of ['web', 'desktop']) { assert.deepEqual(bundles(dsh2, p), ['a', 'dsh-crew']); assert.equal(realpathSync(linkOf(dsh2, p)), realpathSync(join(user, 'tc'))) }
+  }
+  assert.equal(readlinkSync(viaLink), join(user, 'tc'), 'the link itself is as it was')
+  const dsh3 = dshAt(join(home, 'dsh3')), dangling = join(home, 'dangling'); symlinkSync(join(home, 'gone'), dangling)
+  const broken = install({ DSH_HOME: dsh3, COLLECTIVE_DIR: dangling })
+  assert.equal(broken.status, 1); assert.match(broken.stdout, /is a link to a folder that is gone/); assert.ok(broken.stdout.includes(join(home, 'gone'))); assert.match(broken.stdout, /Nothing was changed/)
+  assert.equal(readlinkSync(dangling), join(home, 'gone')); assert.equal(existsSync(join(home, 'gone')), false); assert.deepEqual(bundles(dsh3, 'web'), ['a'])
+  const offline = install({ DSH_HOME: dsh3, COLLECTIVE_DIR: join(home, 'new', 'copy'), COLLECTIVE_REPO: join(home, 'no-such.git') })
+  assert.equal(offline.status, 1); assert.match(offline.stdout, /Could not download The Collective/)
+  assert.equal(existsSync(join(home, 'new', 'copy')), false); assert.deepEqual(leftovers(join(home, 'new')), []); assert.deepEqual(bundles(dsh3, 'web'), ['a'])
+  ok('Wave 17: install.sh updates through a link to the copy, twice over, and a broken link or a failed download changes nothing and leaves nothing half-made')
+
+  // a git worktree of the copy is a copy too; another project's repository is not, and is never pulled into
+  const tree = join(home, 'tree'); git(join(user, 'tc'), 'worktree', 'add', '-q', '-b', 'side', tree)
+  assert.equal(statSync(join(tree, '.git')).isFile(), true, 'a worktree has a .git file, not a folder')
+  for (let run = 0; run < 2; run++) {
+    const inTree = install({ DSH_HOME: dsh3, COLLECTIVE_DIR: tree }); assert.equal(inTree.status, 0, inTree.stdout + inTree.stderr); assert.match(inTree.stdout, /Updating The Collective/)
+    for (const p of ['web', 'desktop']) { assert.deepEqual(bundles(dsh3, p), ['a', 'dsh-crew']); assert.equal(readlinkSync(linkOf(dsh3, p)), tree) }
+  }
+  assert.equal(git(tree, 'rev-parse', '--abbrev-ref', 'HEAD'), 'side', 'the worktree keeps its own branch')
+  const foreignRepo = join(home, 'foreign'); mkdirSync(foreignRepo); git(foreignRepo, 'init', '-q', '-b', 'main'); writeFileSync(join(foreignRepo, 'mine.txt'), 'mine\n')
+  git(foreignRepo, 'add', '-A'); git(foreignRepo, 'commit', '-qm', 'mine'); git(foreignRepo, 'remote', 'add', 'origin', origin)
+  const headBefore = git(foreignRepo, 'rev-parse', 'HEAD'), dsh4 = dshAt(join(home, 'dsh4'))
+  const foreign = install({ DSH_HOME: dsh4, COLLECTIVE_DIR: foreignRepo })
+  assert.equal(foreign.status, 1); assert.match(foreign.stdout, /is not a copy of The Collective/)
+  assert.equal(git(foreignRepo, 'rev-parse', 'HEAD'), headBefore); assert.deepEqual(readdirSync(foreignRepo).sort(), ['.git', 'mine.txt']); assert.deepEqual(bundles(dsh4, 'web'), ['a'])
+  ok('Wave 17: install.sh updates a git worktree of The Collective in place, and never pulls into a repository that is not The Collective')
+
+  // one profile that cannot be changed does not stop the other, and the run says so and does not end as a success
+  const elsewhere = join(home, 'other-copy'); mkdirSync(elsewhere)
+  mkdirSync(join(dsh4, 'profiles', 'web', 'node_modules')); symlinkSync(elsewhere, linkOf(dsh4, 'web'))
+  const half = install({ DSH_HOME: dsh4, COLLECTIVE_DIR: join(user, 'tc') })
+  assert.equal(half.status, 1, half.stdout + half.stderr); assert.match(half.stdout, /already points at another copy/)
+  assert.match(half.stdout, /Done\. The Collective was added to: desktop/); assert.match(half.stdout, /The Collective was not added to: web\. The reason is above/)
+  assert.equal(readlinkSync(linkOf(dsh4, 'web')), elsewhere, 'the link to the other copy is not replaced'); assert.equal(readFileSync(join(dsh4, 'profiles', 'web', 'package.json'), 'utf8'), start)
+  assert.deepEqual(bundles(dsh4, 'desktop'), ['a', 'dsh-crew']); assert.equal(readlinkSync(linkOf(dsh4, 'desktop')), join(user, 'tc'))
+  rmSync(linkOf(dsh4, 'web'))
+  const healed = install({ DSH_HOME: dsh4, COLLECTIVE_DIR: join(user, 'tc') }); assert.equal(healed.status, 0, healed.stdout + healed.stderr)
+  assert.match(healed.stdout, /Done\. The Collective was added to: web desktop/); assert.deepEqual(bundles(dsh4, 'web'), ['a', 'dsh-crew']); assert.deepEqual(bundles(dsh4, 'desktop'), ['a', 'dsh-crew'])
+  ok('Wave 17: a profile that leads to another copy is left as it was and named, the other profile is still added, and the next run finishes the job')
+
+  // add-to-web.sh started through a link to it points DSH at the copy, not at the folder the link is in
+  const bin = join(home, 'bin'), dsh5 = dshAt(join(home, 'dsh5'), ['web']); mkdirSync(bin)
+  symlinkSync(join(root, 'add-to-web.sh'), join(bin, 'collective-add')); symlinkSync('collective-add', join(bin, 'again')) // a link to a link, the second one relative
+  for (const [name, args] of [['collective-add', []], ['again', []], ['again', ['--check']]]) {
+    const through = spawnSync('bash', [join(bin, name), ...args], { env: { ...process.env, DSH_HOME: dsh5 }, encoding: 'utf8', timeout: 20000 })
+    assert.equal(through.status, 0, through.stdout + through.stderr); assert.equal(readlinkSync(linkOf(dsh5, 'web')), root)
+    assert.equal(JSON.parse(readFileSync(join(dsh5, 'profiles', 'web', 'package.json'), 'utf8')).dependencies['dsh-crew'], `link:${root}`)
+  }
+  assert.equal(spawnSync('bash', [join(bin, 'again'), '--remove'], { env: { ...process.env, DSH_HOME: dsh5 }, encoding: 'utf8' }).status, 0); assert.equal(existsSync(linkOf(dsh5, 'web')), false)
+  for (const script of ['install.sh', 'add-to-web.sh']) assert.equal(spawnSync('bash', ['-n', join(root, script)]).status, 0)
+  ok('Wave 17: add-to-web.sh started through a link, or a link to a link, still links DSH to the real copy and removes it again')
+
+  // a link with ".." in it, reached through a linked folder: the ".." is the real folder's parent, not the link's
+  const real = join(home, 'opt', 'tools', 'the-collective'), shown = join(home, 'shown'), dsh6 = dshAt(join(home, 'dsh6'), ['web'])
+  mkdirSync(join(real, 'sub'), { recursive: true }); mkdirSync(shown); copyFileSync(join(root, 'add-to-web.sh'), join(real, 'add-to-web.sh'))
+  symlinkSync('../add-to-web.sh', join(real, 'sub', 'link')); symlinkSync(join(real, 'sub'), join(shown, 'sub')); symlinkSync('sub/link', join(shown, 'start'))
+  for (const [from, args] of [[join(shown, 'sub', 'link'), ['--check']], [join(shown, 'sub', 'link'), []], [join(shown, 'start'), []]]) {
+    const through = spawnSync('bash', [from, ...args], { env: { ...process.env, DSH_HOME: dsh6 }, encoding: 'utf8', timeout: 20000 })
+    assert.equal(through.status, 0, through.stdout + through.stderr); assert.ok(through.stdout.includes(`pointing at ${realpathSync(real)}\n`), through.stdout)
+    if (args.length) { assert.equal(existsSync(linkOf(dsh6, 'web')), false); continue }
+    assert.equal(readlinkSync(linkOf(dsh6, 'web')), realpathSync(real)); assert.equal(JSON.parse(readFileSync(join(dsh6, 'profiles', 'web', 'package.json'), 'utf8')).dependencies['dsh-crew'], `link:${realpathSync(real)}`)
+  }
+  assert.deepEqual(readdirSync(shown).sort(), ['start', 'sub'], 'nothing was made beside the link')
+  // started directly, the copy keeps the name it was given, also when that name is a link to it
+  const named = join(home, 'named-copy'); symlinkSync(real, named)
+  assert.equal(spawnSync('bash', [join(shown, 'start'), '--remove'], { env: { ...process.env, DSH_HOME: dsh6 }, encoding: 'utf8' }).status, 0)
+  const direct = spawnSync('bash', [join(named, 'add-to-web.sh')], { env: { ...process.env, DSH_HOME: dsh6 }, encoding: 'utf8', timeout: 20000 })
+  assert.equal(direct.status, 0, direct.stdout + direct.stderr); assert.equal(readlinkSync(linkOf(dsh6, 'web')), named)
+  ok('Wave 17: a link with .. in it, reached through a linked folder, leads add-to-web.sh to the real copy and never to the folder beside the link')
+  rmSync(home, { recursive: true, force: true })
 }
 
 console.log(`${passed} checks passed`)
