@@ -819,6 +819,86 @@ const megabytes = 'x'.repeat(4 << 20)
   ok('collectAsync: a save made in a copy while it is being stored keeps the copy, is never recorded as merged, and is on the branch before the copy goes')
 }
 
+{ // ---- the async tidy and one copy git cannot work in: a lock left behind, or a git that fails once. The rest still go
+  const dir = mkdtempSync(join(tmpdir(), 'scale-tidy-lock-')), repo = mkdtempSync(join(tmpdir(), 'scale-tidy-lock-repo-'))
+  const gitIn = (where, ...args) => childProcess.execFileSync('git', ['-C', where, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim()
+  const git = (...args) => gitIn(repo, ...args)
+  git('init', '-q', '-b', 'main'); writeFileSync(join(repo, 'a.txt'), 'one\n'); git('add', '-A'); git('commit', '-q', '-m', 'start')
+  const logged = [], crew = new Crew({ stateDir: dir, log: text => logged.push(String(text)) }), board = new Board(crew)
+  crew.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', 'echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report', '{prompt}'] })
+  crew.setTeam(['W1', 'W2', 'W3', 'W4', 'W5', 'W6'].map(name => ({ name, cli: 'fake' })))
+  const project = board.saveProject({ name: 'p', cwd: repo, isolate: true })
+  // the two that cannot be tidied come first, so that every copy after them shows the sweep went on
+  const [locked, flaky, sibling, last] = ['W1', 'W2', 'W3', 'W4'].map(name => board.create({ title: `by ${name}`, assignee: name, by: 'you', project: project.id }))
+  const start = board.create({ title: 'two attempts', project: project.id, attempts: ['W5', 'W6'], by: 'you' })
+  const [stuck, free] = board.attemptsOf(start)
+  await until('the work to be handed in', () => [locked, flaky, sibling, last].every(task => task.status === 'in_review') && board.groupState(start) === 'ended' && !crew.running().length)
+  for (const task of [locked, flaky, sibling, last]) { board.update(task.id, { by: 'you', status: 'cancelled' }); task.updatedAt = new Date(Date.now() - 8 * 86400000).toISOString() }
+  start.group.closed = 'dropped'
+  // a git that stopped half-way left its lock, in a copy that holds work nobody saved and a branch of its own
+  const leaveLock = task => {
+    writeFileSync(join(task.copy.dir, 'unsaved.txt'), 'not saved yet\n'); gitIn(task.copy.dir, 'branch', 'aside')
+    writeFileSync(join(task.copy.dir, '.git/index.lock'), '')
+    return { head: gitIn(task.copy.dir, 'rev-parse', 'HEAD'), aside: gitIn(task.copy.dir, 'rev-parse', 'aside'), status: gitIn(task.copy.dir, 'status', '--porcelain') }
+  }
+  const whole = (task, was) => {
+    assert.equal(readFileSync(join(task.copy.dir, '.git/index.lock'), 'utf8'), '', `${task.id}: the lock is not the tidy's to remove`)
+    assert.equal(readFileSync(join(task.copy.dir, 'unsaved.txt'), 'utf8'), 'not saved yet\n', `${task.id}: its unsaved work is as it was`)
+    assert.deepEqual({ head: gitIn(task.copy.dir, 'rev-parse', 'HEAD'), aside: gitIn(task.copy.dir, 'rev-parse', 'aside'), status: gitIn(task.copy.dir, 'status', '--porcelain') }, was, `${task.id}: nothing was saved, moved or dropped in it`)
+    assert.equal(gitIn(task.copy.dir, 'branch', '--show-current'), task.copy.branch)
+    assert.throws(() => childProcess.execFileSync('git', ['-C', repo, 'show', `${task.copy.branch}:unsaved.txt`], { stdio: 'ignore' }), 'nothing of it was stored half-way')
+  }
+  const wasLocked = leaveLock(locked), wasStuck = leaveLock(stuck)
+  assert.match(wasLocked.status, /\?\? unsaved\.txt/)
+  // and in the next copy git fails once, at its first save, the way a passing fault does
+  const run = childProcess.execFile; let failures = 0
+  const failing = () => {
+    childProcess.execFile = (file, args, ...rest) => args.includes(flaky.copy.dir) && args.includes('add')
+      ? (failures++, run(file, ['-C', flaky.copy.dir, 'rev-parse', '--verify', 'refs/heads/a-passing-fault'], ...rest))
+      : run(file, args, ...rest)
+    syncBuiltinESMExports()
+  }
+  const sweep = async () => { board.collectedAt = 0; try { await board.collectAsync() } finally { childProcess.execFile = run; syncBuiltinESMExports() } }
+  const head = git('rev-parse', 'HEAD')
+  failing(); await sweep()
+  assert.equal(board.collecting, false, 'the sweep came to its end')
+  for (const task of [sibling, last]) {
+    assert.equal(existsSync(task.copy.dir), false, `${task.id}: a copy after the two that failed is still collected`)
+    assert.equal(git('show', `${task.copy.branch}:${task.assignee}.txt`), `by ${task.assignee}`)
+    assert.match(task.thread.at(-1).text, /its copy of the project was removed: the task was cancelled more than a week ago/)
+  }
+  whole(locked, wasLocked); whole(stuck, wasStuck)
+  const about = task => logged.filter(line => line.startsWith(`${task.id}: `))
+  assert.equal(about(locked).length, 1, `one line for the locked copy: ${about(locked)}`)
+  assert.match(about(locked)[0], /kept its copy: a git lock file is in the way \(.*[\\/]\.git[\\/]index\.lock\)/); assert.equal(about(locked)[0].includes(locked.copy.dir), true, 'the log names the copy and its lock file')
+  assert.equal(locked.thread.some(entry => /its copy of the project was removed/.test(entry.text)), false)
+  assert.ok(failures > 0, 'git did fail in the next copy'); assert.equal(existsSync(join(flaky.copy.dir, 'W2.txt')), true, 'the copy git failed in stays')
+  assert.ok(about(flaky).length > 0 && about(flaky).every(line => /(?:kept its copy|left its copy alone): .*Needed a single revision/.test(line) && !line.includes('\n') && !line.includes('Command failed')), `the log gives the short reason git gave: ${about(flaky)}`)
+  assert.equal(flaky.thread.some(entry => /its copy of the project was removed/.test(entry.text)), false)
+  // the unkept attempt with the lock says so once, in plain words; the other attempt of the same group still goes
+  assert.match(stuck.copyLeft, /^A git lock file \(\.git\/index\.lock\) is in its copy/); assert.match(stuck.copyLeft, /nothing is lost/)
+  assert.match(about(stuck).join('\n'), /kept its copy: a git lock file is in the way/)
+  assert.equal(existsSync(free.copy.dir), false, 'the attempt after the locked one is tidied'); assert.equal(git('show', `${free.copy.branch}:W6.txt`), 'by W6')
+  assert.equal(git('rev-parse', 'HEAD'), head, 'nothing was merged'); assert.equal(git('status', '--porcelain'), '')
+  ok('collectAsync: a copy with a leftover .git/index.lock is skipped whole with the reason logged, and the copies after it are still collected')
+  ok('collectAsync: a git that fails in one copy keeps that copy, logs the short reason, and does not stop the copies after it')
+
+  // the same sweep again: still skipped, still whole, and the owner is not told a second time
+  logged.length = 0; failing(); await sweep()
+  whole(locked, wasLocked); whole(stuck, wasStuck)
+  assert.equal(about(locked).length, 1); assert.equal(about(stuck).length, 0, 'the log is not told again about the attempt')
+  assert.equal(stuck.thread.filter(entry => /could not be removed\. A git lock file/.test(entry.text)).length, 1, 'said once on the task')
+  // the fault has passed and the locks are taken away by whoever owns them: the next tidy stores everything and the copies go
+  for (const task of [locked, stuck]) rmSync(join(task.copy.dir, '.git/index.lock'))
+  logged.length = 0; await sweep()
+  for (const task of [locked, stuck, flaky]) assert.equal(existsSync(task.copy.dir), false, `${task.id}: its copy goes at the next tidy`)
+  for (const task of [locked, stuck]) assert.equal(git('show', `${task.copy.branch}:unsaved.txt`), 'not saved yet', 'the work nobody had saved is on its branch')
+  assert.equal(git('show', `${flaky.copy.branch}:W2.txt`), 'by W2'); assert.equal(stuck.copyLeft, undefined); assert.deepEqual(logged, [])
+  assert.equal(git('rev-parse', 'HEAD'), head); assert.equal(git('status', '--porcelain'), '')
+  board.stop(); crew.close?.(); rmSync(dir, { recursive: true, force: true }); rmSync(repo, { recursive: true, force: true })
+  ok('collectAsync: once the lock is gone and git works again, the next tidy stores the unsaved work and removes the copies')
+}
+
 { // ---- how many agents each tool has and what they are doing: from memory only, and fast on a team of thousands
   const dir = mkdtempSync(join(tmpdir(), 'scale-balance-'))
   const crew = new Crew({ stateDir: dir }), board = new Board(crew)

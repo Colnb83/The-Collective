@@ -3,7 +3,7 @@
 // Run with: node test/disk-retention.test.mjs
 import './tidy.mjs'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import childProcess, { execFileSync } from 'node:child_process'
 import fs, { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -203,4 +203,60 @@ if (process.getuid?.() !== 0) for (const seen of [true, false]) {
   ok(`a removal that fails ${seen ? 'before anything is deleted' : 'half-way'}, with a stale index.lock, never takes files off the parked branch`)
 }
 
-assert.equal(passed, 11, 'every check ran (the failed removals cannot be tried as root)')
+// The tidy in the background meets a copy git cannot work in: a lock a stopped git left behind, or a git that fails once.
+// That copy stays whole and says why; the copy after it is tidied all the same.
+for (const [how, tidy, said] of [
+  ['an unkept attempt', ({ board, task }) => board.tidyCopyAsync(task), /kept its copy: /],
+  ['an unrecorded copy', ({ board }) => board.collectOrphansAsync(), /kept its unrecorded copy: /],
+]) for (const fault of ['a leftover index.lock', 'a git that fails once']) {
+  const made = await handedIn()
+  const { board, crew, git, task, project } = made
+  const next = board.create({ title: 'next', assignee: 'Boss', by: 'you', project: project.id })
+  await until(() => next.status === 'in_review', 'the next work to be handed in'); await quiet(crew)
+  const logged = []; crew.log = text => logged.push(String(text))
+  const copies = [task, next].map(each => each.copy), [{ dir, branch }] = copies
+  for (const each of [task, next]) {
+    board.update(each.id, { by: 'you', status: 'cancelled' })
+    if (how === 'an unrecorded copy') { delete each.copy; each.updatedAt = new Date(Date.now() - 40 * 60000).toISOString() }
+  }
+  board.spaceOf = () => ({ free: 150, total: 1000 })
+  writeFileSync(join(dir, 'unsaved.txt'), 'not saved yet\n')
+  const head = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
+  if (fault === 'a leftover index.lock') writeFileSync(join(dir, '.git/index.lock'), '')
+  const run = childProcess.execFile
+  const pass = async failing => {
+    logged.length = 0
+    if (failing) { childProcess.execFile = (file, args, ...rest) => run(file, args.includes(dir) && args.includes('add') ? ['-C', dir, 'rev-parse', '--verify', 'refs/heads/a-passing-fault'] : args, ...rest); syncBuiltinESMExports() }
+    try { const first = await tidy({ ...made, task }); if (how === 'an unkept attempt') return [first, await tidy({ ...made, task: next })]; return [] }
+    finally { childProcess.execFile = run; syncBuiltinESMExports() }
+  }
+  for (let again = 0; again < 2; again++) {
+    const told = await pass(fault !== 'a leftover index.lock')
+    if (how === 'an unkept attempt') assert.deepEqual(told, [false, true], `${how}, ${fault}: only the copy that failed is called kept`)
+    assert.equal(readFileSync(join(dir, 'unsaved.txt'), 'utf8'), 'not saved yet\n', `${how}, ${fault}: its unsaved work is still in its copy`)
+    assert.equal(execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }), head, `${how}, ${fault}: nothing was saved over it`)
+    assert.equal(execFileSync('git', ['-C', dir, 'branch', '--show-current'], { encoding: 'utf8' }).trim(), branch, `${how}, ${fault}: it is on its own branch still`)
+    if (fault === 'a leftover index.lock') assert.equal(existsSync(join(dir, '.git/index.lock')), true, `${how}: the lock is left to whoever owns it`)
+    assert.equal(existsSync(copies[1].dir), false, `${how}, ${fault}: the copy after it is tidied`)
+    assert.match(git('show', `${copies[1].branch}:Boss.txt`), /\d/, `${how}, ${fault}: with its work kept`)
+    assert.equal(task.thread.some(entry => REMOVED.test(entry.text ?? '')), false, `${how}, ${fault}: the owner is not told it was removed`)
+    const lines = logged.filter(line => line.startsWith(`${task.id}: `))
+    if (how === 'an unkept attempt' && again) { assert.deepEqual(lines, [], 'said once, not at every tidy'); continue }
+    assert.equal(lines.length, 1, `${how}, ${fault}: one line in the log (${logged})`)
+    assert.match(lines[0], said); assert.equal(lines[0].includes('\n') || lines[0].includes('Command failed'), false, 'a short reason, on one line')
+    assert.match(lines[0], fault === 'a leftover index.lock' ? /a git lock file is in the way \(.*\.git[\\/]index\.lock\)/ : /Needed a single revision/)
+  }
+  if (how === 'an unkept attempt') {
+    assert.match(task.copyLeft, fault === 'a leftover index.lock' ? /^A git lock file \(\.git\/index\.lock\) is in its copy.*nothing is lost/ : /could not be saved safely.*Nothing is lost/)
+    assert.equal(task.thread.filter(entry => /its copy of the project could not be removed/.test(entry.text ?? '')).length, 1, 'the owner is told once why it is still there')
+  }
+  rmSync(join(dir, '.git/index.lock'), { force: true })
+  await pass(false)
+  assert.equal(existsSync(dir), false, `${how}, ${fault}: the next tidy removes it`); assert.equal(task.copyLeft, undefined)
+  assert.equal(git('show', `${branch}:unsaved.txt`), 'not saved yet', `${how}, ${fault}: with the unsaved work on its branch`)
+  assert.deepEqual(logged, [])
+  cleanup(made)
+  ok(`${how} with ${fault} stays whole and says why, the copy after it is still tidied, and it goes at a later tidy`)
+}
+
+assert.equal(passed, 15, 'every check ran (the failed removals cannot be tried as root)')

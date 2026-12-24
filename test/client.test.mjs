@@ -4961,13 +4961,33 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
   const drawer = tree => all(tree).find(node => node.type === page.CopiesPop)
   const openDrawer = async node => { const render = mount(page.CopiesPop), draw = () => render(node.props); const first = draw(); await run(); return { first, tree: draw() } }
   try {
-    const limits = async toolLimits => bands((await openPage({ toolLimits })).tree, 'limit').map(text)
+    const limits = async toolLimits => bands((await openPage({ toolLimits })).tree, 'limit').map(band => text(all(band).find(node => node.type === 'p')))
     const hit = { count: 2, at: '2026-12-23T14:30:00.000Z', message: 'limit reached' }
     const one = await limits({ claude: hit }), two = await limits({ claude: hit, grok: hit }), three = await limits({ claude: hit, grok: hit, kimi: hit })
     check('T-26 a tool at its limit is named in one plain warning', one.join('|') === 'claude hit its usage limit recently — switch agents or reset allowance', one.join('|'))
     check('T-26 two tools share one warning that names both', two.join('|') === 'claude and grok hit their usage limits recently — switch agents or reset allowance', two.join('|'))
     check('T-26 and so do three', three.length === 1 && three[0].startsWith('claude, grok and kimi hit '), three.join('|'))
     check('T-26 no limit, no warning', (await limits({})).length === 0 && (await limits(undefined)).length === 0)
+
+    // T-154: the warning names each tool with how often it hit its limit, and one press shows the agents on it
+    const actions = tree => bands(tree, 'limit').flatMap(band => all(band).filter(node => node.type === 'button'))
+    const single = await openPage({ toolLimits: { claude: hit } })
+    check('T-154 a tool at its limit gets one button naming the tool and its count', actions(single.tree).map(text).join('|') === 'Show claude agents · 2 hits' && bands(single.tree, 'limit')[0].props.role === 'status', actions(single.tree).map(text).join('|'))
+    const several = await openPage({ toolLimits: { claude: hit, grok: { ...hit, count: 1 }, kimi: { at: hit.at } } })
+    check('T-154 several tools share one warning with a button and a count each', bands(several.tree, 'limit').length === 1 && actions(several.tree).map(text).join('|') === 'Show claude agents · 2 hits|Show grok agents · 1 hit|Show kimi agents · 1 hit', actions(several.tree).map(text).join('|'))
+    check('T-154 no limit, no button', actions((await openPage({})).tree).length === 0)
+    const orgOf = tree => all(tree).find(node => node.type === page.OrgTab)
+    check('T-154 the Team view is not open before the press', !orgOf(several.tree))
+    actions(several.tree)[1].props.onClick()
+    let team = orgOf(several.draw())
+    check('T-154 the button opens the Team view filtered to that tool', team?.props.nav.tab === 'org' && team.props.nav.tool === 'grok', JSON.stringify(team?.props.nav))
+    team.props.go({ tab: 'org', agent: 'Top' })
+    team = orgOf(several.draw())
+    check('T-154 picking an agent keeps the filter', team.props.nav.tool === 'grok' && team.props.nav.agent === 'Top', JSON.stringify(team.props.nav))
+    const filteredTeam = mount(page.OrgTab)(team.props)
+    all(filteredTeam).find(node => node.props['data-kind'] === 'filter').children.find(node => node.type === 'button').props.onClick()
+    team = orgOf(several.draw())
+    check('T-154 clearing the filter on the page leaves the Team view open on the same agent', team.props.nav.tab === 'org' && team.props.nav.tool === undefined && team.props.nav.agent === 'Top', JSON.stringify(team.props.nav))
 
     const disk = [{ what: 'home', words: 'The disk is nearly full.' }, { what: 'tmp', words: 'The temporary folder is nearly full.' }]
     const quiet = await openPage({}), full = await openPage({ disk, toolLimits: { claude: hit } })
@@ -5585,6 +5605,34 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
   const agent = (name, more = {}) => ({ name, role: 'works', cli: 'claude', model: 'opus', extraArgs: ['--old'], running: [], paused: false, ...more })
   const stateOf = (...agents) => ({ company: 'main', companies: [{ id: 'main', name: 'Main' }], agents, team: agents, tasks: [], workers: [], approvals: [], sessions: [], goals: [], projects: [], routines: [], statuses: [], rules: [],
     runners: [{ id: 'claude', label: 'Claude' }, { id: 'grok', label: 'Grok' }, { id: 'dsh', label: 'DSH' }], clis: ['claude', 'grok', 'dsh'], dsh: { models: [{ value: 'local:small', label: 'Small' }] }, modelBook: { models: [], uses: [] }, now: '2026-12-23T15:00:00.000Z' })
+  // T-154: the Team view filtered to one tool, and the chip that clears the filter
+  {
+    const crew = [agent('Top'), agent('Hand', { reportsTo: 'Top', cli: 'grok', model: 'grok-4.7' }), agent('Deep', { reportsTo: 'Hand', cli: 'Grok', model: 'grok-4.7' }), agent('Leaf', { reportsTo: 'Deep' }), agent('Still', { reportsTo: 'Top' }), agent('Manual', { cli: '' })]
+    const went = [], view = nav => mount(page.OrgTab)({ state: stateOf(...crew), nav, go: next => went.push(next), refresh() {} })
+    const namesIn = tree => all(tree).filter(node => node.props.className === 'crew-name').map(text).filter(name => name !== 'You')
+    const kidsOf = (tree, name) => namesIn(all(tree).find(node => node.type === 'li' && text(all(node).find(part => part.props.className === 'crew-name')) === name)).slice(1)
+    const chipOf = tree => all(tree).find(node => node.props.className === 'crew-chip' && node.props['data-kind'] === 'filter')
+    const whole = view({})
+    check('T-154 with no filter every agent is listed and there is no chip', namesIn(whole).join() === 'Top,Hand,Deep,Leaf,Still,Manual' && !chipOf(whole), namesIn(whole).join())
+    const grok = view({ tool: 'grok' })
+    check('T-154 a tool filter lists only the agents on that tool, whatever the case', namesIn(grok).join() === 'Hand,Deep', namesIn(grok).join())
+    check('T-154 a matching agent under a boss on another tool is still shown, with its own matching reports', kidsOf(grok, 'Hand').join() === 'Deep' && kidsOf(grok, 'Deep').length === 0)
+    const claude = view({ tool: 'CLAUDE', agent: 'Leaf' })
+    check('T-154 an agent whose whole chain of bosses is filtered away moves to the top', namesIn(claude).join() === 'Top,Still,Leaf' && kidsOf(claude, 'Top').join() === 'Still', namesIn(claude).join())
+    check('T-154 the agent that was open stays open under a filter', all(claude).find(node => node.type?.name === 'AgentPanel')?.props.name === 'Leaf')
+    const chip = chipOf(claude), clear = chip?.children.find(node => node.type === 'button')
+    check('T-154 a chip names the tool being shown', text(chip).startsWith('Tool: CLAUDE') && /Clear the CLAUDE filter/.test(clear?.props['aria-label']), text(chip))
+    clear.props.onClick()
+    check('T-154 one press on the chip clears the filter and keeps the open agent', went.length === 1 && went[0].tab === 'org' && 'tool' in went[0] && went[0].tool === undefined && went[0].agent === 'Leaf', JSON.stringify(went))
+    all(grok).find(node => node.type === 'button' && node.props.className === 'crew-node').props.onClick()
+    check('T-154 picking an agent says nothing of the filter, so it stays', went[1].agent === 'Hand' && !('tool' in went[1]), JSON.stringify(went[1]))
+    const none = view({ tool: 'kimi' })
+    check('T-154 a tool nobody runs on says so, and still offers the way back', namesIn(none).length === 0 && text(none).includes('No agents run on kimi. Clear the filter to see everyone.') && Boolean(chipOf(none)), text(none))
+    check('T-154 an empty team keeps its own words under a filter', !text(mount(page.OrgTab)({ state: stateOf(), nav: { tool: 'kimi' }, go() {}, refresh() {} })).includes('No agents run on'))
+    check('T-154 a blank filter is no filter', namesIn(view({ tool: ' ' })).length === crew.length && !chipOf(view({ tool: '' })))
+    const css = readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')
+    check('T-154 the limit warning is amber in the default layout too', /\n\.crew-update\[data-kind='limit'\] \{[^}]*var\(--warn\)/.test(css) && css.includes(".crew-chip[data-kind='filter']"))
+  }
   // the panel that opens in the Org view, and the switch card inside it, each keeping its own state between draws
   const open = name => {
     let refreshed = 0, panel, card

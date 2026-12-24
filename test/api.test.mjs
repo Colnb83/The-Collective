@@ -1496,6 +1496,56 @@ for (const name of ['Boss', 'W1', 'W2']) {
   ok('helper /start refuses raw commands for non-full agents, pins cli/model to own settings/ladder, and strips permission flags')
 }
 
+{ // ---- the owner moves every agent on one tool, or the agents named, to another tool or model in one go
+  const c = (await good('POST', 'companies', { as: 'page', body: { name: 'Switch tool check' } })).id
+  const go = join(dir, 'bulk-go'), ticket = join(dir, 'bulk-Busy.ticket'), path = `agents/switch-tool?c=${c}`
+  for (const id of ['bulkone', 'bulktwo']) await good('POST', `runners?c=${c}`, { as: 'page', body: { id, bin: 'sh',
+    argv: ['-c', `echo "$CREW_TICKET" > "${dir}/bulk-$CREW_AGENT.ticket"; while [ ! -e "${go}" ]; do sleep 0.05; done; echo report`, '{prompt}'] } })
+  await good('PUT', `team?c=${c}`, { as: 'page', body: { team: [
+    { name: 'Busy', cli: 'bulkone', model: 'old', extraArgs: ['--one'] }, { name: 'Idle', cli: 'bulkone', model: 'old', extraArgs: ['--one'] },
+    { name: 'There', cli: 'bulktwo', model: 'new' }, { name: 'Other', cli: 'bulktwo', model: 'old' }] } })
+  const state = async () => JSON.stringify((await good('GET', `state?c=${c}`, { as: 'page' })).team), saved = () => readFileSync(join(dir, 'companies', c, 'team.json'), 'utf8')
+  const member = async name => JSON.parse(await state()).find(entry => entry.name === name)
+  const task = await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'long work', assignee: 'Busy', cwd: dir } })
+  await until(() => existsSync(ticket) && readFileSync(ticket, 'utf8').trim(), 'the busy agent to start')
+  const busyPass = readFileSync(ticket, 'utf8').trim(), to = { cli: 'bulktwo', model: 'new' }, team = await state(), file = saved()
+
+  for (const who of [{ as: busyPass }, {}, { as: busyPass, page: true }, { as: 'page', origin: 'http://elsewhere.example' }]) for (const dryRun of [true, false]) {
+    const refused = await ask('POST', path, { ...who, body: { ...to, fromCli: 'bulkone', dryRun } })
+    assert.equal(refused.status, 403); assert.deepEqual(Object.keys(refused.value), ['error'])
+  }
+  for (const [body, why] of [[{ fromCli: 'bulkone' }, 'no tool to move to'], [{ cli: 'no-such-tool', fromCli: 'bulkone' }, 'an unknown tool'],
+    [{ ...to, fromCli: 'bulkone', extraArgs: '--not-a-list' }, 'flags that are not a list'], [{ ...to, names: ['Idle'], extraArgs: ['--ok', 5] }, 'a flag that is not a word'],
+    [to, 'nobody chosen'], [{ ...to, fromCli: '  ', names: [] }, 'an empty choice'], [{ ...to, fromCli: 7, names: 'Idle' }, 'a choice of the wrong kind'], [{ ...to, names: ['', 5] }, 'no usable name']]) {
+    for (const dryRun of [true, false]) assert.equal((await ask('POST', path, { as: 'page', body: { ...body, dryRun } })).status, 400, why)
+  }
+  assert.equal(await state(), team, 'a refused switch changes nothing'); assert.equal(saved(), file)
+  ok('only the owner\'s page may switch a tool\'s agents, only to a known tool and with somebody chosen, and a refusal changes nothing')
+
+  const plan = { switched: ['Idle', 'Other'], pending: ['Busy'], skipped: [{ agent: 'Nobody', reason: 'No agent called Nobody' }, { agent: 'There', reason: 'Already on bulktwo new' }] }
+  const body = { ...to, fromCli: 'BULKONE', names: ['idle', 'Nobody', 'There', 'Idle', 'Other', 'nobody'] }
+  assert.deepEqual(await good('POST', path, { as: 'page', body: { ...body, dryRun: true } }), { ...plan, dryRun: true })
+  assert.equal(await state(), team, 'a dry run changes nothing'); assert.equal(saved(), file, 'and saves nothing')
+  assert.deepEqual(await good('POST', path, { as: 'page', body: { ...to, fromCli: 'no-such-tool', dryRun: true } }), { switched: [], pending: [], skipped: [], dryRun: true })
+  ok('a dry run says who would switch, who would wait and who is skipped, and touches nothing')
+
+  assert.deepEqual(await good('POST', path, { as: 'page', body }), plan)
+  for (const name of ['Idle', 'Other']) { const moved = await member(name); assert.deepEqual([moved.cli, moved.model, moved.pendingSwitch], ['bulktwo', 'new', undefined], name) }
+  assert.deepEqual((await member('Idle')).extraArgs, undefined, 'the old tool\'s flags go with it')
+  const waiting = await member('Busy')
+  assert.deepEqual([waiting.cli, waiting.model, waiting.extraArgs, waiting.pendingSwitch], ['bulkone', 'old', ['--one'], to])
+  assert.deepEqual(JSON.parse(saved()).find(entry => entry.name === 'Busy').pendingSwitch, to, 'the waiting switch is saved')
+  assert.equal((await good('GET', `health?c=${c}`, { as: 'page' })).running, 1, 'the run goes on'); assert.equal((await good('GET', `tasks/${task.id}?c=${c}`, { as: 'page' })).runs.length, 1)
+  assert.deepEqual(await good('POST', path, { as: 'page', body }), { switched: [], pending: ['Busy'], skipped: [{ agent: 'Idle', reason: 'Already on bulktwo new' }, ...plan.skipped, { agent: 'Other', reason: 'Already on bulktwo new' }] }, 'asked again, only the waiting one is taken up')
+  writeFileSync(go, '')
+  await until(async () => !(await member('Busy')).pendingSwitch, 'the switch to follow the run')
+  const moved = await member('Busy')
+  assert.deepEqual([moved.cli, moved.model, moved.extraArgs], ['bulktwo', 'new', undefined])
+  assert.deepEqual(await good('POST', `agents/switch-tool?c=${c}`, { as: 'page', body: { ...to, extraArgs: ['--two'], names: ['Busy'] } }), { switched: ['Busy'], pending: [], skipped: [] }, 'other flags are another setting')
+  assert.deepEqual((await member('Busy')).extraArgs, ['--two'])
+  ok('a tool switch moves the idle agents at once, leaves the running one to finish first, and skips unknown names and agents already there')
+}
+
 { // ---- the owner moves agents to another tool or model: at once when idle, at the end of the run when not
   const c = (await good('POST', 'companies', { as: 'page', body: { name: 'Switch check' } })).id
   const go = join(dir, 'switch-go')

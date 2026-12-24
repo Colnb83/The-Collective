@@ -3641,6 +3641,45 @@ await regression('an agent with two runs going switches only when the last one e
   } finally { await done() }
 })
 
+await regression('switchTool moves the agents on a tool and the agents named: idle ones at once, running ones after their run, the rest skipped', async () => {
+  const { dir, crew, board, kept, go, done } = switchSetup()
+  try {
+    crew.setTeam([{ name: 'Mover', cli: 'one', model: 'old', extraArgs: ['--one'] }, { name: 'Idle', cli: 'one', model: 'old' }, { name: 'There', cli: 'two', model: 'new' }, { name: 'Named', cli: 'two', model: 'old', extraArgs: ['--kept'] }, { name: 'NoTool' }])
+    kept.sessions.Idle = 'idle-session'; kept.sessionTools.Idle = 'one'
+    const task = board.create({ title: 'long work', assignee: 'Mover', by: 'you' }), run = crew.get(task.activeRun)
+    const to = { cli: 'two', model: 'new' }, ask = { fromCli: 'ONE', names: ['named', 'Ghost', 'There', 'Named', 'idle', 'ghost'], to }
+    const plan = { switched: ['Named', 'Idle'], pending: ['Mover'], skipped: [{ agent: 'Ghost', reason: 'No agent called Ghost' }, { agent: 'There', reason: 'Already on two new' }] }
+    const teamFile = () => readFileSync(join(dir, 'team.json'), 'utf8'), team = JSON.stringify(crew.team), file = teamFile(), sessions = JSON.stringify(kept.sessions)
+    let saves = 0
+    const saveNow = crew.saveNow.bind(crew)
+    crew.saveNow = () => { saves++; return saveNow() }
+
+    assert.deepEqual(board.switchTool({ ...ask, dryRun: true }), { ...plan, dryRun: true })
+    assert.equal(JSON.stringify(crew.team), team, 'a dry run changes no agent'); assert.equal(teamFile(), file); assert.equal(saves, 0, 'and saves nothing')
+    assert.equal(JSON.stringify(kept.sessions), sessions, 'and forgets no session')
+    assert.deepEqual(board.switchTool({ fromCli: 'nothing-on-this', to, dryRun: true }), { switched: [], pending: [], skipped: [], dryRun: true })
+    assert.deepEqual(board.switchTool({ fromCli: '', names: [], to }), { switched: [], pending: [], skipped: [] }, 'no tool named is not the agents without a tool')
+
+    assert.deepEqual(board.switchTool(ask), plan)
+    const at = name => { const member = crew.member(name); return [member.cli, member.model, member.extraArgs, member.pendingSwitch] }
+    assert.deepEqual(at('Idle'), ['two', 'new', undefined, undefined]); assert.deepEqual(at('Named'), ['two', 'new', ['--kept'], undefined], 'flags not given stay on the same tool')
+    assert.deepEqual(at('Mover'), ['one', 'old', ['--one'], to]); assert.deepEqual(at('There'), ['two', 'new', undefined, undefined])
+    assert.notEqual(crew.member('Mover').pendingSwitch, to, 'each waiting agent has its own note')
+    assert.deepEqual(JSON.parse(teamFile()).find(entry => entry.name === 'Mover').pendingSwitch, to, 'the waiting switch is saved')
+    assert.equal(run.status, 'running'); assert.equal(kept.sessions.Mover, 'old-session', 'nothing of a running agent is forgotten yet')
+    assert.equal(kept.sessions.Idle, undefined, 'a switched agent starts afresh'); assert.equal(kept.sessions.Other, 'stays')
+
+    assert.deepEqual(board.switchTool({ names: ['Named'], to: { ...to, extraArgs: ['--kept'] }, dryRun: true }).skipped, [{ agent: 'Named', reason: 'Already on two new' }])
+    assert.deepEqual(board.switchTool({ names: ['Named'], to: { ...to, extraArgs: [] }, dryRun: true }).switched, ['Named'], 'other flags are another setting')
+    assert.deepEqual(board.switchTool({ names: ['Mover'], to: { cli: 'one', model: 'old', extraArgs: ['--one'] }, dryRun: true }).pending, ['Mover'], 'a waiting switch can be replaced by what the agent is on')
+    assert.deepEqual(board.switchTool({ fromCli: 'one', to }), { switched: [], pending: ['Mover'], skipped: [] })
+    go(); await quiet(crew)
+    assert.equal(run.status, 'done', 'the run it was in was not killed')
+    assert.deepEqual(at('Mover'), ['two', 'new', undefined, undefined]); assert.equal(kept.sessions.Mover, undefined)
+    assert.deepEqual(board.switchTool({ fromCli: 'two', names: ['NoTool'], to }), { switched: ['NoTool'], pending: [], skipped: ['Mover', 'Idle', 'There', 'Named'].map(agent => ({ agent, reason: 'Already on two new' })) })
+  } finally { await done() }
+})
+
 await regression('toolLimits lists the usage limits of the last two hours by tool, from memory only', async () => {
   const { crew, board, done } = switchSetup()
   try {
