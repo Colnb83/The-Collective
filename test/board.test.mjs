@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { Crew } from '../lib/crew.js'
 import { Board, MAX_THREAD, THREAD_HEAD_KEEP, trimThread, whyFailed } from '../lib/board.js'
 
@@ -3991,6 +3991,160 @@ const watchFiles = async work => {
   try { work() } finally { Object.assign(fs, real); syncBuiltinESMExports() }
   return seen
 }
+
+/** `work` with one built-in file call replaced, and put back afterwards. */
+const withFs = async (name, replacement, work) => {
+  const fs = (await import('node:fs')).default, { syncBuiltinESMExports } = await import('node:module'), real = fs[name]
+  fs[name] = (...args) => replacement(real, ...args); syncBuiltinESMExports()
+  try { return await work() } finally { fs[name] = real; syncBuiltinESMExports() }
+}
+const removeNow = rmSync // the real one, whatever a check puts in its place meanwhile
+const snapshotName = n => `board-2020${String(1 + Math.floor(n / 28)).padStart(2, '0')}${String(1 + n % 28).padStart(2, '0')}T000000000Z.json`
+
+await regression('a snapshot taken by the clock keeps the newest thirty, one taken by hand still five, and pruneBackups never keeps more than thirty', async () => {
+  const { dir, crew, board } = make()
+  try {
+    const backups = join(dir, 'backups'), names = () => readdirSync(backups).filter(name => /^board-\d{8}T\d{9}Z\.json$/.test(name)).sort().reverse()
+    mkdirSync(backups); writeFileSync(join(backups, 'notes.txt'), 'mine'); writeFileSync(join(backups, 'board-mine.json'), 'mine')
+    const old = Array.from({ length: 40 }, (_, n) => snapshotName(n))
+    for (const name of old) writeFileSync(join(backups, name), '{}')
+    const said = []; crew.log = line => said.push(line)
+    // no cap asked for above thirty is honoured
+    assert.equal(board.pruneBackups(1000), 10); assert.deepEqual(names(), old.slice(10).reverse())
+    assert.equal(board.pruneBackups(30), 0); assert.equal(board.pruneBackups(31), 0); assert.equal(board.pruneBackups(Number.MAX_SAFE_INTEGER), 0); assert.equal(names().length, 30)
+    const first = await board.takeBackup({ auto: true })
+    assert.deepEqual(names(), [first.filename, ...old.slice(11).reverse()], 'thirty with the new one, and the oldest went')
+    for (let n = 0; n < 3; n++) await board.takeBackup({ auto: true })
+    assert.equal(names().length, 30); assert.equal(board.listBackups().length, 30); assert.deepEqual(board.backupSummary().count, 30)
+    assert.equal(board.pruneBackups(12), 18); assert.equal(names().length, 12)
+    // anything that is not a whole number from one up is the five of a snapshot by hand
+    const refill = () => { for (let n = 0; n < 9; n++) writeFileSync(join(backups, snapshotName(n)), '{}'); return names().length }
+    for (const keep of [0, -1, 2.5, NaN, Infinity, '3', null, {}, undefined]) { assert.ok(refill() > 5); board.pruneBackups(keep); assert.equal(names().length, 5, String(keep)) }
+    assert.equal(board.pruneBackups(1), 4); assert.equal(names().length, 1); assert.equal(board.pruneBackups(), 0)
+    // by hand keeps five, as before, and only a plain `auto: true` is the clock's
+    for (const options of [undefined, null, {}, { auto: false }, { auto: 'yes' }, { auto: 1 }]) { assert.ok(refill() > 5); const made = await board.takeBackup(options); assert.deepEqual(names().length, 5, JSON.stringify(options)); assert.equal(names()[0], made.filename) }
+    const before = refill(), byClock = await board.takeBackup({ auto: true })
+    assert.equal(names().length, before + 1, 'the clock\'s keeps what is under thirty'); assert.equal(names()[0], byClock.filename)
+    for (const name of ['notes.txt', 'board-mine.json']) assert.equal(readFileSync(join(backups, name), 'utf8'), 'mine', name)
+    assert.deepEqual(said, [])
+  } finally { board.stop(); crew.stopAll() }
+})
+
+await regression('pruning passes over a snapshot that is already gone, says a real disk error and still removes the rest, and the new snapshot is made either way', async () => {
+  const { dir, crew, board } = make()
+  try {
+    const backups = join(dir, 'backups'), old = Array.from({ length: 12 }, (_, n) => snapshotName(n)), said = []
+    mkdirSync(backups); crew.log = line => said.push(line)
+    const fill = () => { for (const name of old) writeFileSync(join(backups, name), '{}') }, left = () => readdirSync(backups).sort()
+    // gone between the listing and the look at it, and gone between the look and the removing
+    fill()
+    const vanished = old[0], raced = old[1], asked = []; let looked = 0
+    const made = await withFs('rmSync', (real, path, ...rest) => {
+      asked.push(basename(String(path)))
+      if (String(path) === join(backups, raced)) { real(path, ...rest); throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' }) }
+      return real(path, ...rest)
+    }, () => withFs('lstatSync', (real, path, ...rest) => { if (String(path) === join(backups, vanished) && !looked++) removeNow(path); return real(path, ...rest) }, () => board.takeBackup())) // removing looks at the file itself, so only the first look takes it away
+    assert.deepEqual(left(), [...old.slice(-4), made.filename].sort(), 'the others were still removed'); assert.deepEqual(said, [], 'a file that is already gone is no trouble')
+    assert.ok(asked.includes(raced) && !asked.includes(vanished)); assert.deepEqual(asked.filter(name => !old.includes(name)), [], 'only old snapshots were asked to go')
+    assert.deepEqual(board.backupSummary(), { count: 5, newestAt: made.createdAt })
+    // the disk refuses one: said once, with its reason, and the rest go
+    fill()
+    const stuck = old[3]
+    const next = await withFs('rmSync', (real, path, ...rest) => { if (String(path) === join(backups, stuck)) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }); return real(path, ...rest) }, () => board.takeBackup())
+    assert.deepEqual(left(), [stuck, old.at(-1), old.at(-2), old.at(-3), made.filename, next.filename].sort(), 'the one that could not go is the only one more')
+    assert.equal(said.length, 1); assert.match(said[0], /^could not remove an old backup: Error: EACCES: permission denied$/)
+    assert.deepEqual(board.backupSummary(), { count: 6, newestAt: next.createdAt }, 'and it is still counted, as it is still there')
+    assert.equal(board.pruneBackups(), 1); assert.equal(existsSync(join(backups, stuck)), false)
+    // every one of them gone before it is looked at: nothing is thrown and nothing is said
+    fill(); said.length = 0
+    const taken = new Set()
+    assert.equal(await withFs('lstatSync', (real, path, ...rest) => { const name = basename(String(path)); if (old.includes(name) && !taken.has(name)) { taken.add(name); removeNow(path) } return real(path, ...rest) }, () => board.pruneBackups()), 0)
+    assert.equal(taken.size, 9)
+    assert.equal(board.backupSummary().count, 5); assert.equal(left().length, 5); assert.deepEqual(said, [])
+    // one goes while the folder is being listed: it is not listed, and the listing does not fail
+    fill()
+    const listed = await withFs('statSync', (real, path, ...rest) => { if (String(path) === join(backups, old[5])) removeNow(path, { force: true }); return real(path, ...rest) }, () => board.listBackups())
+    assert.equal(listed.some(entry => entry.filename === old[5]), false); assert.equal(listed.length, left().length); assert.equal(board.backupSummary().count, listed.length)
+    // and the folder itself gone
+    rmSync(backups, { recursive: true }); assert.equal(board.pruneBackups(), 0); assert.deepEqual(board.backupSummary(), { count: 0, newestAt: null }); assert.deepEqual(said, [])
+    const again = await board.takeBackup({ auto: true }); assert.deepEqual(left(), [again.filename])
+  } finally { board.stop(); crew.stopAll() }
+})
+
+await regression('pruning removes nothing but a plain snapshot file in the backup folder: no link, folder, other file, or name that leads out of it', async () => {
+  const { dir, crew, board } = make()
+  try {
+    const backups = join(dir, 'backups'), outside = mkdtempSync(join(tmpdir(), 'board-outside-')), said = []
+    mkdirSync(backups); board.saveNow(); crew.saveNow(); crew.log = line => said.push(line)
+    const real = Array.from({ length: 8 }, (_, n) => snapshotName(n + 10)), link = snapshotName(0), folder = snapshotName(1), swapped = snapshotName(2), turned = snapshotName(3)
+    for (const name of real) writeFileSync(join(backups, name), '{}')
+    const foreign = [join(backups, 'notes.txt'), join(backups, 'board-mine.json'), join(backups, 'board-20200101T000000000Z.json.bak'), join(backups, 'board-20200101T000000000Z.json.tmp-async'), join(dir, link), join(outside, link), join(outside, swapped), join(backups, folder, 'inner.json')]
+    mkdirSync(join(backups, folder))
+    for (const file of foreign) writeFileSync(file, 'mine')
+    symlinkSync(join(outside, link), join(backups, link))
+    writeFileSync(join(backups, swapped), '{}'); writeFileSync(join(backups, turned), '{}')
+    // the list is given names that are no snapshot of this folder, and two snapshots are replaced by a link and a folder after they are listed
+    const list = board.listBackups
+    const names = ['../board.json', '../workers.json', `../${link}`, join(outside, link), `${folder}/inner.json`, 'notes.txt', 'board-mine.json', 'board-20200101T000000000Z.json.bak', '.', '..', '', link, folder]
+    board.listBackups = () => {
+      const found = list.call(board)
+      removeNow(join(backups, swapped)); symlinkSync(join(outside, swapped), join(backups, swapped)); removeNow(join(backups, turned)); mkdirSync(join(backups, turned)); writeFileSync(join(backups, turned, 'kept'), 'mine')
+      return [...found, ...names.map(filename => ({ filename, sizeBytes: 4, createdAt: '2020-01-01T00:00:00.000Z' }))]
+    }
+    const asked = []
+    const removed = await withFs('rmSync', (rm, path, ...rest) => { asked.push(String(path)); return rm(path, ...rest) }, () => board.pruneBackups())
+    delete board.listBackups
+    assert.equal(removed, 3, 'the three oldest real ones, and nothing else'); assert.deepEqual(asked.sort(), real.slice(0, 3).map(name => join(backups, name)))
+    for (const file of foreign) assert.equal(readFileSync(file, 'utf8'), 'mine', file)
+    for (const name of [link, swapped]) assert.ok(lstatSync(join(backups, name)).isSymbolicLink(), name)
+    for (const name of [folder, turned]) assert.ok(lstatSync(join(backups, name)).isDirectory(), name)
+    assert.equal(readFileSync(join(backups, turned, 'kept'), 'utf8'), 'mine')
+    for (const name of ['board.json', 'workers.json']) assert.ok(existsSync(join(dir, name)), name)
+    assert.deepEqual(board.listBackups().map(entry => entry.filename), real.slice(3).reverse()); assert.deepEqual(said, [])
+    // and so with a snapshot by hand and one by the clock, the links and folders beside them
+    await board.takeBackup(); await board.takeBackup({ auto: true })
+    for (const file of foreign) assert.equal(readFileSync(file, 'utf8'), 'mine', file)
+    assert.ok(lstatSync(join(backups, link)).isSymbolicLink()); assert.ok(lstatSync(join(backups, folder)).isDirectory()); assert.deepEqual(said, [])
+    rmSync(outside, { recursive: true, force: true })
+  } finally { board.stop(); crew.stopAll() }
+})
+
+await regression('backupSummary is the count and the newest time as the board last saw them, kept in memory: asking for it reads no file and no folder', async () => {
+  const { dir, crew, board } = make()
+  try {
+    const backups = join(dir, 'backups')
+    assert.deepEqual(board.backupSummary(), { count: 0, newestAt: null }); assert.equal(existsSync(backups), false, 'asking makes no folder')
+    assert.deepEqual(board.listBackups(), []); assert.equal(board.pruneBackups(), 0); assert.deepEqual(board.backupSummary(), { count: 0, newestAt: null })
+    const first = await board.takeBackup()
+    assert.deepEqual(board.backupSummary(), { count: 1, newestAt: first.createdAt }); assert.equal(new Date(first.createdAt).toISOString(), first.createdAt)
+    const more = []
+    for (let n = 0; n < 7; n++) { more.push(await board.takeBackup()); assert.deepEqual(board.backupSummary(), { count: Math.min(5, n + 2), newestAt: more.at(-1).createdAt }) }
+    // the answer is a copy, and nothing on disk is looked at for it, however often
+    const given = board.backupSummary(); given.count = 99; given.newestAt = 'x'
+    let last
+    const seen = await watchFiles(() => { for (let n = 0; n < 50; n++) last = board.backupSummary() })
+    assert.deepEqual(seen, []); assert.deepEqual(last, { count: 5, newestAt: more.at(-1).createdAt }); assert.deepEqual(Object.keys(last), ['count', 'newestAt'])
+    // it is what was last seen: a change behind the board's back shows when the board next lists or prunes
+    rmSync(join(backups, more.at(-1).filename)); writeFileSync(join(backups, 'board-20300101T000000000Z.json.tmp'), 'x'); symlinkSync(more[0].filename, join(backups, 'board-20990101T000000000Z.json')); mkdirSync(join(backups, 'board-20980101T000000000Z.json'))
+    assert.deepEqual(board.backupSummary(), { count: 5, newestAt: more.at(-1).createdAt })
+    board.listBackups(); assert.deepEqual(board.backupSummary(), { count: 4, newestAt: more.at(-2).createdAt }, 'a link, a folder and a temporary file are not counted')
+    for (const n of [0, 1]) writeFileSync(join(backups, snapshotName(n)), '{}')
+    assert.equal(board.pruneBackups(), 1); assert.deepEqual(board.backupSummary(), { count: 5, newestAt: more.at(-2).createdAt })
+    assert.equal(board.pruneBackups(2), 3); assert.deepEqual(board.backupSummary(), { count: 2, newestAt: more.at(-2).createdAt })
+    // the pruning cannot list the folder: the snapshot just taken is counted all the same
+    const list = board.listBackups, said = []; let asked = 0
+    board.listBackups = () => { if (asked++) throw new Error('disk trouble'); return list.call(board) }; crew.log = line => said.push(line)
+    const unlisted = await board.takeBackup(); delete board.listBackups
+    assert.deepEqual(board.backupSummary(), { count: 3, newestAt: unlisted.createdAt }); assert.match(said.join(), /could not remove an old backup: Error: disk trouble/)
+    // a board started again counts what is there once, and a folder it cannot read is said and leaves it at nothing
+    board.saveNow(); crew.saveNow()
+    const other = new Board(crew)
+    try { assert.deepEqual(other.backupSummary(), { count: 3, newestAt: unlisted.createdAt }) } finally { other.stop() }
+    rmSync(backups, { recursive: true }); writeFileSync(backups, 'not a folder'); said.length = 0
+    const blind = new Board(crew)
+    try { assert.deepEqual(blind.backupSummary(), { count: 0, newestAt: null }); assert.match(said.join(), /could not count the backups: Error: ENOTDIR/) } finally { blind.stop() }
+  } finally { board.stop(); crew.stopAll() }
+})
 
 await regression('verifyBackup tells a sound snapshot by its counts and size, and a broken one in one plain sentence, changing nothing', async () => {
   const { dir, crew, board } = make()

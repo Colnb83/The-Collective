@@ -5157,6 +5157,7 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
         check('T-130 the 1h window keeps only the runs that failed in the last hour', underHeading(narrowed, FAILED) === 'Cy failed 2m 00s ago: sign-in.|Ada on T-12 failed 5m 00s ago: usage limit.|w4-run on T-4 failed 30m 00s ago: lost when DSH restarted.', underHeading(narrowed, FAILED))
         windowButton(narrowed, '7d').props.onClick(); await run(); let wide = opened.draw(); await run(); wide = opened.draw()
         check('T-130 the 7d window brings back the older ones', underHeading(wide, FAILED).endsWith('Bob on T-3 failed 1h 30m ago.|Ada on T-6 failed 50h 00m ago: tool not found.') && rowsOf(wide).length === 5, underHeading(wide, FAILED))
+        store.delete('dsh-crew-health-window:main') // the 7d pressed above is kept for this collective; what follows is about a drawer opened as new
         const quiet = { props: { ...fresh().node.props, workers: [workers[5]] } }
         check('T-130 a window with no failed run names that window', underHeading((await openHealth(quiet)).tree, FAILED) === 'No runs failed in the last 24 hours.')
 
@@ -5742,6 +5743,309 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
   check('T-120 a run the state lists but the page leaves out stays closed', !detailOf(hidden) && text(hidden).includes('Pick a run on the left'))
   all(old).find(node => typeof node.type === 'function' && node.props.select)?.props.select('w-live')
   check('T-120 picking a run on the left still goes to it', JSON.stringify(went) === JSON.stringify([{ tab: 'runs', run: 'w-live' }]), JSON.stringify(went))
+}
+
+// ==== T-146: a dropped link is retried ever more slowly, says so in the top bar, and comes back with everything. ====
+{
+  let page, active, effects = []
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const { hooks } = active, at = active.at++; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const { hooks } = active, at = active.at++; return hooks[at] ??= { current: start } },
+    useEffect: (fn, deps) => { const { hooks } = active, at = active.at++, old = hooks[at]; if (!old || !deps || deps.some((dep, index) => !Object.is(dep, old[index]))) effects.push(fn); hooks[at] = deps ?? [] },
+    useLayoutEffect() {}, useMemo: make => make() })) } }
+  new Function(readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8'))()
+  page.setPrefs({ mode: 'full', layout: '', hints: { setup: false } })
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const settle = async () => { for (let turn = 0; turn < 3; turn++) await new Promise(resolve => setImmediate(resolve)) }
+
+  const delays = [0, 1, 2, 3, 4, 5, 6, 40].map(page.reconnectDelay)
+  check('T-146 the wait doubles from one second and stops at fifteen', delays.join() === '1000,2000,4000,8000,15000,15000,15000,15000', delays.join())
+  check('T-146 a count that is no count waits one second', [undefined, null, NaN, -3, 'x', 0.9].every(attempt => page.reconnectDelay(attempt) === 1000) && page.reconnectDelay(Infinity) === 15000 && page.reconnectDelay(1.7) === 2000)
+  check('T-146 the pill in the top bar is amber', /\.crew-reconnect \{[^}]*border: 1px solid var\(--warn\)[^}]*color: var\(--warn-text, var\(--warn\)\)/.test(readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8')))
+
+  const agents = [{ name: 'Top', role: 'works', cli: 'claude', model: 'opus', running: [], paused: false }]
+  const base = { company: 'main', companies: [{ id: 'main', name: 'Main' }], agents, team: agents, tasks: [{ id: 'T-7', title: 'Build the tool', status: 'todo' }], workers: [], approvals: [], sessions: [], goals: [], projects: [], routines: [], runners: [], statuses: [], dsh: { models: [] }, now: '2026-12-24T15:00:00.000Z' }
+  const realFetch = globalThis.fetch, realTimer = globalThis.setTimeout, realClear = globalThis.clearTimeout, documentBefore = globalThis.document, listenBefore = globalThis.window.addEventListener, unlistenBefore = globalThis.window.removeEventListener
+  const asked = [], waits = [], cleared = [], heard = new Set()
+  let served = { ...base, tag: 'tag-one' }, poll
+  const DOWN = Symbol('down')
+  globalThis.document = { hidden: false, baseURI: 'http://box/' }
+  globalThis.window.addEventListener = (kind, fn) => { if (kind === 'online') heard.add(fn) }
+  globalThis.window.removeEventListener = (kind, fn) => { if (kind === 'online') heard.delete(fn) }
+  globalThis.setTimeout = (fn, wait) => { poll = fn; waits.push(wait); return waits.length }
+  globalThis.clearTimeout = id => { cleared.push(id) }
+  globalThis.fetch = async url => { asked.push(url); if (served === DOWN) throw new TypeError('Failed to fetch'); return typeof served === 'function' ? served() : { ok: true, json: async () => structuredClone(served) } }
+  try {
+    const hooks = [], draw = () => { active = { hooks, at: 0 }; return page.Page({ ctx: {} }) }
+    const stops = []
+    const run = async () => { const due = effects; effects = []; for (const effect of due) { const stop = effect(); if (typeof stop === 'function' && String(effect).includes('state?since')) stops.push(stop) } await settle() }
+    const stateAsks = () => asked.filter(url => /\/state\?/.test(url)), since = () => new URL(stateAsks().at(-1), 'http://box/').searchParams.get('since')
+    const pills = tree => all(all(tree).find(node => node.props?.className === 'crew-top')).filter(node => node.props?.className === 'crew-reconnect')
+    const step = async () => { await poll(); await settle(); return draw() }
+
+    // nothing wrong: the page asks as it always did
+    served = DOWN; draw(); await run()
+    check('T-146 a server that is not there at the first look is asked again at the usual pace, with no pill', waits.at(-1) === 1500 && !all(draw()).some(node => node.props?.className === 'crew-reconnect') && text(draw()).includes('The page got no answer'), `${waits.at(-1)}`)
+    served = { ...base, tag: 'tag-one' }
+    let tree = await step()
+    check('T-146 a page that loads shows no pill and looks again in a second and a half', pills(tree).length === 0 && waits.at(-1) === 1500 && since() === null, `${waits.at(-1)} ${since()}`)
+    check('T-146 the page listens for the network coming back, once', heard.size === 1, String(heard.size))
+    served = { same: true, tag: 'tag-one' }
+    tree = await step()
+    check('T-146 an unchanged answer on a healthy link changes nothing', pills(tree).length === 0 && waits.at(-1) === 1500 && since() === 'tag-one', `${waits.at(-1)} ${since()}`)
+    const quiet = stateAsks().length
+    for (const fn of heard) fn()
+    await settle()
+    check('T-146 the network coming back on a healthy link asks for nothing', stateAsks().length === quiet && cleared.length === 0, `${stateAsks().length - quiet}`)
+    globalThis.document.hidden = true; await step()
+    check('T-146 a hidden page still looks every six seconds', waits.at(-1) === 6000, String(waits.at(-1)))
+    globalThis.document.hidden = false
+
+    // the link drops
+    served = DOWN
+    const backoff = []
+    for (let n = 0; n < 7; n++) { tree = await step(); backoff.push(waits.at(-1)) }
+    check('T-146 a dropped link is tried again after 1, 2, 4 and 8 seconds, then every 15', backoff.join() === '1000,2000,4000,8000,15000,15000,15000', backoff.join())
+    const pill = pills(tree)
+    check('T-146 the top bar says Reconnecting, as a status', pill.length === 1 && pill[0].props.role === 'status' && text(pill[0]) === 'Reconnecting…', JSON.stringify(pill))
+    check('T-146 the page that was shown stays, under the sentence that says why', Boolean(all(tree).find(node => node.type === page.Home)) && text(tree).includes('The page got no answer'))
+    check('T-146 after the first failure everything is asked for, with no tag', stateAsks().slice(-6).every(url => !/since=/.test(url)), stateAsks().slice(-6).join(' '))
+
+    // the network comes back: no waiting out the 15 seconds
+    served = { ...base, tag: 'tag-two', tasks: [{ id: 'T-8', title: 'Fresh after the drop', status: 'todo' }] }
+    const beforeOnline = stateAsks().length, timerId = waits.length
+    for (const fn of heard) fn()
+    await settle(); tree = draw()
+    check('T-146 the network coming back asks at once, for everything, and drops the wait', stateAsks().length === beforeOnline + 1 && since() === null && cleared.includes(timerId), `${stateAsks().length - beforeOnline} ${since()} ${cleared.join()}`)
+    check('T-146 the answer takes the pill and the error away and shows the fresh state', pills(tree).length === 0 && !text(tree).includes('The page got no answer') && all(tree).find(node => node.type === page.Home)?.props.state.tasks[0].id === 'T-8')
+    check('T-146 and the page looks again at the usual pace, with the new tag', waits.at(-1) === 1500 && (await step(), since()) === 'tag-two', `${waits.at(-1)} ${since()}`)
+
+    // a second drop starts the count again, and an "unchanged" answer is not taken for a recovery
+    served = DOWN; tree = await step()
+    check('T-146 the next drop starts again at one second', waits.at(-1) === 1000 && pills(tree).length === 1, String(waits.at(-1)))
+    tree = await step()
+    const answers = [{ same: true, tag: 'tag-two' }, { ...base, tag: 'tag-three' }]
+    served = () => ({ ok: true, json: async () => structuredClone(answers.shift() ?? { ...base, tag: 'tag-three' }) })
+    const beforeSame = stateAsks().length, timersBefore = waits.length
+    tree = await step()
+    check('T-146 "unchanged" while reconnecting is followed at once by a look at everything', stateAsks().length === beforeSame + 2 && stateAsks().slice(-2).every(url => !/since=/.test(url)) && waits.length === timersBefore + 1, `${stateAsks().length - beforeSame} ${waits.length - timersBefore}`)
+    check('T-146 which ends the reconnecting', pills(tree).length === 0 && waits.at(-1) === 1500)
+    served = DOWN; await step()
+    served = { same: true, tag: 'tag-three' }
+    const beforeStuck = stateAsks().length
+    tree = await step()
+    check('T-146 a server that only ever says "unchanged" is asked twice, then waited for: no tight loop', stateAsks().length === beforeStuck + 2 && waits.at(-1) === 2000 && pills(tree).length === 1, `${stateAsks().length - beforeStuck} ${waits.at(-1)}`)
+
+    // a slow answer and the network event do not start a second round of looking
+    let answer
+    served = () => new Promise(resolve => { answer = resolve })
+    const slow = poll(); await settle()
+    const beforeBusy = stateAsks().length
+    for (const fn of heard) fn()
+    await settle()
+    check('T-146 the network coming back while an answer is on its way asks for nothing more', stateAsks().length === beforeBusy)
+    answer({ ok: true, json: async () => ({ ...base, tag: 'tag-four' }) }); await slow; await settle()
+    check('T-146 the slow answer still ends the reconnecting', pills(draw()).length === 0 && waits.at(-1) === 1500)
+
+    // the page goes away
+    const timers = waits.length
+    for (const stop of stops) stop()
+    check('T-146 a page that is closed stops listening for the network', heard.size === 0, String(heard.size))
+    served = DOWN; await poll(); await settle()
+    check('T-146 and sets no further look', waits.length === timers, `${waits.length - timers}`)
+  } finally { globalThis.fetch = realFetch; globalThis.setTimeout = realTimer; globalThis.clearTimeout = realClear; globalThis.document = documentBefore; globalThis.window.addEventListener = listenBefore; globalThis.window.removeEventListener = unlistenBefore }
+}
+
+// ==== T-147 (Wave 19 Slice 3): the health window and the tasks pill are kept for each collective, and the health summary is copied in one press. ====
+{
+  const realFetch = globalThis.fetch, realStorage = globalThis.localStorage, realNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator'), keptCompany = store.get('dsh-crew-company')
+  const forget = () => { for (const key of [...store.keys()]) if (/^dsh-crew-(health-window|tasks-pill):/.test(key)) store.delete(key) }
+  let active, effects = []
+  const makePage = at => {
+    let page
+    store.set('dsh-crew-company', at)
+    globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+      createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+      useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+      useRef: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = { current: start }; return hooks[at] },
+      useEffect: fn => { effects.push(fn) }, useMemo: make => make() })) } }
+    new Function(readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8'))()
+    page.setPrefs({ mode: 'full' })
+    return page
+  }
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const mount = Component => { const hooks = []; return props => { active = { hooks, at: 0 }; return Component(props) } }
+  const settle = async () => { for (let turn = 0; turn < 10; turn++) await new Promise(resolve => setImmediate(resolve)) }
+  const button = (tree, words) => all(tree).find(node => node.type === 'button' && node.children[0] === words)
+  try {
+    forget()
+    // ---- the two helpers ----
+    const page = makePage('alpha')
+    const { keptChoice, keepChoice, healthSummaryText } = page
+    check('T-147 the helpers and the summary are handed out for the tests', [keptChoice, keepChoice, healthSummaryText].every(each => typeof each === 'function'))
+    check('T-147 nothing kept gives the usual choice', keptChoice('tasks-pill', 'alpha', ['All', 'Done'], 'All') === 'All')
+    keepChoice('tasks-pill', 'alpha', 'Done')
+    check('T-147 a kept choice is read back for its own collective only', keptChoice('tasks-pill', 'alpha', ['All', 'Done'], 'All') === 'Done' && keptChoice('tasks-pill', 'beta', ['All', 'Done'], 'All') === 'All' && store.get('dsh-crew-tasks-pill:alpha') === 'Done')
+    check('T-147 a kept value that is not on offer is not believed', keptChoice('tasks-pill', 'alpha', ['All', 'Stuck'], 'All') === 'All')
+    for (const name of ['constructor', 'toString', '__proto__', '']) { store.set('dsh-crew-tasks-pill:alpha', name); check(`T-147 a kept ${JSON.stringify(name)} is not believed`, keptChoice('tasks-pill', 'alpha', ['All', 'Done'], 'All') === 'All') }
+    globalThis.localStorage = { getItem() { throw new Error('denied') }, setItem() { throw new Error('denied') } }
+    let threw = false, usual
+    try { keepChoice('tasks-pill', 'alpha', 'Done'); usual = keptChoice('tasks-pill', 'alpha', ['All', 'Done'], 'All') } catch { threw = true }
+    check('T-147 a browser that refuses storage gives the usual choice and never throws', !threw && usual === 'All')
+    delete globalThis.localStorage
+    try { keepChoice('tasks-pill', 'alpha', 'Done'); usual = keptChoice('tasks-pill', 'alpha', ['All', 'Done'], 'Stuck') } catch { threw = true }
+    check('T-147 no storage at all is the same', !threw && usual === 'Stuck')
+    globalThis.localStorage = realStorage; forget()
+
+    // ---- the tasks pill ----
+    const task = (id, status) => ({ id, title: `Job ${id}`, status, assignee: 'Hand', updatedAt: '2026-12-07T10:00:00.000Z', createdAt: '2026-12-01T10:00:00.000Z', comments: 0 })
+    const board = (company, tasks) => ({ company, companies: [{ id: 'alpha', name: 'Alpha' }, { id: 'beta', name: 'Beta' }], agents: [], team: [], tasks, workers: [], approvals: [], sessions: [], goals: [], projects: [], routines: [], runners: [], statuses: [], dsh: { models: [] }, now: '2026-12-07T15:00:00.000Z' })
+    const alpha = board('alpha', [task('T-1', 'in_progress'), task('T-2', 'blocked'), task('T-3', 'done'), { ...task('T-4', 'blocked'), waiting: 'Ada is paused' }])
+    const beta = board('beta', [task('T-7', 'in_review'), task('T-8', 'blocked')])
+    const went = [], go = to => went.push(to)
+    const pills = tree => all(tree).find(node => node.props.className === 'crew-inline crew-pills').children
+    const pressed = tree => pills(tree).filter(pill => pill.props['aria-pressed']).map(pill => pill.children[0]).join()
+    const press = (tree, name) => pills(tree).find(pill => pill.children[0] === name).props.onClick()
+    const ids = tree => all(tree).filter(node => node.type?.name === 'TaskRow').map(node => node.props.task.id).join()
+    let screen = mount(page.TasksTab)
+    check('T-147 the tasks board opens on All when nothing is kept', pressed(screen({ state: alpha, nav: {}, go })) === 'All')
+    press(screen({ state: alpha, nav: {}, go }), 'Stuck')
+    check('T-147 pressing a pill shows it and keeps it for that collective', pressed(screen({ state: alpha, nav: {}, go })) === 'Stuck' && ids(screen({ state: alpha, nav: {}, go })) === 'T-2,T-4' && store.get('dsh-crew-tasks-pill:alpha') === 'Stuck' && !store.has('dsh-crew-tasks-pill:beta'), `${pressed(screen({ state: alpha, nav: {}, go }))} ${ids(screen({ state: alpha, nav: {}, go }))}`)
+    check('T-147 the same screen on another collective shows that one\'s own pill, not the one just pressed', pressed(screen({ state: beta, nav: {}, go })) === 'All' && ids(screen({ state: beta, nav: {}, go })) === 'T-7,T-8', pressed(screen({ state: beta, nav: {}, go })))
+    press(screen({ state: beta, nav: {}, go }), 'Ready')
+    check('T-147 a pill pressed there is kept for there', pressed(screen({ state: beta, nav: {}, go })) === 'Ready' && ids(screen({ state: beta, nav: {}, go })) === 'T-7' && store.get('dsh-crew-tasks-pill:beta') === 'Ready' && store.get('dsh-crew-tasks-pill:alpha') === 'Stuck')
+    check('T-147 going back shows the first collective\'s pill again', pressed(screen({ state: alpha, nav: {}, go })) === 'Stuck' && ids(screen({ state: alpha, nav: {}, go })) === 'T-2,T-4')
+    screen = mount(page.TasksTab)
+    check('T-147 a board opened afresh starts on the kept pill', pressed(screen({ state: alpha, nav: {}, go })) === 'Stuck' && pressed(mount(page.TasksTab)({ state: beta, nav: {}, go })) === 'Ready')
+    press(screen({ state: alpha, nav: {}, go }), 'All')
+    check('T-147 going back to All is kept too', store.get('dsh-crew-tasks-pill:alpha') === 'All' && pressed(mount(page.TasksTab)({ state: alpha, nav: {}, go })) === 'All')
+    store.set('dsh-crew-tasks-pill:alpha', 'Everything')
+    check('T-147 a kept pill that is not one of the five opens on All and still draws', pressed(mount(page.TasksTab)({ state: alpha, nav: {}, go })) === 'All' && ids(mount(page.TasksTab)({ state: alpha, nav: {}, go })) === 'T-2,T-4,T-1')
+    // heldOnly stays for the visit only (T-130)
+    forget()
+    const before = [...store.keys()].sort().join()
+    screen = mount(page.TasksTab)
+    const hold = tree => all(tree).find(node => node.type === 'button' && node.props['data-k'] === 'hold')
+    hold(screen({ state: alpha, nav: {}, go })).props.onClick()
+    check('T-147 Waiting or on hold narrows the list but is not kept anywhere', hold(screen({ state: alpha, nav: {}, go })).props['aria-pressed'] === true && ids(screen({ state: alpha, nav: {}, go })) === 'T-4' && [...store.keys()].sort().join() === before, [...store.keys()].join())
+    check('T-147 ... so a board opened afresh shows every open task', hold(mount(page.TasksTab)({ state: alpha, nav: {}, go })).props['aria-pressed'] === false && ids(mount(page.TasksTab)({ state: alpha, nav: {}, go })) === 'T-2,T-4,T-1')
+    globalThis.localStorage = { getItem() { throw new Error('denied') }, setItem() { throw new Error('denied') } }
+    screen = mount(page.TasksTab); threw = false
+    try { press(screen({ state: alpha, nav: {}, go }), 'Done') } catch { threw = true }
+    check('T-147 with storage refused the pills still work for the visit', !threw && pressed(screen({ state: alpha, nav: {}, go })) === 'Done' && ids(screen({ state: alpha, nav: {}, go })) === 'T-3')
+    globalThis.localStorage = realStorage
+
+    // ---- the summary in words ----
+    const figures = { running: 3, queued: 5, blocked: 2, uptimeSeconds: 97200, stateFiles: {},
+      stalled: [{ member: 'Ada', taskId: 'T-12', runMinutes: 95, quietMinutes: 40 }, { member: 'Bob', runMinutes: 70, quietMinutes: 31 }],
+      workHealth: { workRatio24h: { done: 6, cancelled: 0, blocked: 1, inReview: 2, docOrTestOnly: 5, productCode: 3 } },
+      recent24h: { costUsd: 1.25, byReason: { limit: 2, 'sign-in': 1, other: 0 }, byTool: { claude: { runs: 9, done: 6 } } },
+      teamBalance: { byTool: { claude: { total: 3, active: 2, idle: 1, paused: 0, pendingSwitch: 0 }, '(none)': { total: 1, active: 0, idle: 1, paused: 0, pendingSwitch: 0 } }, pendingSwitches: 1 } }
+    const day = { label: '24h', hours: 24, last: 'last 24 hours', whose: 'last day\'s', kind: '24 hour' }, week = { label: '7d', hours: 168, last: 'last 7 days', whose: 'last 7 days\'', kind: '7 day' }
+    const full = healthSummaryText(figures, day, 4)
+    check('T-147 the summary says it all in plain lines', full === [
+      'Collective health, last 24 hours.',
+      'Working: 3. Queued: 5. Blocked: 2.',
+      'Stalled workers: 2 (Ada on T-12, Bob).',
+      'Paperwork: 5 of 8 sorted tasks only changed notes or tests (63%).',
+      'Spent $1.25 in the last 24 hours.',
+      'Failed runs in the last 24 hours: 4 (2 usage limit, 1 sign-in).',
+      'Model balance: claude: 3 seats, 2 working, 1 idle, 0 paused, 0 waiting to switch. no tool: 1 seat, 0 working, 1 idle, 0 paused, 0 waiting to switch. Waiting to switch: 1.',
+    ].join('\n'), full)
+    const leaks = words => /teamBalance|byTool|byReason|workRatio24h|workHealth|recent24h|docOrTestOnly|productCode|costUsd|pendingSwitch|undefined|null|NaN|\[object|[{}]/.test(words)
+    check('T-147 the summary carries no raw keys, braces or undefined', !leaks(full))
+    check('T-147 the summary names the window it was asked for', healthSummaryText(figures, week, 4).includes('Collective health, last 7 days.') && healthSummaryText(figures, week, 4).includes('Spent $1.25 in the last 7 days.') && healthSummaryText(figures, week, 4).includes('Failed runs in the last 7 days: 4'))
+    check('T-147 with no window named it is the last 24 hours', healthSummaryText(figures).startsWith('Collective health, last 24 hours.'))
+    check('T-147 with no count handed in, the failures are the ones the answer sorted by reason', healthSummaryText(figures, day).includes('Failed runs in the last 24 hours: 3 (2 usage limit, 1 sign-in).'))
+    const bare = healthSummaryText({}, day)
+    check('T-147 an answer with nothing in it still reads as sentences', bare === ['Collective health, last 24 hours.', 'Working: not known. Queued: not known. Blocked: not known.', 'No workers look stalled.', 'The 24 hour work summary is not in this answer.', 'The 24 hour figures are not in this answer.', 'No runs failed in the last 24 hours.', 'The model balance is not in this answer.'].join('\n') && !leaks(bare), bare)
+    const still = healthSummaryText({ running: 0, queued: 0, blocked: 0, stalled: [], workHealth: { workRatio24h: { done: 1 } }, recent24h: { byTool: {} }, teamBalance: { byTool: {} } }, day, 0)
+    check('T-147 a quiet collective is told as quiet', still === ['Collective health, last 24 hours.', 'Working: 0. Queued: 0. Blocked: 0.', 'No workers look stalled.', 'Paperwork: no sorted work in the last 24 hours.', 'No spend recorded in the last 24 hours.', 'No runs failed in the last 24 hours.', 'Model balance: Nobody is on a tool yet.'].join('\n'), still)
+    check('T-147 one sorted task and one stalled worker without a name read properly', healthSummaryText({ stalled: [{ taskId: 'T-9' }], workHealth: { workRatio24h: { docOrTestOnly: 1 } } }, day).includes('Stalled workers: 1 (A worker on T-9).') && healthSummaryText({ workHealth: { workRatio24h: { docOrTestOnly: 1 } } }, day).includes('Paperwork: 1 of 1 sorted task only changed notes or tests (100%).'))
+    check('T-147 the larger of the runs listed and the runs the answer counted is told', healthSummaryText(figures, day, 0).includes('Failed runs in the last 24 hours: 3 (2 usage limit, 1 sign-in).') && healthSummaryText({ recent24h: { byTool: {} } }, day, 2).includes('Failed runs in the last 24 hours: 2.'))
+    check('T-147 no answer yet gives nothing to copy', healthSummaryText(undefined, day) === '')
+
+    // ---- the drawer: the kept window and the Copy summary button ----
+    const asked = []
+    let answer = figures
+    globalThis.fetch = async url => { asked.push(String(url)); return { ok: true, status: 200, headers: { get: () => null }, json: async () => /\/backups/.test(url) ? { backups: [] } : answer } }
+    const hoursAsked = () => asked.filter(url => /\/health\?/.test(url)).map(url => new URL(url, 'http://box').searchParams.get('hours')).join()
+    const openHealth = async (from = page, props = {}) => {
+      effects = []
+      const render = mount(from.HealthPop), draw = () => render({ close: () => {}, go: () => {}, workers: [], now: '2026-12-07T15:00:00.000Z', ...props })
+      const first = draw(), cleanups = effects.map(effect => effect()); effects = []
+      await settle()
+      return { first, draw, shut: () => { for (const cleanup of cleanups) cleanup?.() } }
+    }
+    const windowOf = tree => ['1h', '24h', '7d'].filter(label => button(tree, label)?.props['aria-pressed'] === true).join()
+    const copyButton = tree => all(tree).find(node => node.type === 'button' && node.props['data-k'] === 'copy-summary')
+    forget(); asked.length = 0
+    let view = await openHealth()
+    check('T-147 the health drawer opens on 24h when nothing is kept', windowOf(view.first) === '24h' && hoursAsked() === '24', hoursAsked())
+    button(view.draw(), '7d').props.onClick(); await settle()
+    check('T-147 choosing a window keeps it for the open collective', windowOf(view.draw()) === '7d' && store.get('dsh-crew-health-window:alpha') === '7d' && hoursAsked() === '24,168', hoursAsked())
+    asked.length = 0
+    button(view.draw(), '7d').props.onClick(); await settle()
+    check('T-147 pressing the chosen window again asks for nothing', hoursAsked() === '')
+    view = await openHealth()
+    check('T-147 the drawer opened again starts on the kept window and asks for it at once', windowOf(view.first) === '7d' && hoursAsked() === '168' && text(view.draw()).includes('No runs failed in the last 7 days.'), hoursAsked())
+    const other = makePage('beta'); asked.length = 0
+    const there = await openHealth(other)
+    check('T-147 another collective keeps its own window', windowOf(there.first) === '24h' && hoursAsked() === '24', hoursAsked())
+    button(there.draw(), '1h').props.onClick(); await settle()
+    check('T-147 ... and choosing one there leaves the first alone', store.get('dsh-crew-health-window:beta') === '1h' && store.get('dsh-crew-health-window:alpha') === '7d' && windowOf((await openHealth(page)).first) === '7d' && windowOf((await openHealth(other)).first) === '1h')
+    for (const kept of ['forever', '168', 'toString', '']) {
+      store.set('dsh-crew-health-window:alpha', kept); asked.length = 0
+      check(`T-147 a kept window of ${JSON.stringify(kept)} is not believed`, windowOf((await openHealth()).first) === '24h' && hoursAsked() === '24', hoursAsked())
+    }
+    globalThis.localStorage = { getItem() { throw new Error('denied') }, setItem() { throw new Error('denied') } }
+    threw = false; asked.length = 0
+    try { view = await openHealth(); button(view.draw(), '1h').props.onClick(); await settle() } catch { threw = true }
+    check('T-147 with storage refused the windows still work for the visit', !threw && windowOf(view.draw()) === '1h' && hoursAsked() === '24,1', hoursAsked())
+    globalThis.localStorage = realStorage; forget()
+
+    // one press copies
+    const clips = []
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, writable: true, value: { clipboard: { writeText: async words => { clips.push(words) } } } })
+    const failedRun = { id: 'w9', member: 'Cy', status: 'failed', taskId: 'T-5', parent: { kind: 'board', id: 'board' }, root: 'board', startedAt: '2026-12-07T14:00:00.000Z', endedAt: '2026-12-07T14:58:00.000Z', failedWhy: 'limit' }
+    effects = []
+    const loading = mount(page.HealthPop)({ close: () => {}, go: () => {}, workers: [], now: '2026-12-07T15:00:00.000Z' })
+    check('T-147 Copy summary waits for the figures', copyButton(loading)?.props.disabled === true && text(copyButton(loading)) === 'Copy summary')
+    view = await openHealth(page, { workers: [failedRun] })
+    let drawn = view.draw()
+    check('T-147 the drawer has one Copy summary button, ready once the figures are in', all(drawn).filter(node => node.type === 'button' && text(node) === 'Copy summary').length === 1 && copyButton(drawn).props.disabled === false && !text(drawn).includes('Summary copied.'))
+    await copyButton(drawn).props.onClick(); await settle(); drawn = view.draw()
+    check('T-147 one press puts the summary on the clipboard', clips.length === 1 && clips[0] === healthSummaryText(figures, day, 1) && clips[0].includes('Failed runs in the last 24 hours: 3 (2 usage limit, 1 sign-in).') && !leaks(clips[0]), clips[0])
+    const said = all(drawn).find(node => node.type === 'p' && text(node) === 'Summary copied.')
+    check('T-147 ... and says so', said?.props.role === 'status' && !all(drawn).some(node => node.type === 'textarea'))
+    button(drawn, '7d').props.onClick(); await settle(); drawn = view.draw()
+    check('T-147 a new window takes the confirmation away', !text(drawn).includes('Summary copied.'))
+    await copyButton(drawn).props.onClick(); await settle()
+    check('T-147 the next press copies the window now shown', clips.length === 2 && clips[1].startsWith('Collective health, last 7 days.'), clips[1])
+    // a browser that will not copy: said plainly, with the words to copy by hand
+    for (const [what, value] of [['refuses the clipboard', { clipboard: { writeText: async () => { throw new Error('NotAllowedError') } } }], ['has no clipboard', {}]]) {
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, writable: true, value })
+      forget(); view = await openHealth(); threw = false
+      try { await copyButton(view.draw()).props.onClick(); await settle() } catch { threw = true }
+      drawn = view.draw()
+      const notice = all(drawn).find(node => node.type === 'p' && node.props.role === 'alert'), box = all(drawn).find(node => node.type === 'textarea')
+      check(`T-147 a browser that ${what} says so in plain words`, !threw && text(notice) === 'The summary could not be copied from here. Select the words below and copy them yourself.' && !text(drawn).includes('NotAllowedError') && !text(drawn).includes('Summary copied.'), text(notice))
+      check(`T-147 ... and shows the summary to copy by hand (${what})`, box?.props.readOnly === true && box.props.value === healthSummaryText(figures, day, 0) && box.props['aria-label'] === 'Health summary')
+    }
+    // a drawer shut while the copy was on its way is left alone
+    let finish
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, writable: true, value: { clipboard: { writeText: () => new Promise(resolve => { finish = resolve }) } } })
+    view = await openHealth()
+    const waiting = copyButton(view.draw()).props.onClick(); view.shut(); finish(); await waiting
+    check('T-147 a drawer shut before the copy finished is not written to', !text(view.draw()).includes('Summary copied.'))
+  } finally {
+    globalThis.fetch = realFetch; globalThis.localStorage = realStorage; forget()
+    if (realNavigator) Object.defineProperty(globalThis, 'navigator', realNavigator); else delete globalThis.navigator
+    if (keptCompany === undefined) store.delete('dsh-crew-company'); else store.set('dsh-crew-company', keptCompany)
+  }
 }
 
 if (!process.exitCode) console.log(`${passed} checks passed`)

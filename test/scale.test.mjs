@@ -237,13 +237,13 @@ const save = (dir, file, value) => writeFileSync(join(dir, file), JSON.stringify
   T('T-11').status = 'blocked'; T('T-12').queued = true; built = summed = 0
   const health = await ask('GET', 'health')
   assert.equal(built + summed, 0, 'health builds no summaries')
-  const { uptimeSeconds, stateFiles, recent24h, stalled, workHealth, teamBalance, activeCopies, ...counts } = health
+  const { uptimeSeconds, stateFiles, recent24h, stalled, workHealth, teamBalance, activeCopies, backups, ...counts } = health
   assert.deepEqual(counts, { tasksByStatus: Object.fromEntries(STATUSES.map(status => [status, board.list().filter(task => task.status === status).length])), running: 1, queued: 1, blocked: 1, maxRunning: crew.maxRunning, toolLimits: {} })
   assert.ok(counts.tasksByStatus.done > 5900 && Number.isInteger(uptimeSeconds)); assert.deepEqual(Object.keys(stateFiles), ['board.json', 'workers.json'])
   for (const key of ['runs', 'done', 'failed', 'stopped']) assert.equal(typeof recent24h[key], 'number', key)
   assert.ok(recent24h.byTool && typeof recent24h.byTool === 'object')
   // the stalled workers and the last day's work, counted once and passed on whole, after everything that was there
-  assert.deepEqual(Object.keys(health), ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth', 'teamBalance', 'activeCopies'])
+  assert.deepEqual(Object.keys(health), ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth', 'teamBalance', 'activeCopies', 'backups'])
   assert.deepEqual(Object.keys(workHealth), ['stalled', 'workRatio24h']); assert.deepEqual(stalled, workHealth.stalled)
   assert.equal(stalled.length, 1); assert.deepEqual(Object.keys(stalled[0]), ['member', 'runMinutes', 'quietMinutes']); assert.equal(stalled[0].member, 'W2')
   assert.ok(Number.isInteger(stalled[0].runMinutes) && Number.isInteger(stalled[0].quietMinutes) && stalled[0].quietMinutes >= 0)
@@ -256,6 +256,29 @@ const save = (dir, file, value) => writeFileSync(join(dir, file), JSON.stringify
     for (const who of [{ pass: 'pass-of-w2' }, { headers: { 'x-crew-request': '' } }]) { const refused = await ask('GET', 'health', { ...who, expect: 403 }); assert.deepEqual(Object.keys(refused), ['error']) }
     assert.equal(counts24h, 1, 'nobody else has it counted')
   } finally { Board.prototype.workHealth = counting }
+  // the snapshots: health repeats what the board last saw, and never looks into the backup folder itself, however often it is asked
+  assert.deepEqual(backups, { count: 0, newestAt: null })
+  const taken = [await board.takeBackup(), await board.takeBackup({ auto: true })]
+  {
+    const watched = ['readdirSync', 'existsSync', 'statSync', 'lstatSync', 'readFileSync', 'openSync', 'realpathSync', 'opendirSync', 'accessSync'], was = Object.fromEntries(watched.map(name => [name, fs[name]])), wasAsync = { readdir: promises.readdir, stat: promises.stat, lstat: promises.lstat }
+    const inBackups = [], folders = []
+    const note = (call, path) => { if (String(path).startsWith(board.backupDir)) inBackups.push(`${call} ${path}`); if (call === 'readdirSync' || call === 'opendirSync') folders.push(`${call} ${path}`) }
+    for (const name of watched) fs[name] = (path, ...rest) => { note(name, path); return was[name](path, ...rest) }
+    for (const name of Object.keys(wasAsync)) promises[name] = (path, ...rest) => { note(name, path); return wasAsync[name](path, ...rest) }
+    syncBuiltinESMExports()
+    const listing = board.listBackups; let listed = 0
+    board.listBackups = () => { listed++; return listing.call(board) }
+    let answers
+    try { answers = [await ask('GET', 'health'), await ask('GET', 'health?hours=1'), await ask('GET', 'health/export'), ...await Promise.all(Array.from({ length: 20 }, () => ask('GET', 'health')))] } finally { Object.assign(fs, was); Object.assign(promises, wasAsync); syncBuiltinESMExports(); delete board.listBackups }
+    assert.deepEqual(inBackups, [], 'health reads nothing in the backup folder'); assert.deepEqual(folders, [], 'health lists no folder with readdirSync'); assert.equal(listed, 0, 'health does not list the snapshots')
+    for (const answer of answers) assert.deepEqual(answer.backups, { count: 2, newestAt: taken[1].createdAt })
+    assert.deepEqual(board.listBackups().map(entry => entry.filename), [taken[1].filename, taken[0].filename], 'and the folder holds what health said')
+  }
+  // the folder changed behind the board's back: health keeps the last count until the board next lists, takes or prunes
+  rmSync(join(board.backupDir, taken[1].filename))
+  assert.deepEqual((await ask('GET', 'health')).backups, { count: 2, newestAt: taken[1].createdAt })
+  assert.equal((await ask('GET', 'backups')).backups.length, 1); assert.deepEqual((await ask('GET', 'health')).backups, { count: 1, newestAt: taken[0].createdAt })
+  rmSync(board.backupDir, { recursive: true }); assert.equal(board.pruneBackups(), 0); assert.deepEqual((await ask('GET', 'health')).backups, { count: 0, newestAt: null })
   const stats = { windowMs: 86400000, runs: 4, done: 2, failed: 1, stopped: 1, byTool: { claude: { runs: 4, done: 2, failed: 1, stopped: 1 } } }
   board.recentStats = () => stats; built = summed = 0
   assert.deepEqual((await ask('GET', 'health')).recent24h, stats, 'health passes on what the board counted')
@@ -504,6 +527,20 @@ const megabytes = 'x'.repeat(4 << 20)
   // several asked for in the same moment: each has its own name, and the newest five are kept
   const many = await Promise.all(Array.from({ length: 6 }, () => board.takeBackup()))
   assert.equal(new Set([made, ...many].map(entry => entry.filename)).size, 7); assert.deepEqual(board.listBackups(), many.slice(1).reverse())
+  assert.deepEqual(board.backupSummary(), { count: 5, newestAt: many.at(-1).createdAt }, 'the count follows the pruning')
+  // taken by the clock: up to thirty are kept, never more, and one taken by hand afterwards keeps five again
+  const auto = []
+  for (let n = 0; n < 33; n++) auto.push(await board.takeBackup({ auto: true }))
+  assert.equal(board.listBackups().length, 30); assert.deepEqual(board.listBackups().map(entry => entry.filename), auto.slice(-30).reverse().map(entry => entry.filename))
+  assert.deepEqual(board.backupSummary(), { count: 30, newestAt: auto.at(-1).createdAt }); assert.equal(readdirSync(backups).length, 30)
+  // old ones go from under a snapshot while it prunes: the snapshot is made all the same, the rest still go, and nothing is said
+  const rm = fs.rmSync, said = [], log = crew.log; let gone = 0
+  crew.log = line => said.push(line)
+  fs.rmSync = (path, ...rest) => { if (String(path).startsWith(backups) && gone++ % 2 === 0) { rm(path, ...rest); throw Object.assign(new Error(`ENOENT: no such file or directory, rm '${path}'`), { code: 'ENOENT' }) } return rm(path, ...rest) }; syncBuiltinESMExports()
+  let byHand
+  try { byHand = await board.takeBackup() } finally { fs.rmSync = rm; syncBuiltinESMExports(); crew.log = log }
+  assert.ok(gone >= 26, 'the removing was tried one file at a time'); assert.deepEqual(said, [])
+  assert.deepEqual(board.listBackups().map(entry => entry.filename), [byHand, ...auto.slice(-4).reverse()].map(entry => entry.filename)); assert.deepEqual(board.backupSummary(), { count: 5, newestAt: byHand.createdAt })
   // the write does not land: said plainly, and no file is described that is not there
   const next = () => `board-${new Date(board.lastBackupAt + 1).toISOString().replace(/[-:.]/g, '')}.json`, now = Date.now
   Date.now = () => 0 // the next name is then the one after the last

@@ -1576,7 +1576,8 @@ for (const name of ['Boss', 'W1', 'W2']) {
   await good('PUT', `settings?c=${c}`, { as: 'page', body: { maxRunning: 1 } })
   await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'waits for a place', assignee: 'Idle', cwd: dir } })
   for (const status of ['blocked', 'cancelled']) await good('PATCH', `tasks/${(await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: status } })).id}?c=${c}`, { as: 'page', body: { status } })
-  const { stateFiles, uptimeSeconds, recent24h, stalled, workHealth, teamBalance, activeCopies, ...counts } = await good('GET', `health?c=${c}`, { as: 'page' })
+  const { stateFiles, uptimeSeconds, recent24h, stalled, workHealth, teamBalance, activeCopies, backups, ...counts } = await good('GET', `health?c=${c}`, { as: 'page' })
+  assert.deepEqual(backups, { count: 0, newestAt: null }, 'no snapshot has been taken here')
   const shown = await good('GET', `state?c=${c}`, { as: 'page' }), having = status => shown.tasks.filter(entry => entry.status === status).length
   assert.deepEqual(counts, { tasksByStatus: { todo: having('todo'), in_progress: having('in_progress'), in_review: having('in_review'), blocked: having('blocked'), done: having('done'), cancelled: 1 },
     running: 1, queued: 1, blocked: having('blocked'), maxRunning: 1, toolLimits: shown.toolLimits })
@@ -2072,7 +2073,7 @@ for (const name of ['Boss', 'W1', 'W2']) {
   Board.prototype.workHealth = function () { counted++; return drift ?? workHealth.call(this) }
   try {
     const health = await good('GET', `health?c=${c}`, { as: 'page' })
-    assert.equal(counted, 1); assert.deepEqual(Object.keys(health), ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth', 'teamBalance', 'activeCopies'], 'health keeps every old key, and adds the seats and the copies')
+    assert.equal(counted, 1); assert.deepEqual(Object.keys(health), ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth', 'teamBalance', 'activeCopies', 'backups'], 'health keeps every old key, and adds the seats and the copies')
     counted = 0
     const first = await good('GET', `state?c=${c}`, { as: 'page' })
     assert.equal(counted, 1, 'the owner\'s state counts once')
@@ -2116,7 +2117,7 @@ for (const name of ['Boss', 'W1', 'W2']) {
     assert.equal(existsSync(board.tasks.get(gone.id).copy.dir), false); assert.equal(board.tasks.get(none.id).copy, undefined)
     assert.equal(health.activeCopies, before + 2, 'a recorded copy counts with or without its folder; a task with none does not')
     assert.equal(health.activeCopies, [...board.tasks.values()].filter(task => task.copy).length)
-    assert.deepEqual(Object.keys(health), ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth', 'teamBalance', 'activeCopies'])
+    assert.deepEqual(Object.keys(health), ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth', 'teamBalance', 'activeCopies', 'backups'])
     const shown = await good('GET', `state?c=${c}`, { as: 'page' }), mine = await good('GET', 'state', { as: seated })
     for (const state of [shown, mine]) for (const key of ['teamBalance', 'activeCopies']) assert.equal(key in state, false, `the state has no ${key}`)
     for (const who of [{ as: seated }, { as: seated, page: true }, {}, { as: 'page', origin: 'http://elsewhere.example' }]) {
@@ -2135,7 +2136,7 @@ for (const name of ['Boss', 'W1', 'W2']) {
   await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'read', assignee: 'Reader', cwd: dir } })
   await until(() => existsSync(ticket) && readFileSync(ticket, 'utf8').trim(), 'the run to start')
   const worker = readFileSync(ticket, 'utf8').trim()
-  const healthKeys = ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth', 'teamBalance', 'activeCopies']
+  const healthKeys = ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth', 'teamBalance', 'activeCopies', 'backups']
   const jsonHeaders = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }
   // One pair, asked in the same moment: the files are saved now and then and the seconds tick, so a pair that straddles either is asked again.
   const pair = async query => {
@@ -2157,6 +2158,11 @@ for (const name of ['Boss', 'W1', 'W2']) {
   assert.equal(disposition, `attachment; filename="collective-health-${c}-${exportedAt.replace(/[-:.]/g, '')}.json"`)
   assert.match(disposition, /^attachment; filename="collective-health-[\w.-]+-\d{8}T\d{9}Z\.json"$/, 'a name that is safe in a header and on a disk')
   console.log(`  ${disposition}`)
+  // the snapshots, as the board last saw them: a count and the time of the newest, and one taken is counted without the folder being asked for
+  assert.deepEqual(health.value.backups, { count: 0, newestAt: null }); assert.deepEqual(report.value.backups, health.value.backups)
+  const snapshot = await good('POST', `backups?c=${c}`, { as: 'page' })
+  assert.deepEqual((await good('GET', `health?c=${c}`, { as: 'page' })).backups, { count: 1, newestAt: snapshot.createdAt })
+  assert.equal(new Date(snapshot.createdAt).toISOString(), snapshot.createdAt, 'an ISO time')
   // health itself is as it was
   assert.deepEqual(Object.keys(health.value), healthKeys); assert.deepEqual(health.headers, jsonHeaders)
   for (const key of ['exportedAt', 'company']) assert.equal(key in health.value, false, `health has no ${key}`)
@@ -2189,7 +2195,7 @@ for (const name of ['Boss', 'W1', 'W2']) {
   await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'watch', assignee: 'Watcher', cwd: dir } })
   await until(() => existsSync(ticket) && readFileSync(ticket, 'utf8').trim(), 'the run to start')
   const worker = readFileSync(ticket, 'utf8').trim()
-  const healthKeys = ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth', 'teamBalance', 'activeCopies']
+  const healthKeys = ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth', 'teamBalance', 'activeCopies', 'backups']
   const ago = minutes => new Date(Date.now() - minutes * 60000).toISOString()
   // A run that ended about two hours ago and one that failed three days ago; a task of notes and one of product code, both sorted two hours ago.
   const runs = [['w14-two-hours', 'done', ago(120), 0.25], ['w14-three-days', 'failed', ago(3 * 24 * 60), 2]]
