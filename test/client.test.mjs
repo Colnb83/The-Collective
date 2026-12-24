@@ -6096,4 +6096,109 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
   }
 }
 
+// ==== T-161: Team view, "Switch tool...": preview who would move, then move them only on Confirm. ====
+{
+  let page, active
+  const calls = []
+  let answer = { switched: [], pending: [], skipped: [] }, failure = ''
+  globalThis.fetch = async (url, options) => { calls.push({ url, options }); const bad = failure; return { ok: !bad, status: bad ? 400 : 200, json: async () => bad ? { error: bad } : answer } }
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = active.at++; if (!(at in active.hooks)) active.hooks[at] = { current: start }; return active.hooks[at] },
+    useEffect() {}, useMemo: make => make() })) } }
+  new Function(readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8'))()
+  const { OrgTab } = page
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const buttonBy = (tree, words) => all(tree).find(node => node.type === 'button' && text(node) === words)
+  const settle = () => new Promise(resolve => setTimeout(resolve, 10))
+  // hooks are kept for each component and key, so a new key starts that component afresh, as React does
+  const kept = new Map()
+  const expand = (node, path = 'r') => {
+    if (!node || typeof node !== 'object') return node
+    if (typeof node.type === 'function') {
+      if (node.type.name !== 'SwitchTool') return node
+      const key = `${path}/${node.props.key}`; if (!kept.has(key)) kept.set(key, [])
+      const outer = active; active = { hooks: kept.get(key), at: 0 }; const out = node.type(node.props); active = outer
+      return expand(out, key)
+    }
+    return { ...node, children: (node.children ?? []).map((child, at) => expand(child, `${path}.${at}`)) }
+  }
+  const orgHooks = []
+  let refreshed = 0
+  const team = [{ name: 'Ann', cli: 'claude', running: [] }, { name: 'Bob', cli: 'Claude', running: [] }, { name: 'Cy', cli: 'codex', running: [] }]
+  const orgState = { company: 'main', agents: team, team, tasks: [], workers: [], now: '2026-12-24T12:00:00.000Z',
+    runners: [{ id: 'claude', label: 'Claude Code' }, { id: 'codex', label: 'Codex' }, { id: 'gemini', label: 'Gemini' }], dsh: { models: [] }, modelBook: { models: [], uses: [] } }
+  let nav = { tab: 'org' }
+  const draw = () => { active = { hooks: orgHooks, at: 0 }; return expand(OrgTab({ state: orgState, nav, go: () => {}, refresh: () => { refreshed++ } })) }
+  const card = () => all(draw()).find(node => node.type === 'div' && node.props.className === 'crew-card' && text(node).startsWith('Switch tool'))
+  const selects = () => all(card()).filter(node => node.type === 'select')
+  const from = () => selects()[0], to = () => selects()[1]
+  const pick = (select, value) => select.props.onChange({ target: { value } })
+  const typeModel = value => all(card()).find(node => node.type === 'input').props.onChange({ target: { value } })
+  const press = async words => { buttonBy(card(), words).props.onClick(); await settle() }
+  const sent = () => calls.map(call => ({ path: call.url.split('?')[0], method: call.options.method, body: JSON.parse(call.options.body) }))
+  const shown = () => text(card())
+
+  check('T-161 the bar is closed until asked for', !card() && buttonBy(draw(), 'Switch tool...')?.props['aria-pressed'] === false)
+  buttonBy(draw(), 'Switch tool...').props.onClick()
+  check('T-161 the button opens the bar', card() && buttonBy(draw(), 'Switch tool...').props['aria-pressed'] === true && calls.length === 0, shown())
+  check('T-161 without a filter no tool is chosen and Preview waits', from().props.value === '' && buttonBy(card(), 'Preview').props.disabled === true)
+  buttonBy(draw(), 'Switch tool...').props.onClick()
+  check('T-161 the button closes the bar again', !card())
+  buttonBy(draw(), 'Switch tool...').props.onClick()
+
+  nav = { tab: 'org', tool: 'claude' }
+  check('T-161 the tool filter fills in the tool to move from', from().props.value === 'claude', String(from().props.value))
+  const offered = all(from()).filter(node => node.type === 'option').map(node => node.props.value)
+  check('T-161 tools in use and tools available are offered once each', JSON.stringify(offered) === JSON.stringify(['', 'claude', 'codex', 'gemini']), JSON.stringify(offered))
+  check('T-161 Preview waits for a target tool', buttonBy(card(), 'Preview').props.disabled === true)
+  pick(to(), 'codex'); typeModel(' gpt-x ')
+  answer = { switched: ['Ann'], pending: ['Bob'], skipped: [{ agent: 'Cy', reason: 'Already on codex gpt-x' }], dryRun: true }
+  await press('Preview')
+  const body = { fromCli: 'claude', cli: 'codex', model: 'gpt-x' }
+  check('T-161 Preview asks for a dry run only', JSON.stringify(sent()) === JSON.stringify([{ path: '/crew/api/agents/switch-tool', method: 'POST', body: { ...body, dryRun: true } }]) && refreshed === 0, JSON.stringify(sent()))
+  check('T-161 the preview counts are in plain words', shown().includes('1 switches now, 1 switches after its current run.'), shown())
+  check('T-161 the preview lists who is skipped and why', shown().includes('1 skipped: Cy (Already on codex gpt-x)'), shown())
+  check('T-161 the preview offers Confirm and Cancel', buttonBy(card(), 'Confirm') && buttonBy(card(), 'Cancel') && !buttonBy(card(), 'Preview'))
+
+  calls.length = 0
+  await press('Cancel')
+  check('T-161 Cancel sends nothing and takes the preview away', calls.length === 0 && !shown().includes('switches now') && buttonBy(card(), 'Preview'), shown())
+  await press('Preview')
+  typeModel('other')
+  check('T-161 changing a choice takes the preview away, so Confirm never differs from it', !buttonBy(card(), 'Confirm') && !shown().includes('switches now'), shown())
+
+  typeModel('')
+  answer = { switched: ['Ann', 'Dee'], pending: ['Bob', 'Eve'], skipped: [], dryRun: true }
+  await press('Preview')
+  check('T-161 several agents are counted in the plural', shown().includes('2 switch now, 2 switch after their current run.') && !shown().includes('skipped'), shown())
+  calls.length = 0
+  answer = { switched: ['Ann', 'Dee'], pending: ['Bob'], skipped: [] }
+  await press('Confirm')
+  check('T-161 Confirm sends the live switch once, with what was previewed', JSON.stringify(sent().map(call => call.body)) === JSON.stringify([{ fromCli: 'claude', cli: 'codex', model: '', dryRun: false }]), JSON.stringify(sent()))
+  check('T-161 Confirm says what happened and refreshes the Team view', shown().includes('Done: 2 switched now, 1 will switch after its current run.') && refreshed === 1 && !buttonBy(card(), 'Confirm'), shown())
+
+  answer = { switched: [], pending: [], skipped: [{ agent: 'Ann', reason: 'Already on codex' }], dryRun: true }
+  await press('Preview')
+  check('T-161 when nobody would move it says so, with no Confirm', shown().includes('No agents would switch.') && shown().includes('1 skipped: Ann (Already on codex)') && !buttonBy(card(), 'Confirm') && buttonBy(card(), 'Cancel'), shown())
+  await press('Cancel')
+
+  failure = 'No tool called codex'
+  await press('Preview')
+  check('T-161 a refused preview shows why and offers no Confirm', all(card()).some(node => node.props.role === 'alert' && text(node) === failure) && !buttonBy(card(), 'Confirm') && buttonBy(card(), 'Preview').props.disabled === false && refreshed === 1, shown())
+  failure = ''
+  answer = { switched: ['Ann'], pending: [], skipped: [], dryRun: true }
+  await press('Preview')
+  check('T-161 the old error goes once a preview works', !all(card()).some(node => node.props.role === 'alert'), shown())
+  failure = 'Could not save the team'
+  await press('Confirm')
+  check('T-161 a failed switch shows why, can be tried again and still refreshes', all(card()).some(node => node.props.role === 'alert' && text(node) === failure) && buttonBy(card(), 'Confirm')?.props.disabled === false && !shown().includes('Done:') && refreshed === 2, shown())
+  failure = ''
+
+  nav = { tab: 'org', tool: 'codex' }
+  check('T-161 a new filter starts again from that tool', from().props.value === 'codex' && to().props.value === '' && !buttonBy(card(), 'Confirm'), shown())
+}
+
 if (!process.exitCode) console.log(`${passed} checks passed`)

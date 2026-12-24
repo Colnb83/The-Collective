@@ -20,16 +20,21 @@
 //   collective rule propose --summary "..." --id name --text "the rule"
 // For the owner, in a terminal of their own (no worker's pass; CREW_URL if the collective is not at http://127.0.0.1:3080):
 //   collective health [--hours N] [--json]   six lines on how the collective is doing now and over the last N hours (1 to 168, the last day if not given); --json prints the whole answer as one line of JSON instead
+//   collective switch-tool [--from CLI] [--agents a,b] --to CLI [--model M] [--company ID] [--dry-run] [--json]
+//       move every agent on one tool, the agents named, or both, to another tool or model: idle ones at once, those at work after their run.
+//       --dry-run only says who would move; --company (or CREW_COMPANY) names the collective, Main if not given; --json prints the answer as one line of JSON
+//       CREW_COOKIE is sent as the owner's cookie and CREW_OWNER_TOKEN as the owner token, when they are set
 const { CREW_URL: url, CREW_TICKET: token, CREW_WORKER_ID: parent, CREW_TASK_ID: currentTask } = process.env
 const fail = message => { console.error(`collective: ${message}`); process.exit(2) }
 const [verb, ...rest] = process.argv.slice(2)
 if (!verb || verb === '-h' || verb === '--help') {
-  console.log('collective run <cli> [--name N] [--role R] [--model M] [--as MEMBER] [--cwd DIR] [--no-wait] "<task>" [-- extra flags]\ncollective sh [--name N] [--role R] "<shell command>"\ncollective wait <id>\ncollective stop <id>\ncollective comment "text" [--task T-3]\ncollective status done|in_review|blocked [--note "why"] [--task T-3]\ncollective outcome cannot-do|failed [--task T-3]\ncollective task new --to AGENT "title" [--body "details"]\ncollective task show T-3\ncollective tasks\ncollective search "words"\ncollective merge T-3\ncollective ask "question for the owner"\ncollective goals\ncollective rule status\ncollective rule propose --summary "what you got wrong" --id short-name --text "the rule"\ncollective health [--hours N] [--json]')
+  console.log('collective run <cli> [--name N] [--role R] [--model M] [--as MEMBER] [--cwd DIR] [--no-wait] "<task>" [-- extra flags]\ncollective sh [--name N] [--role R] "<shell command>"\ncollective wait <id>\ncollective stop <id>\ncollective comment "text" [--task T-3]\ncollective status done|in_review|blocked [--note "why"] [--task T-3]\ncollective outcome cannot-do|failed [--task T-3]\ncollective task new --to AGENT "title" [--body "details"]\ncollective task show T-3\ncollective tasks\ncollective search "words"\ncollective merge T-3\ncollective ask "question for the owner"\ncollective goals\ncollective rule status\ncollective rule propose --summary "what you got wrong" --id short-name --text "the rule"\ncollective health [--hours N] [--json]\ncollective switch-tool [--from CLI] [--agents a,b] --to CLI [--model M] [--company ID] [--dry-run] [--json]')
   process.exit(0)
 }
-// The owner's summary is the one command that is not a worker's: a pass of any kind is turned away before anything is asked.
+// The owner's summary and tool switch are the commands that are not a worker's: a pass of any kind is turned away before anything is asked.
 if (verb === 'health' && token !== undefined) fail('This summary is for the owner. A worker\'s pass cannot see how the collective is doing.')
-if (verb !== 'health' && (!url || !token || !parent)) fail('this command only works inside a worker started by the DSH crew add-on')
+if (verb === 'switch-tool' && token !== undefined) fail('Switching tools is for the owner. A worker\'s pass cannot move agents to another tool.')
+if (!['health', 'switch-tool'].includes(verb) && (!url || !token || !parent)) fail('this command only works inside a worker started by the DSH crew add-on')
 const unreachable = () => fail('The collective could not be reached. It may be stopped or still starting.')
 const refusals = { 400: 'That request was not accepted.', 403: 'That is not allowed.' }
 /** An error worth showing as it is: one short line of words, not raw data or a stack trace. */
@@ -74,6 +79,31 @@ if (verb === 'health') {
     `Cost: ${money(costUsd)} in ${span}.`,
     sorted ? `Paperwork: ${notes} of ${sorted} sorted tasks in ${span} only changed notes or tests.` : `Paperwork: no sorted tasks in ${span}.`,
   ].join('\n'))
+} else if (verb === 'switch-tool') {
+  const usage = () => fail('usage: collective switch-tool [--from CLI] [--agents a,b] --to CLI [--model M] [--company ID] [--dry-run] [--json] (give --from, --agents or both)')
+  const options = {}
+  for (let i = 0; i < rest.length; i++) {
+    if (['--dry-run', '--json'].includes(rest[i])) { options[rest[i].slice(2)] = true; continue }
+    const value = rest[i + 1]?.trim()
+    if (!['--from', '--agents', '--to', '--model', '--company'].includes(rest[i]) || !value || value.startsWith('--')) usage()
+    options[rest[i++].slice(2)] = value
+  }
+  const names = options.agents?.split(',').map(name => name.trim()).filter(Boolean)
+  if (!options.to || !(options.from || names) || names?.length === 0) usage()
+  const { CREW_COOKIE: cookie, CREW_OWNER_TOKEN: ownerToken, CREW_COMPANY } = process.env, company = options.company ?? CREW_COMPANY, dryRun = options['dry-run']
+  const result = await answered(await fetch(`${url || 'http://127.0.0.1:3080'}/crew/api/agents/switch-tool${company ? `?c=${encodeURIComponent(company)}` : ''}`, {
+    method: 'POST', headers: { 'x-crew-request': '1', 'content-type': 'application/json', ...(cookie ? { cookie } : {}), ...(ownerToken ? { 'x-crew-owner-token': ownerToken } : {}) },
+    body: JSON.stringify({ fromCli: options.from, names, cli: options.to, model: options.model, dryRun }), // what was not given is left out
+  }).catch(unreachable))
+  const { switched, pending, skipped } = result
+  if (![switched, pending, skipped].every(Array.isArray)) fail('The answer could not be read, so it is not known whether anything was switched.')
+  if (options.json) { console.log(JSON.stringify(result)); process.exit(0) } // for a script: the collective's own answer, whole, on one line
+  const lines = []
+  if (switched.length) lines.push(`${dryRun ? 'Dry run: would switch now' : 'Switched now'}: ${switched.join(', ')}.`)
+  if (pending.length) lines.push(`${dryRun ? 'Dry run: would switch after current run' : 'Switch after current run'}: ${pending.join(', ')}.`)
+  if (!lines.length) lines.push(`${dryRun ? 'Dry run: no' : 'No'} agents ${skipped.length ? 'to switch' : 'matched'}.`)
+  if (skipped.length) lines.push(`Skipped: ${skipped.map(({ agent, reason }) => `${agent} (${reason})`).join(', ')}.`)
+  console.log(lines.join('\n'))
 } else if (verb === 'wait') await wait(rest[0] || fail('which worker?'))
 else if (verb === 'stop') console.log(JSON.stringify(await call(`workers/${rest[0] || fail('which worker?')}/stop`, 'POST')))
 else if (verb === 'run' || verb === 'sh') {

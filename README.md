@@ -20,8 +20,8 @@ Agents can run on **any model your DSH knows** (local models included), or on th
 - **Large collectives stay quick.** Looking at the page does not rebuild every task when nothing has changed.
 - **DSH 0.3.** It works on DSH 0.3 as well as 0.2.
 - **Switch after this run.** From the Agents page (**Org** in the full view) you can move an agent to another model. A busy agent finishes its current run first, and you can cancel the switch while it waits.
-- **Health drawer.** Press **Health** at the top to see stalled workers, whether most of the day's sorted work was only notes or tests, who is on each tool right now, and how many tasks have their own copy. You can also back up the board there and check a backup.
-- **Usage-limit notice.** When a tool has hit its usage limit, the page names it, so you can move agents to another tool.
+- **Health drawer.** Press **Health** at the top to see stalled workers, failed runs and why, spend, paperwork and who is on each tool, over the last hour, day or week. Copy a summary, download a report, or back up the board there. See [Check its health](#6-check-its-health).
+- **Usage-limit notice.** When a tool has hit its usage limit, the page names it, with a button that opens the Agents page showing only the agents on that tool, so you can move them to another in one go.
 - **Copies and disk.** See how much disk the task copies use, and clear idle build folders. A task that is still running, or was built in the last 10 minutes, is left alone.
 
 ## What it looks like
@@ -254,6 +254,51 @@ The **Collective** screen (called **Team** in the simple view) draws the collect
 A team of more than 24 agents opens folded down to the top agent and its leads. Each lead carries a count of the agents under it, and says how many of them are working or stuck; press the count to open that branch, or use **Open all** and **Fold all**. Zoom with the mouse wheel or the **+** and **−** buttons, drag the map to move it, and press **Fit** to see it all again. An agent that is stuck is drawn with a broken red outline.
 
 Every list where you pick an agent for a task follows the chain of command: the top agent first, then each lead followed by its own agents. Removing an agent asks first.
+
+### 6. Check its health
+
+Press **Health** at the top of the page. Only you can see it; an agent is refused.
+
+- **1h / 24h / 7d** chooses how far back the figures look. Your choice is remembered in this browser for each collective, and so is the filter you last used on the Tasks screen.
+- **Stalled workers** lists every run that has been at work for 90 minutes or more, or silent for 30 minutes or more. Press one to open its task. It is only a warning: nothing is stopped.
+- **Paperwork** compares finished, stuck, cancelled and handed-in tasks that only changed notes or tests with those that changed the product. Only tasks with a saved list of changed files are sorted. The drawer warns you when at least five tasks were sorted and more than 60% were paperwork.
+- **Failed runs and cost** shows what failed and why (a usage limit, a sign-in, a full disk and so on), how many runs succeeded on each tool, and what was spent.
+- **Copy summary** copies the figures as a few plain sentences. **Download health report** saves them as a JSON file.
+
+The **Health** button carries a warning dot when a worker looks stalled, or when most of the last day's sorted work was paperwork.
+
+The same summary in a terminal of your own, not an agent's:
+
+    ~/the-collective/bin/collective health [--hours N] [--json]
+
+`--hours` takes 1 to 168 (24 if left out). `--json` prints the whole answer on one line, for a script. It asks `http://127.0.0.1:3080`; set `CREW_URL` for another address. Set `CREW_COOKIE` to the cookie that signs you in, or, where DSH has no sign-in, to `crew_owner_token=` and the secret described under [Safety rails](#safety-rails).
+
+**Move many agents at once.** When a tool hits its limit, press **Show … agents** in the notice, then use the switch control on the Agents page to move them to another tool or model. In a terminal:
+
+    ~/the-collective/bin/collective switch-tool [--from <cli>] [--agents a,b] --to <cli> [--model <m>] [--dry-run] [--json]
+
+Say which agents with `--from`, `--agents` or both. `--dry-run` only says who would move. Idle agents switch at once; a busy one switches when its run ends. Scripts can use `POST /crew/api/agents/switch-tool`, for the owner only, with `fromCli` and/or `names`, then `cli` and optionally `model`, `extraArgs` and `dryRun`. It answers with `switched`, `pending` and `skipped`.
+
+#### Health figures for scripts
+
+`GET /crew/api/health?c=<collective>&hours=<1 to 168>` needs your sign-in and the header `x-crew-request: 1`. Without `c` it answers for Main. A number of hours outside the range is moved to the nearest end; anything else means 24.
+
+| Field | What it holds |
+| --- | --- |
+| `tasksByStatus` | Number of tasks in each status: `todo`, `in_progress`, `in_review`, `blocked`, `done`, `cancelled`. |
+| `running`, `maxRunning` | Runs going now, and the most allowed at once. |
+| `queued`, `blocked` | Tasks waiting for a place, and tasks that are stuck. |
+| `toolLimits` | For each tool that hit a usage limit in the last two hours: `count`, `at` (the latest) and `message`. |
+| `stateFiles` | Size in bytes of `board.json` and `workers.json`. |
+| `uptimeSeconds` | How long DSH has been running. |
+| `recent24h` | Runs that ended in the window: `windowMs`, `runs`, `done`, `failed`, `stopped`, `costUsd`, `byReason` (failures counted by reason) and `byTool` (the same figures for each tool, without `windowMs`). |
+| `stalled` | Each stalled run: `member`, `taskId` (left out when it has no task), `runMinutes` and `quietMinutes`. |
+| `workHealth` | `stalled` again, and `workRatio24h`: tasks last changed in the window, as `total`, `done`, `cancelled`, `blocked`, `inReview`, `docOrTestOnly` and `productCode`. |
+| `teamBalance` | `byTool`, the agents on each tool as `total`, `active`, `idle`, `paused` and `pendingSwitch`; and `pendingSwitches` in all. |
+| `activeCopies` | Tasks that have a copy of their project on record. |
+| `backups` | `count`, and `newestAt` (`null` when there are none). |
+
+`recent24h` and `workRatio24h` keep their names whatever `hours` you ask for; the other fields do not depend on it. The reasons in `byReason` are `disk`, `sign-in`, `limit`, `session`, `not-found`, `model`, `connection`, `unknown` and `other`. `GET /crew/api/health/export` sends the same fields as a file, plus `exportedAt` and `company`.
 
 ## Using it from a normal DSH session
 
@@ -634,7 +679,7 @@ For Claude agents the add-on allows the `crew` command by default. Without more,
 - One run per task at a time, and at most 12 runs at once in a collective. Change that number under **Settings → This collective → Most agents working at once**; it applies straight away, and there is no upper limit, so the number is yours to choose. A task that finds every place taken waits its turn and starts by itself when a run ends.
 - Agents that keep waking each other stop after 12 runs without a word from you; the task goes to blocked. A boss gets two more runs for every subtask it handed out, so honest work with many parts is not cut short.
 - A budget pauses the agent, and the task says why. Helper runs an agent starts with `crew run` or `crew sh` count against that agent's budget and obey its pause.
-- A helper run has the rights of the agent that started it and no more: it can give orders only to that agent's direct reports, and it cannot take the name of the owner, the board, a session or another agent.
+- A helper run has the rights of the agent that started it and no more: it can give orders only to that agent's direct reports, and it cannot take the name of the owner, the board, a session or another agent. It works in that agent's folder or one inside it, on the agent's own tool and model or a step it is allowed on the ladder, and flags that would widen its access are dropped. Only an agent with **full access** can start a shell command helper.
 - A run is stopped after 360 minutes, or after an hour without a sign of life from it or from a helper it started, and its task is marked stuck. Change both numbers under **Settings → This collective** (0 switches the silence check off, for long builds that print nothing).
 - An agent that goes round in circles is stopped too: when the same commands come round again 40 times over with the same answers (one command over and over, or several taking turns), its run ends, its task is marked stuck and says why, and the next try starts with a fresh conversation. Anything new ends the count: a command it has not just run, or a different answer to the same command, such as a build that has moved on. Many different edits to one file, with a test after each, are not a circle. The number is under **Settings → This collective** as well; 0 means the page only warns.
 - A tool of your own cannot take the name of a built-in one.
@@ -643,15 +688,25 @@ For Claude agents the add-on allows the `crew` command by default. Without more,
 - Only one DSH at a time can run The Collective on the same data; a second one says so and does not load it.
 - An agent cannot be removed while it has open tasks or agents under it.
 - A very long conversation on a task is cut to its newest part before it is shown to an agent, with a line saying the start was left out.
+- A task keeps at most 300 entries on its thread: the first 10 and the newest 290. Agents are told how many are no longer kept.
+- A run's result, and what is collected of a command's output, is held to 8 MB, with a note saying how much was cut.
+- **Back up board now** in the Health drawer keeps the newest five backups and removes older ones. A backup leaves out the threads and logs of its tasks.
+- Tidying finished copies never touches one that git has locked (`.git/index.lock`): it says so in the log, goes on to the next, and looks again at a later tidy.
 - Each run gets its own pass for the `crew` command. It lets the run speak only as itself and stops working when the run ends.
 - With that pass an agent can comment on or change only its own task, a task it handed out, and the tasks of the agents directly under it. It can stop only itself and the helpers it started.
 - A task whose agent was cut off by a DSH restart says so. A task whose run you stopped is marked stuck, and its boss is told. Comment on either to let the agent carry on.
 - After you stop a task, only your own word sets it going again: a comment, an answer to its question, or giving it to someone. Another agent commenting on it or giving it to someone does not. Once you do, it goes back to work and carries on as normal work, so whoever handed it out hears how it went.
 - Stopping never sets another agent going. If the agent had already finished its task when you stopped its run, its boss is still told, but is not woken by it.
 - The Collective page's data sits behind the same sign-in as the rest of DSH.
-- That sign-in is also what keeps an agent from acting as you. If DSH is run with its sign-in turned off, The Collective answers only this computer, but any program on this computer, an agent's shell included, can then press the owner's buttons: delete a collective, change a budget, accept work. Keep DSH's sign-in on.
+- That sign-in is also what keeps an agent from acting as you, so keep it on. If DSH gives The Collective no sign-in to check, it answers only this computer, and only to someone who has the **owner secret**. The secret is made afresh each time DSH starts and is kept in `~/.dsh/state/crew/owner-token`, a file only your user account can read. Send it as the `x-crew-owner-token` header or the `crew_owner_token` cookie. It is not a wall against your own agents: they run as you, so one with a shell could read that file and press the owner's buttons.
 
 Agents run as you, on your machine, with whatever permissions their tool gives them. Treat them as you would any agent with a shell.
+
+## Behind a reverse proxy
+
+The Collective also works when DSH is served under a sub-path, such as `https://example.com/dsh/`: the page takes the path from the address DSH gives it, so there is nothing to set here. Keep DSH's sign-in on.
+
+If the connection drops, the page shows **Reconnecting…** and tries again by itself, after 1, 2, 4 and 8 seconds and then every 15. When it is back it loads everything afresh.
 
 ## If something does not work
 
@@ -689,7 +744,7 @@ Checked with `agy` 1.5.28, signed in, on a real task: the agent wrote a file in 
 
 ## Where things are kept
 
-`~/.dsh/state/crew/`: `team.json` (agents), `board.json` (tasks, goals, routines, questions), `workers.json` (runs), and one activity log per run in `logs/`. Other collectives are in `companies/<name>/` with the same files. The voice model, if you installed it, is in `~/the-collective/voice/`. Your view settings are kept in the browser.
+`~/.dsh/state/crew/`: `team.json` (agents), `board.json` (tasks, goals, routines, questions), `workers.json` (runs), one activity log per run in `logs/`, and board backups in `backups/`. Other collectives are in `companies/<name>/` with the same files. The voice model, if you installed it, is in `~/the-collective/voice/`. Your view settings are kept in the browser.
 
 ## Codex: not yet proven
 

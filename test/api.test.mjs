@@ -2365,12 +2365,12 @@ for (const name of ['Boss', 'W1', 'W2']) {
     await fails(['health', '--hours', '3'], {}, 'The request failed (500).', 1)
     await fails(['health', '--hours', '4'], {}, 'That is not allowed.', 1)
     for (const [hours, sentence] of [['2', ownerOnly], ['3', 'The request failed (500).'], ['4', 'That is not allowed.']]) { await fails(['health', '--json', '--hours', hours], {}, sentence, 1); await fails(['health', '--hours', hours, '--json'], {}, sentence, 1) } // --json never turns a refusal into data on stdout
-    // every other command is still a worker's, and help has one more line
+    // every other command is still a worker's, and help ends with the owner's two
     for (const args of [['tasks'], ['goals'], ['comment', 'x'], ['wait', 'w1'], ['rule', 'status'], ['nonsense']]) await fails(args, {}, 'this command only works inside a worker started by the DSH crew add-on')
     await fails(['tasks'], { CREW_TICKET: 'pass', CREW_WORKER_ID: undefined }, 'this command only works inside a worker started by the DSH crew add-on')
     const help = await command(['--help']), helpLines = help.stdout.trimEnd().split('\n')
-    assert.equal(help.code, 0); assert.equal(helpLines.at(-1), 'collective health [--hours N] [--json]'); assert.equal(helpLines.filter(line => line.includes('health')).length, 1)
-    assert.deepEqual(helpLines.slice(0, -1).map(line => line.split(' ').slice(0, 2).join(' ')), ['collective run', 'collective sh', 'collective wait', 'collective stop', 'collective comment', 'collective status', 'collective outcome', 'collective task', 'collective task', 'collective tasks', 'collective search', 'collective merge', 'collective ask', 'collective goals', 'collective rule', 'collective rule'])
+    assert.equal(help.code, 0); assert.deepEqual(helpLines.slice(-2), ['collective health [--hours N] [--json]', 'collective switch-tool [--from CLI] [--agents a,b] --to CLI [--model M] [--company ID] [--dry-run] [--json]']); assert.equal(helpLines.filter(line => line.includes('health')).length, 1)
+    assert.deepEqual(helpLines.slice(0, -2).map(line => line.split(' ').slice(0, 2).join(' ')), ['collective run', 'collective sh', 'collective wait', 'collective stop', 'collective comment', 'collective status', 'collective outcome', 'collective task', 'collective task', 'collective tasks', 'collective search', 'collective merge', 'collective ask', 'collective goals', 'collective rule', 'collective rule'])
     // from end to end: the collective itself answers the owner, and the six lines are its own figures for that window
     const realUrl = `http://127.0.0.1:${real.address().port}`
     for (let tries = 0; ; tries++) {
@@ -2404,6 +2404,100 @@ for (const name of ['Boss', 'W1', 'W2']) {
   await fails(['health', '--json'], {}, 'The collective could not be reached. It may be stopped or still starting.')
   rmSync(scratch, { recursive: true, force: true })
   ok('Wave 14: collective health prints six lines for the hour, the day and the week, or with --json the whole answer on one line, turns a worker\'s pass away without asking, and says in one sentence why it could not')
+}
+
+{ // ---- Wave 21: the owner's command moves the agents on a tool, or those named, to another tool or model
+  const bin = fileURLToPath(new URL('../bin/collective', import.meta.url)), scratch = mkdtempSync(join(tmpdir(), 'switch-command-'))
+  const usage = 'usage: collective switch-tool [--from CLI] [--agents a,b] --to CLI [--model M] [--company ID] [--dry-run] [--json] (give --from, --agents or both)'
+  const seen = []
+  let answer = {}
+  const stub = createServer(async (req, res) => {
+    let text = ''
+    for await (const chunk of req) text += chunk
+    seen.push({ method: req.method, url: req.url, headers: req.headers, body: JSON.parse(text) })
+    res.writeHead(answer.status ?? 200); res.end(answer.body ?? JSON.stringify(answer))
+  })
+  const real = createServer((req, res) => handler(req, res)) // the collective itself
+  await Promise.all([stub, real].map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))))
+  const stubUrl = `http://127.0.0.1:${stub.address().port}`, realUrl = `http://127.0.0.1:${real.address().port}`
+  // The owner's terminal: no pass, no worker and no task, whoever runs this check.
+  const command = (args, env = {}) => new Promise(resolve => execFile(process.execPath, [bin, 'switch-tool', ...args], { cwd: scratch, timeout: 15_000,
+    env: { ...process.env, NO_COLOR: undefined, FORCE_COLOR: undefined, CREW_URL: stubUrl, CREW_TICKET: undefined, CREW_WORKER_ID: undefined, CREW_TASK_ID: undefined, CREW_COOKIE: undefined, CREW_OWNER_TOKEN: undefined, CREW_COMPANY: undefined, ...env } },
+    (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr })))
+  const fails = async (args, env, sentence) => assert.deepEqual(await command(args, env), { code: 2, stdout: '', stderr: `collective: ${sentence}\n` }, JSON.stringify(args))
+  const says = async (args, env, ...lines) => assert.deepEqual(await command(args, env), { code: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }, JSON.stringify(args))
+  const basic = ['--from', 'one', '--to', 'two']
+  const go = join(dir, 'cli-switch-go'), ticket = join(dir, 'cli-switch-Busy.ticket')
+  try {
+    // a worker's pass, even an empty one, is turned away before anything is asked
+    const refusal = 'Switching tools is for the owner. A worker\'s pass cannot move agents to another tool.'
+    await Promise.all([{ CREW_TICKET: 'pass' }, { CREW_TICKET: 'pass', CREW_WORKER_ID: 'w1', CREW_OWNER_TOKEN: 'secret' }, { CREW_TICKET: '' }].flatMap(env =>
+      [basic, [...basic, '--dry-run'], [...basic, '--json'], [...basic, '--dry-run', '--json'], ['--nonsense']].map(args => fails(args, env, refusal))))
+    // what is missing, empty or unknown is a usage failure that asks nothing
+    await Promise.all([[], ['--to', 'two'], ['--from', 'one'], ['--agents', 'A'], ['--from', 'one', '--to'], ['--from', '--to', 'two'], [...basic, '--model'], [...basic, '--model', '--json'], [...basic, '--company'], [...basic, '--agents'],
+      ['--agents', ' , ', '--to', 'two'], [...basic, '--agents', ','], ['--from', '', '--to', 'two'], ['--from', 'one', '--to', ' '], [...basic, '--dryrun'], [...basic, '--json=true'], [...basic, 'extra'], ['one', 'two']].map(args => fails(args, {}, usage)))
+    assert.equal(seen.length, 0, 'none of these reached the collective')
+    ok('Wave 21: collective switch-tool turns a worker\'s pass away, and refuses missing, empty and unknown options, before anything is asked')
+
+    // the request: only what was given, and the owner's own headers
+    answer = { switched: ['A'], pending: ['B', 'C'], skipped: [{ agent: 'D', reason: 'No agent called D' }] }
+    await says(basic, {}, 'Switched now: A.', 'Switch after current run: B, C.', 'Skipped: D (No agent called D).')
+    const plain = seen.at(-1)
+    assert.deepEqual([plain.method, plain.url, plain.body], ['POST', '/crew/api/agents/switch-tool', { fromCli: 'one', cli: 'two' }])
+    assert.equal(plain.headers['x-crew-request'], '1'); assert.equal(plain.headers['content-type'], 'application/json')
+    for (const header of ['cookie', 'x-crew-owner-token', 'x-crew-ticket']) assert.equal(header in plain.headers, false, header)
+    await says(['--json', '--agents', ' A, B ,,', '--to', 'two', '--model', 'new', '--company', 'a&b c', '--dry-run'], { CREW_COOKIE: 'dsh=abc', CREW_OWNER_TOKEN: 'secret', CREW_COMPANY: 'other' }, JSON.stringify(answer))
+    const full = seen.at(-1)
+    assert.deepEqual([full.url, full.body], ['/crew/api/agents/switch-tool?c=a%26b%20c', { names: ['A', 'B'], cli: 'two', model: 'new', dryRun: true }])
+    assert.deepEqual([full.headers.cookie, full.headers['x-crew-owner-token']], ['dsh=abc', 'secret'])
+    await command(basic, { CREW_COMPANY: 'other' }); assert.equal(seen.at(-1).url, '/crew/api/agents/switch-tool?c=other')
+    // nobody to move
+    answer = { switched: [], pending: [], skipped: [] }
+    await says(basic, {}, 'No agents matched.'); await says([...basic, '--dry-run'], {}, 'Dry run: no agents matched.')
+    answer.skipped.push({ agent: 'D', reason: 'Already on two' })
+    await says(basic, {}, 'No agents to switch.', 'Skipped: D (Already on two).')
+    // a refusal is one short sentence, never raw data, and never on stdout
+    for (const [given, sentence] of [[{ status: 403, body: '{"error":"Not allowed"}' }, 'Not allowed'], [{ status: 403, body: '{"detail":{"raw":1}}' }, 'That is not allowed.'], [{ status: 500, body: 'Error: {boom}\n    at run (file.js:1:2)' }, 'The request failed (500).'],
+      [{ status: 200, body: '<html>sign in</html>' }, 'The answer could not be read, so it is not known whether anything was switched.']]) {
+      answer = given
+      await Promise.all([basic, [...basic, '--json'], [...basic, '--dry-run', '--json']].map(args => fails(args, {}, sentence)))
+    }
+    ok('Wave 21: collective switch-tool sends only what was given with the owner\'s headers, says who moved, waits or was skipped, and keeps errors off stdout')
+
+    // from end to end, in a collective of its own
+    const c = (await good('POST', 'companies', { as: 'page', body: { name: 'Switch command check' } })).id
+    for (const id of ['clione', 'clitwo']) await good('POST', `runners?c=${c}`, { as: 'page', body: { id, bin: 'sh',
+      argv: ['-c', `echo "$CREW_TICKET" > "${dir}/cli-switch-$CREW_AGENT.ticket"; while [ ! -e "${go}" ]; do sleep 0.05; done; echo report`, '{prompt}'] } })
+    await good('PUT', `team?c=${c}`, { as: 'page', body: { team: [{ name: 'Busy', cli: 'clione', model: 'old' }, { name: 'Idle', cli: 'clione', model: 'old' }, { name: 'Other', cli: 'clitwo', model: 'old' }, { name: 'There', cli: 'clitwo', model: 'new' }] } })
+    const team = async () => (await good('GET', `state?c=${c}`, { as: 'page' })).team, saved = () => readFileSync(join(dir, 'companies', c, 'team.json'), 'utf8')
+    const settings = async name => { const { cli, model, pendingSwitch } = (await team()).find(entry => entry.name === name); return [cli, model, pendingSwitch] }
+    await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'long work', assignee: 'Busy', cwd: dir } })
+    await until(() => existsSync(ticket) && readFileSync(ticket, 'utf8').trim(), 'the busy agent to start')
+    const owner = { CREW_URL: realUrl, CREW_OWNER_TOKEN: pageToken }, before = await team(), file = saved(), to = { cli: 'clitwo', model: 'new' }
+    const move = ['--from', 'clione', '--to', 'clitwo', '--model', 'new', '--company', c]
+
+    const bare = await command(move, { CREW_URL: realUrl })
+    assert.equal(bare.code, 2); assert.equal(bare.stdout, ''); assert.match(bare.stderr, /^collective: [^\n{}]*owner token[^\n{}]*\n$/)
+    await fails([...move, '--json'], { ...owner, CREW_OWNER_TOKEN: 'wrong' }, bare.stderr.slice('collective: '.length, -1))
+    await fails(['--from', 'clione', '--to', 'no-such-tool', '--company', c], owner, 'No tool called no-such-tool')
+    await fails([...basic, '--company', 'gone'], owner, 'That collective no longer exists. Pick another one.')
+    await says([...move, '--agents', 'There,Nobody', '--dry-run'], owner, 'Dry run: would switch now: Idle.', 'Dry run: would switch after current run: Busy.', 'Skipped: There (Already on clitwo new), Nobody (No agent called Nobody).')
+    await says([...move, '--dry-run', '--json'], owner, JSON.stringify({ switched: ['Idle'], pending: ['Busy'], skipped: [], dryRun: true }))
+    assert.deepEqual(await team(), before, 'refusals and dry runs change nothing'); assert.equal(saved(), file, 'and save nothing')
+    ok('Wave 21: collective switch-tool is refused by the collective without the owner token, and a dry run says who would move and touches nothing')
+
+    await says(move, owner, 'Switched now: Idle.', 'Switch after current run: Busy.')
+    assert.deepEqual(await settings('Idle'), ['clitwo', 'new', undefined]); assert.deepEqual(await settings('Busy'), ['clione', 'old', to])
+    assert.deepEqual(await settings('Other'), ['clitwo', 'old', undefined], 'an agent not chosen stays as it was')
+    await says(['--agents', 'other,There', '--to', 'clitwo', '--model', 'new', '--json'], { CREW_URL: realUrl, CREW_COOKIE: `crew_owner_token=${pageToken}`, CREW_COMPANY: c }, JSON.stringify({ switched: ['Other'], pending: [], skipped: [{ agent: 'There', reason: 'Already on clitwo new' }] }))
+    assert.deepEqual(await settings('Other'), ['clitwo', 'new', undefined])
+    writeFileSync(go, '')
+    await until(async () => !(await settings('Busy'))[2], 'the switch to follow the run')
+    assert.deepEqual(await settings('Busy'), ['clitwo', 'new', undefined])
+    ok('Wave 21: collective switch-tool moves idle agents at once and a busy one after its run, by tool or by name, in the collective named')
+  } finally { writeFileSync(go, ''); for (const server of [stub, real]) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) } }
+  await fails([...basic, '--json'], {}, 'The collective could not be reached. It may be stopped or still starting.') // nothing listens there any more
+  rmSync(scratch, { recursive: true, force: true })
 }
 
 // The session tools judge their own process: these three names are set as given for one check, and put back after it.
