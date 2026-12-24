@@ -2819,6 +2819,27 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
     await page.tryAgain('T-3')
     check(`T-4 requests from ${baseURI} go to ${prefix}/crew/api/`, voice.call.url === `${prefix}/crew/api/voice` && listen.call.url === `${prefix}/crew/api/speak?c=main` && calls.length > 0 && calls.every(url => url.startsWith(`${prefix}/crew/api/tasks/T-3`) && url.endsWith('c=main')), JSON.stringify([voice.call.url, listen.call.url, calls]))
   }
+  // T-137 behind a reverse proxy the base address can be the Collective page's own, with or without a closing slash: the
+  // proxy's prefix is kept and crew/ is never said twice
+  for (const [path, prefix] of [['/', ''], ['/crew', ''], ['/crew/', ''], ['/ui/', '/ui'], ['/ui/crew', '/ui'], ['/ui/crew/', '/ui'], ['/dsh/', '/dsh'], ['/dsh/crew', '/dsh'], ['/dsh/crew/', '/dsh'], ['/a/b/', '/a/b'], ['/a/b/crew/', '/a/b'], ['/dsh/crew/?tab=tasks#T-3', '/dsh'], ['//dsh//crew/', '/dsh']]) {
+    globalThis.document = { hidden: false, baseURI: `https://box:8443${path}` }
+    const voice = await voiceNote(emptyFailure), listen = await listenNote(emptyFailure), calls = []
+    globalThis.fetch = async url => { calls.push(url); return { ok: true, json: async () => ({ words: '' }) } }
+    await page.tryAgain('T-3')
+    const urls = [voice.call.url, listen.call.url, ...calls]
+    check(`T-137 requests from ${path} go to ${prefix}/crew/api/`, voice.call.url === `${prefix}/crew/api/voice` && listen.call.url === `${prefix}/crew/api/speak?c=main` && calls.length > 0 && calls.every(url => url.startsWith(`${prefix}/crew/api/tasks/T-3/comments?`) && url.endsWith('c=main')) && urls.every(url => !url.includes('/crew/crew/') && !url.includes('//')), JSON.stringify(urls))
+  }
+  // T-137 with no base address the page's own address is used: whole (href), or only its path
+  const locationBefore = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  for (const [location, prefix] of [[{ href: 'https://box/dsh/crew/?tab=tasks', pathname: '/wrong/' }, '/dsh'], [{ pathname: '/dsh/crew/' }, '/dsh'], [{ pathname: '/ui/crew' }, '/ui'], [{ pathname: '/crew' }, ''], [{}, ''], [undefined, '']]) {
+    globalThis.document = { hidden: false }
+    Object.defineProperty(globalThis, 'location', { value: location, configurable: true, writable: true })
+    const calls = []
+    globalThis.fetch = async url => { calls.push(url); return { ok: true, json: async () => ({ words: '' }) } }
+    await page.tryAgain('T-3')
+    check(`T-137 with no base address, a page at ${JSON.stringify(location)} asks ${prefix}/crew/api/`, calls.length > 0 && calls.every(url => url === `${prefix}/crew/api/tasks/T-3/comments?c=main`), JSON.stringify(calls))
+  }
+  if (locationBefore) Object.defineProperty(globalThis, 'location', locationBefore); else delete globalThis.location
   globalThis.document = documentBefore
 }
 

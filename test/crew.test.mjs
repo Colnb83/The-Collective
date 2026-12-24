@@ -1100,3 +1100,23 @@ const root = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, ''), i
   } finally { for (const pid of [left, bystander.pid]) { try { process.kill(pid, 'SIGKILL') } catch { /* already gone */ } } rmSync(dir, { recursive: true, force: true }) }
   console.log('ok   Wave 9: a restart stops the group a run left behind after its own program ended, and never a reused number')
 }
+
+{ // ---- a request that is wrong in itself is refused for that, however busy the collective is: "wait for a place" is for sound requests only
+  const dir = mkdtempSync(join(tmpdir(), 'crew-order-'))
+  const busy = new Crew({ stateDir: dir, maxRunning: 0 }) // no place free at all
+  try {
+    busy.team = [{ name: 'Boss', cli: 'claude' }]
+    const page = { kind: 'session', id: 's1' }, run = { kind: 'worker', id: 'w-none' }
+    assert.equal(busy.full(), true)
+    for (const name of ['you', 'Board', 'owner', 'session:1', 'routine:nightly']) assert.throws(() => busy.start({ command: 'true', name }, page), /not a name a run can have/, name)
+    assert.throws(() => busy.start({ command: 'true', name: 'Boss' }, run), /a helper cannot take its name/)
+    assert.throws(() => busy.start({ command: 'true', name: 'Boss #2' }, run), /looks like a run of Boss/)
+    assert.throws(() => busy.start({ as: 'Nobody', prompt: 'x' }, page), /Nobody called Nobody is on the team/)
+    assert.throws(() => busy.start({ as: 'Boss', prompt: 'x', step: { cli: 'grok' } }, page), /not on the ladder/)
+    assert.throws(() => busy.start({ prompt: 'x' }, page), /Say which CLI to use/)
+    assert.throws(() => busy.start({ cli: 'claude' }, page), /A worker needs a prompt/)
+    assert.throws(() => busy.start({ command: 'true', name: 'fits' }, page), /^Error: 0 workers are already running; wait for one or stop one$/)
+    assert.equal(busy.list().length, 0, 'nothing was started')
+    console.log('ok   Wave 18: a full collective still refuses a wrong name, agent, step or prompt for what is wrong with it')
+  } finally { busy.close(); rmSync(dir, { recursive: true, force: true }) }
+}

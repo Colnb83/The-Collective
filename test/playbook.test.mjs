@@ -1,7 +1,7 @@
 // The rule loop, without DSH, a model, or a CLI. Run with: node test/playbook.test.mjs
 import './tidy.mjs'
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PLAYBOOK_CHARS, adopt, playbookBlock, playbookView, propose, reject } from '../lib/playbook/index.js'
@@ -94,6 +94,47 @@ check('rules belong to one agent only', () => {
 
 check('a run that is not on the team cannot have rules', () => {
   assert.throws(() => propose(stateDir, '', { summary: 'x', edits: [edit('add', 'a', 'b')] }), /not on the team/)
+})
+
+// The Queen's shipped playbook: what running a live hive taught, in plain words that fit any hive.
+const shipped = readFileSync(new URL('../lib/queen-playbook.md', import.meta.url), 'utf8')
+const section = title => shipped.split(`## ${title}\n`)[1]?.split('\n## ')[0] ?? ''
+const bullets = text => text.split(/\n(?=- )/).filter(one => one.startsWith('- ')).map(one => one.replace(/\s+/g, ' '))
+const lesson = (title, pattern) => bullets(section(title)).find(one => pattern.test(one)) ?? ''
+
+check('the Queen\'s playbook watches for paperwork and ceremony drift', () => {
+  const rule = lesson('Keeping it running', /workRatio24h/)
+  assert.match(rule, /health view/); assert.match(rule, /only changed notes or tests/); assert.match(rule, /paperwork and ceremony/)
+  assert.match(lesson('Keeping it running', /tiny cards/), /only add tests or notes/)
+})
+
+check('the Queen\'s playbook offers keeping the scarcest allowance out of lead seats, as the owner\'s choice', () => {
+  const rule = lesson('Building a collective', /optional policy/)
+  assert.match(rule, /scarcest, dearest allowance out of managing and lead seats/); assert.match(rule, /owner's choice/)
+})
+
+check('the Queen\'s playbook does not trust a timing taken under load', () => {
+  const rule = lesson('Keeping it running', /timing/)
+  assert.match(rule, /quiet machine/); assert.match(rule, /write the load down/); assert.match(rule, /heavy load/)
+})
+
+check('the Queen\'s playbook says this computer alone is not the owner when the host has no sign-in', () => {
+  const rule = lesson('Keeping it running', /owner secret/)
+  assert.match(rule, /host has no sign-in/); assert.match(rule, /not by that alone the owner/); assert.match(rule, /fresh at each start/)
+  assert.match(rule, /never hand the secret to a worker/)
+})
+
+check('the Queen\'s playbook keeps task threads and worker results bounded', () => {
+  const rule = lesson('Keeping it running', /bounded/)
+  assert.match(rule, /task's thread and a worker's result are both capped/); assert.match(rule, /never raise a cap/)
+})
+
+check('the Queen\'s playbook stays short and names no model, tool or vendor', () => {
+  assert.match(shipped, /no model or tool named/)
+  assert.doesNotMatch(shipped, /\b(claude|anthropic|fable|opus|sonnet|haiku|mythos|openai|gpt|codex|chatgpt|gemini|google|grok|xai|llama|ollama|mistral|qwen|deepseek|kimi|copilot|cursor|aider|opencode|github|docker|npm)\b/i)
+  assert.doesNotMatch(shipped, /\bWave \d|\bT-\d/, 'a lesson is a rule, not a history of where it came from')
+  for (const title of ['Building a collective', 'Keeping it running']) for (const one of bullets(section(title)).filter(one => /optional policy|workRatio24h|timing|owner secret|bounded/.test(one))) assert.ok(one.length <= 360, `kept short: ${one.slice(0, 40)}`)
+  assert.ok(shipped.length < 12_000, `the whole playbook stays small (${shipped.length})`)
 })
 
 console.log(`\n${passed} checks passed${process.exitCode ? ' - with failures above' : ''}`)

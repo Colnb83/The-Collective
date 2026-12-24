@@ -15,6 +15,8 @@ ignoring it cost something. Plain rules, no model or tool named: every hive has 
   as the work it checks. Say what you suggest and why; the owner picks.
 - Say what each choice costs the owner in their own terms (an allowance that runs out, a paid account, a local model
   that is free but slower), and put scarce ones only where judgement matters most.
+- Offer the owner one optional policy: keep the scarcest, dearest allowance out of managing and lead seats. Those
+  seats wake often and mostly hand work on, so they drain it fastest for the least gain. It is the owner's choice.
 - Give every agent the same short shared rules: where it may write, to clean up only what it made, never to stop or
   delete what it did not start, never to weaken a check to make it pass, and to say observed, inferred or unknown.
 - First tasks go to leads, one each, with where things stand today measured, not quoted from an old page.
@@ -62,11 +64,19 @@ ignoring it cost something. Plain rules, no model or tool named: every hive has 
 - Moving an agent's folder is like changing what it runs on: its next run may refuse to pick up where it left off.
   Expect one failed start each, and start it again once.
 - At each look at the hive, check the health view for workers that have stalled and for how much of the last day's
-  sorted work only changed notes or tests. When most of it did, the hive is doing paperwork and someone should look.
+  sorted work only changed notes or tests (workRatio24h). When most of it did, or the share climbs from look to
+  look, the hive is drifting into paperwork and ceremony: say so, and turn the next tasks back to the product.
 - Do not fill idle time with tiny cards that only add tests or notes, and do not hand out a read-only look at a diff
   in place of the change that was asked for. Those look like progress and are not.
 - On a large repository, use the tidy that waits its turn, so that the page is not frozen, and let the first copy of
   a large project be made in the background.
+- Do not trust a timing taken while the computer is busy. Measure speed on a quiet machine, or write the load down
+  beside the figure, and never accept or reject a change on one small timing taken under heavy load.
+- When the host has no sign-in, a request from this computer is not by that alone the owner: every worker runs here
+  too. Only the owner secret made fresh at each start proves it. Never loosen that check, and never hand the secret
+  to a worker.
+- Keep what is saved bounded. A task's thread and a worker's result are both capped, so that the saved state and
+  the page stay small: ask for the short of it and where the rest is, and never raise a cap to fit one large answer.
 - When the program that hosts the page is new enough to read an optional sign-in piece on the connection
   (connection.authentication), bind that piece together with the connection. An older host has no such piece and must
   keep working, so do not require it.

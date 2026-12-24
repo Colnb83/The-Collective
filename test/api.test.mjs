@@ -244,6 +244,40 @@ for (const name of ['Boss', 'W1', 'W2']) {
       await handler({ method: 'GET', url: '/crew/api/health', headers: { host: '127.0.0.1:3084', 'x-crew-request': '1' }, socket: { remoteAddress: '127.0.0.1' } }, res)
       assert.equal(status, 200, `expected 200 with injected connection.authentication, got ${status}: ${body}`)
       ok('DSH 0.3: connection.admit uses the optional connection.authentication inject sub-scope without Cordis errors')
+      // T-137 behind a reverse proxy the address can keep the proxy's prefix: the route is what follows /crew/api/
+      const via = async (url, method = 'GET') => {
+        let status, body = ''
+        await handler({ method, url, headers: { host: '127.0.0.1:3084', 'x-crew-request': '1' }, socket: { remoteAddress: '127.0.0.1' } }, { writeHead(s) { status = s }, end(chunk = '') { body += chunk } })
+        return { status, value: body ? JSON.parse(body) : undefined }
+      }
+      const plainHealth = await via('/crew/api/health'), plainState = await via('/crew/api/state')
+      for (const prefix of ['/dsh', '/ui', '/a/b']) {
+        const health = await via(`${prefix}/crew/api/health`), state = await via(`${prefix}/crew/api/state?c=main`)
+        assert.equal(health.status, 200, `${prefix}/crew/api/health: ${JSON.stringify(health)}`)
+        assert.deepEqual(Object.keys(health.value), Object.keys(plainHealth.value))
+        assert.equal(state.status, 200, `${prefix}/crew/api/state: ${JSON.stringify(state)}`)
+        assert.deepEqual(Object.keys(state.value), Object.keys(plainState.value))
+      }
+      for (const url of ['/notcrew/api/health', '/dsh/notcrew/api/health', '/dsh/other', '/dsh/crew/other', '/crew/other', '/crew/api', '/dsh/crew/api', '/crewx/api/health', '/crew/apix/health']) {
+        const missing = await via(url)
+        assert.equal(missing.status, 404, `${url} should be 404, got ${missing.status}`)
+        assert.deepEqual(missing.value, { error: 'Not found' })
+      }
+      assert.equal((await via('/dsh/crew/api/nothing-here')).status, (await via('/crew/api/nothing-here')).status)
+      ok('T-137: a reverse-proxy prefix before /crew/api/ is routed like /crew/api/, and other paths are still 404')
+      // Checking a backup reads its name from the address as it was sent: behind a prefix too, and a ".." is still refused, not folded away
+      const taken = await via('/dsh/crew/api/backups', 'POST')
+      assert.equal(taken.status, 200, JSON.stringify(taken)); assert.match(taken.value.filename, /^board-.*\.json$/)
+      const plainCheck = await via(`/crew/api/backups/${taken.value.filename}/verify`, 'POST')
+      assert.equal(plainCheck.status, 200, JSON.stringify(plainCheck)); assert.equal(plainCheck.value.ok, true)
+      for (const prefix of ['/dsh', '/ui', '/a/b']) assert.deepEqual(await via(`${prefix}/crew/api/backups/${taken.value.filename}/verify?c=main`, 'POST'), plainCheck, prefix)
+      for (const path of [`backups/../${taken.value.filename}/verify`, `backups/${taken.value.filename}/../../board.json/verify`, 'backups/../verify', 'backups/%2e%2e/verify', 'backups/..%2Fboard.json/verify', `../crew/api/backups/../${taken.value.filename}/verify`, `backups/${taken.value.filename}/verify/more`]) {
+        const refused = await via(`/dsh/crew/api/${path}`, 'POST'), plain = await via(`/crew/api/${path}`, 'POST')
+        assert.ok(refused.status === 404 || refused.status === 400, `${path}: ${JSON.stringify(refused)}`); assert.equal(refused.value.ok, undefined, path)
+        assert.deepEqual(refused, plain, path)
+      }
+      assert.equal((await via(`/dsh/notcrew/api/backups/${taken.value.filename}/verify`, 'POST')).status, 404)
+      ok('T-137: a backup is checked behind a reverse-proxy prefix, and a ".." in its name is refused there as at the root')
     } finally { rmSync(tmpDir, { recursive: true, force: true }) }
   }
   const stale = await ask('POST', 'tasks?c=gone', { as: 'page', body: { title: 'lost?' } })
@@ -253,8 +287,9 @@ for (const name of ['Boss', 'W1', 'W2']) {
 }
 
 { // ---- a helper has the rights of the agent that started it, and no more
+  const helpers = []
   const helperOf = async name => {
-    await good('POST', 'start', { as: pass[name], body: { command: `echo "$CREW_TICKET" > "${dir}/${name}-helper.ticket"; sleep 20`, name: `${name}-scratch` } })
+    helpers.push([name, (await good('POST', 'start', { as: pass[name], body: { command: `echo "$CREW_TICKET" > "${dir}/${name}-helper.ticket"; sleep 20`, name: `${name}-scratch` } })).id])
     await until(() => existsSync(join(dir, `${name}-helper.ticket`)) && readFileSync(join(dir, `${name}-helper.ticket`), 'utf8').trim(), `${name}'s helper to start`)
     return readFileSync(join(dir, `${name}-helper.ticket`), 'utf8').trim()
   }
@@ -280,6 +315,25 @@ for (const name of ['Boss', 'W1', 'W2']) {
   const seen = await good('GET', 'state', { as: pass.W2 })
   assert.equal(seen.builder, undefined); assert.equal(seen.modelBook, undefined); assert.equal(seen.settings.notifyUrl, undefined)
   ok('a worker reads only its own runs and tasks, a helper stays in its starter\'s folder, and an agent cannot make itself work')
+  { // a name no run can have is refused as that, even when every place is taken: never as "wait for a free place"
+    const before = await good('GET', 'state', { as: 'page' }), busy = before.workers.filter(worker => worker.status === 'running').length
+    await good('PUT', 'settings', { as: 'page', body: { maxRunning: busy } })
+    try {
+      const noPlace = await ask('POST', 'start', { as: w2Helper, body: { command: 'true', name: 'fits' } })
+      assert.equal(noPlace.status, 400); assert.match(noPlace.value.error, new RegExp(`^${busy} workers are already running`), 'every place is taken')
+      for (const name of ['you', 'board', 'Owner', 'session:1', 'routine:nightly']) {
+        const refused = await ask('POST', 'start', { as: w2Helper, body: { command: 'true', name } })
+        assert.equal(refused.status, 400, name); assert.match(refused.value.error, /not a name a run can have/, name)
+      }
+      const taken = await ask('POST', 'start', { as: w2Helper, body: { command: 'true', name: 'Boss' } })
+      assert.equal(taken.status, 400); assert.match(taken.value.error, /a helper cannot take its name/)
+    } finally { await good('PUT', 'settings', { as: 'page', body: { maxRunning: before.settings.maxRunning ?? 0 } }) }
+    assert.equal((await good('GET', 'state', { as: 'page' })).maxRunning, before.maxRunning)
+    ok('a start with a name no run can have is refused for the name (400) even when every worker place is taken')
+  }
+  // the two sleeping helpers end here, so they take no place from the checks that follow
+  for (const [name, id] of helpers) await good('POST', `workers/${id}/stop`, { as: pass[name] })
+  await until(async () => { const { workers } = await good('GET', 'state', { as: 'page' }); return helpers.every(([, id]) => workers.find(worker => worker.id === id)?.status !== 'running') }, 'the helpers to stop')
 }
 
 { // ---- worker identity, private records, approval authority, and owner-only powers
@@ -2231,20 +2285,35 @@ for (const name of ['Boss', 'W1', 'W2']) {
       assert.equal('x-crew-ticket' in asked.headers, false, 'no worker\'s pass is sent'); assert.equal('cookie' in asked.headers, false)
     }
     await command(['health'], { CREW_COOKIE: 'dsh=abc' }); assert.equal(seen.at(-1).headers.cookie, 'dsh=abc', 'the owner\'s cookie is sent when there is one')
+    // --json, before or after --hours and however often: the collective's own answer on one line, for the same window and with the same request
+    for (const [args, hours] of [[['--json'], 24], [['--hours', '1', '--json'], 1], [['--json', '--hours', '1'], 1], [['--hours', '168', '--json'], 168], [['--json', '--hours', '168'], 168], [['--json', '--hours', '1.5'], 1.5], [['--hours', '999', '--json'], 168],
+      [['--json', '--hours', 'foo'], 24], [['--json', '--json'], 24], [['--hours', '1', '--json', '--hours', '168'], 168], [['--json', '--hours', '168', '--json', '--hours', '1'], 1]]) {
+      const before = seen.length, told = await command(['health', ...args])
+      assert.deepEqual(told, { code: 0, stdout: `${JSON.stringify(answers[hours])}\n`, stderr: '' }, JSON.stringify(args))
+      assert.deepEqual(JSON.parse(told.stdout), answers[hours]); assert.equal(told.stdout.trimEnd().includes('\n'), false, 'one line')
+      assert.equal(seen.length, before + 1); const asked = seen.at(-1)
+      assert.equal(asked.method, 'GET'); assert.equal(asked.url, `/crew/api/health?hours=${hours}`); assert.equal(asked.headers['x-crew-request'], '1')
+      assert.equal('x-crew-ticket' in asked.headers, false, 'no worker\'s pass is sent'); assert.equal('cookie' in asked.headers, false)
+    }
+    await command(['health', '--json'], { CREW_COOKIE: 'dsh=abc' }); assert.equal(seen.at(-1).headers.cookie, 'dsh=abc', 'and with --json too')
     // a worker's pass is turned away before anything is asked, with or without an address
     const refusal = 'This summary is for the owner. A worker\'s pass cannot see how the collective is doing.'
-    for (const env of [{ CREW_TICKET: 'pass' }, { CREW_TICKET: 'pass', CREW_WORKER_ID: 'w1' }, { CREW_TICKET: 'pass', CREW_URL: undefined }, { CREW_TICKET: '' }]) for (const args of [['health'], ['health', '--hours', '1'], ['health', '--hours']]) await fails(args, env, refusal)
-    // --hours with no number, and anything that is not --hours, is a usage failure that asks nothing
-    for (const args of [['health', '--hours'], ['health', '--hours', '1', '--hours'], ['health', '1'], ['health', '--hour', '1']]) await fails(args, {}, 'usage: collective health [--hours N]')
+    for (const env of [{ CREW_TICKET: 'pass' }, { CREW_TICKET: 'pass', CREW_WORKER_ID: 'w1' }, { CREW_TICKET: 'pass', CREW_URL: undefined }, { CREW_TICKET: '' }]) for (const args of [['health'], ['health', '--hours', '1'], ['health', '--hours'], ['health', '--json'], ['health', '--hours', '1', '--json'], ['health', '--json', '--hours', '1'], ['health', '--json', '--nonsense']]) await fails(args, env, refusal)
+    // --hours with no number, and anything that is neither --hours nor --json, is a usage failure that asks nothing, with or without --json
+    for (const args of [['health', '--hours'], ['health', '--hours', '1', '--hours'], ['health', '1'], ['health', '--hour', '1'], ['health', '--json', '--hours'], ['health', '--hours', '1', '--json', '--hours'], ['health', '--json', '1'], ['health', '--json', '--hour', '1'],
+      ['health', '--JSON'], ['health', '-json'], ['health', '--json=true'], ['health', '--json', 'true'], ['health', '--jsonl'], ['health', '--hours', '1', '--json', '--verbose'], ['health', 'json']]) await fails(args, {}, 'usage: collective health [--hours N] [--json]')
+    // --hours takes whatever follows it as its number, so "--hours --json" is a window that is not a number (the last day) and six lines
+    assert.deepEqual(await command(['health', '--hours', '--json']), { code: 0, stdout: `${lines[24].join('\n')}\n`, stderr: '' })
     // a refusal is the collective's own short sentence, and never raw data or a stack
     await fails(['health', '--hours', '2'], {}, ownerOnly, 1)
     await fails(['health', '--hours', '3'], {}, 'The request failed (500).', 1)
     await fails(['health', '--hours', '4'], {}, 'That is not allowed.', 1)
+    for (const [hours, sentence] of [['2', ownerOnly], ['3', 'The request failed (500).'], ['4', 'That is not allowed.']]) { await fails(['health', '--json', '--hours', hours], {}, sentence, 1); await fails(['health', '--hours', hours, '--json'], {}, sentence, 1) } // --json never turns a refusal into data on stdout
     // every other command is still a worker's, and help has one more line
     for (const args of [['tasks'], ['goals'], ['comment', 'x'], ['wait', 'w1'], ['rule', 'status'], ['nonsense']]) await fails(args, {}, 'this command only works inside a worker started by the DSH crew add-on')
     await fails(['tasks'], { CREW_TICKET: 'pass', CREW_WORKER_ID: undefined }, 'this command only works inside a worker started by the DSH crew add-on')
     const help = await command(['--help']), helpLines = help.stdout.trimEnd().split('\n')
-    assert.equal(help.code, 0); assert.equal(helpLines.at(-1), 'collective health [--hours N]'); assert.equal(helpLines.filter(line => line.includes('health')).length, 1)
+    assert.equal(help.code, 0); assert.equal(helpLines.at(-1), 'collective health [--hours N] [--json]'); assert.equal(helpLines.filter(line => line.includes('health')).length, 1)
     assert.deepEqual(helpLines.slice(0, -1).map(line => line.split(' ').slice(0, 2).join(' ')), ['collective run', 'collective sh', 'collective wait', 'collective stop', 'collective comment', 'collective status', 'collective outcome', 'collective task', 'collective task', 'collective tasks', 'collective search', 'collective merge', 'collective ask', 'collective goals', 'collective rule', 'collective rule'])
     // from end to end: the collective itself answers the owner, and the six lines are its own figures for that window
     const realUrl = `http://127.0.0.1:${real.address().port}`
@@ -2259,10 +2328,26 @@ for (const name of ['Boss', 'W1', 'W2']) {
       assert.match(said[4], /^Cost: \$\d+(\.\d{2,4})? in the last 1 hour\.$/); assert.match(said[5], /^Paperwork: (no|\d+ of \d+) sorted tasks in the last 1 hour( only changed notes or tests)?\.$/)
       break
     }
+    // and with --json, in either order: one line that is the collective's own answer for that window, whole
+    for (const args of [['health', '--hours', '1', '--json'], ['health', '--json', '--hours', '1']]) for (let tries = 0; ; tries++) {
+      const steady = ({ generatedAt, uptimeSeconds, ...rest }) => JSON.stringify(rest, (key, value) => /(At|Ms|Seconds|Bytes|Mb|Percent)$/.test(key) || typeof value === 'number' && !Number.isInteger(value) ? undefined : value)
+      const before = await good('GET', 'health?hours=1', { as: 'page' }), told = await command(args, { CREW_URL: realUrl, CREW_COOKIE: `crew_owner_token=${pageToken}` }), after = await good('GET', 'health?hours=1', { as: 'page' })
+      assert.equal(told.code, 0, told.stderr); assert.equal(told.stderr, ''); assert.match(told.stdout, /^\{[^\n]*\}\n$/, 'compact JSON on one line')
+      const said = JSON.parse(told.stdout)
+      assert.deepEqual(Object.keys(said), Object.keys(before), 'every key of the answer, in its order')
+      for (const key of ['running', 'maxRunning', 'blocked', 'stalled', 'recent24h', 'workHealth']) assert.ok(key in said, key)
+      if (tries < 20 && steady(before) !== steady(after)) continue // something moved in between: look again
+      assert.equal(steady(said), steady(before))
+      break
+    }
+    for (const args of [['health', '--json'], ['health', '--json', '--hours', '1']]) await fails(args, { CREW_URL: realUrl, CREW_TICKET: 'pass', CREW_COOKIE: `crew_owner_token=${pageToken}` }, refusal) // a worker's pass is turned away from the real one too
+    const bare = await command(['health', '--json'], { CREW_URL: realUrl }) // without the owner's cookie --json is refused in the collective's own sentence, and nothing is printed
+    assert.equal(bare.code, 2); assert.equal(bare.stdout, ''); assert.match(bare.stderr, /^collective: [^\n{}]*owner[^\n{}]*\n$/)
   } finally { for (const server of [stub, real]) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) } }
   await fails(['health'], {}, 'The collective could not be reached. It may be stopped or still starting.') // nothing listens there any more
+  await fails(['health', '--json'], {}, 'The collective could not be reached. It may be stopped or still starting.')
   rmSync(scratch, { recursive: true, force: true })
-  ok('Wave 14: collective health prints six lines for the hour, the day and the week, turns a worker\'s pass away without asking, and says in one sentence why it could not')
+  ok('Wave 14: collective health prints six lines for the hour, the day and the week, or with --json the whole answer on one line, turns a worker\'s pass away without asking, and says in one sentence why it could not')
 }
 
 // The session tools judge their own process: these three names are set as given for one check, and put back after it.
