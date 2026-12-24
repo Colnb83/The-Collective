@@ -1581,4 +1581,55 @@ await limitCheck('a stopped Queen writes no usage-limit note', { cli: 'queen-dou
   rmSync(dir, { recursive: true, force: true })
 }
 
+{ // ---- Wave 9: a question judged NO is written down and not paid for again; the judgement asks for no access
+  const dir = mkdtempSync(join(tmpdir(), 'queen-no-'))
+  const crew = new Crew({ stateDir: join(dir, 'main') }), board = new Board(crew)
+  const company = { id: 'main', name: 'Main', crew, board }
+  const calls = []
+  let answer = 'NO'
+  const queen = new Queen({ baseDir: dir, companies: [company], chat: async (prompt, acting, options) => {
+    calls.push({ prompt, acting, options })
+    if (answer instanceof Error) throw answer
+    return { text: answer }
+  } })
+  try {
+    Object.assign(queen.settings, { cli: 'claude', model: 'm', access: 'full', away: true, limit: 'questions' })
+    crew.setTeam([{ name: 'Asker' }])
+    const task = board.create({ title: 'asks things', by: 'you' })
+    const onTask = board.ask({ by: 'Asker', taskId: task.id, text: 'May I delete the old folder?' })
+    const loose = board.ask({ by: 'Asker', text: 'May I spend more?' })
+    const judged = id => calls.filter(call => call.prompt.includes(`Question: ${board.approvals.get(id).text}`)).length
+
+    answer = new Error('the tool fell over')
+    await queen.watchCompany(company)
+    assert.deepEqual([judged(onTask.id), judged(loose.id)], [1, 1])
+    assert.deepEqual(Object.keys(queen.noted).filter(key => key.includes('approval-no')), [], 'a run that threw is not a NO')
+
+    for (answer of ['NO', 'yes, probably', '']) {
+      queen.noted = {}; calls.length = 0
+      await queen.watchCompany(company)
+      assert.deepEqual([judged(onTask.id), judged(loose.id)], [1, 1])
+      assert.equal(queen.noted[`main:${task.id}:approval-no:${onTask.id}`], true, 'on a task: a key that goes when the task closes')
+      assert.equal(queen.noted[`main:approval-no:${loose.id}`], true, 'with no task: a key of its own')
+    }
+    for (const call of calls) { assert.equal(call.acting, company); assert.deepEqual(call.options, { judge: true }, 'the judgement run is marked, so it is started with access left unset') }
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'queen.json'), 'utf8')).noted, queen.noted, 'it is saved, so it holds after a restart')
+
+    calls.length = 0; answer = 'YES' // even a tool that would now say yes is not asked again
+    await queen.watchCompany(company); await queen.watchCompany(company)
+    assert.equal(calls.length, 0, 'no second model call for a question already judged NO')
+    assert.deepEqual([board.approvals.get(onTask.id).status, board.approvals.get(loose.id).status], ['pending', 'pending'], 'both are still the owner\'s to answer')
+
+    const fresh = board.ask({ by: 'Asker', taskId: task.id, text: 'Shall I carry on?' })
+    await queen.watchCompany(company)
+    assert.equal(calls.length, 1, 'a new question is still judged'); assert.equal(board.approvals.get(fresh.id).status, 'approved')
+
+    board.setStatus(task, 'done', 'you')
+    queen.pruneBooks()
+    assert.equal(queen.noted[`main:${task.id}:approval-no:${onTask.id}`], undefined, 'the note goes with its closed task')
+    assert.equal(queen.noted[`main:approval-no:${loose.id}`], true)
+    ok('Wave 9: the Queen records a NO on a pending approval, does not call the model for it again, and asks for the judgement with access left unset')
+  } finally { queen.stop(); board.stop(); crew.close(); rmSync(dir, { recursive: true, force: true }) }
+}
+
 console.log(`\n${passed} Queen checks passed`)

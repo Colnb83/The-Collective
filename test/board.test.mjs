@@ -2906,11 +2906,11 @@ await regression('an agent moved to another tool starts clean there: old flags a
     const task = board.create({ title: 'work', by: 'owner' })
     task.sessions = { Mover: 'old-session', Stayer: 'stays' }
     const team = crew.setTeam([{ name: 'Mover', cli: 'kimi', extraArgs: ['--only-the-old-tool-knows-this'] }, { name: 'Stayer', cli: 'claude', model: 'another', extraArgs: ['--kept'] }])
-    assert.deepEqual(crew.switched, ['Mover'])
+    assert.deepEqual(crew.switched, ['Mover', 'Stayer'])
     assert.ok(!team.find(member => member.name === 'Mover').extraArgs?.length, 'flags left as they were are dropped with the old tool')
     assert.deepEqual(team.find(member => member.name === 'Stayer').extraArgs, ['--kept'], 'a model change alone keeps the flags')
     board.forgetSessions(crew.switched)
-    assert.deepEqual(task.sessions, { Stayer: 'stays' })
+    assert.deepEqual(task.sessions, {}, 'a conversation held on the old tool or the old model is not taken up again')
     const again = crew.setTeam([{ name: 'Mover', cli: 'dsh', extraArgs: ['--chosen-for-the-new-tool'] }, { name: 'Stayer', cli: 'claude', extraArgs: ['--kept'] }])
     assert.deepEqual(again.find(member => member.name === 'Mover').extraArgs, ['--chosen-for-the-new-tool'], 'flags changed in the same save are kept')
   } finally { board.stop(); crew.stopAll() }
@@ -3677,13 +3677,13 @@ await regression('recentStats counts the runs that ended lately, in all and by t
   } finally { await done() }
 })
 
-await regression('takeBackup writes a small snapshot without the logs of the tasks, and listBackups tells the same about it', () => {
+await regression('takeBackup writes a small snapshot without the logs of the tasks, and listBackups tells the same about it', async () => {
   const { dir, crew, board } = make()
   try {
     assert.deepEqual(board.listBackups(), [])
     const task = board.create({ title: 'kept', by: 'you' })
     board.comment(task.id, { by: 'you', text: 'a long story' }); board.escalationState(task)
-    const made = board.takeBackup(), file = join(dir, 'backups', made.filename), text = readFileSync(file, 'utf8'), saved = JSON.parse(text)
+    const made = await board.takeBackup(), file = join(dir, 'backups', made.filename), text = readFileSync(file, 'utf8'), saved = JSON.parse(text)
     assert.match(made.filename, /^board-\d{8}T\d{9}Z\.json$/)
     assert.deepEqual(made, { filename: made.filename, sizeBytes: statSync(file).size, createdAt: saved.takenAt })
     assert.equal(new Date(made.createdAt).toISOString(), made.createdAt); assert.equal(made.filename, `board-${made.createdAt.replace(/[-:.]/g, '')}.json`)
@@ -3696,7 +3696,7 @@ await regression('takeBackup writes a small snapshot without the logs of the tas
   } finally { board.stop(); crew.stopAll() }
 })
 
-await regression('only the newest five snapshots are kept, and nothing that is not a snapshot is ever removed', () => {
+await regression('only the newest five snapshots are kept, and nothing that is not a snapshot is ever removed', async () => {
   const { dir, crew, board } = make()
   try {
     const backups = join(dir, 'backups'), outside = mkdtempSync(join(tmpdir(), 'board-outside-')), old = 'board-20200101T000000000Z.json'
@@ -3704,7 +3704,8 @@ await regression('only the newest five snapshots are kept, and nothing that is n
     const foreign = [join(backups, 'notes.txt'), join(backups, 'board-mine.json'), join(dir, old), join(outside, old)]
     for (const file of foreign) writeFileSync(file, 'mine')
     symlinkSync(join(outside, old), join(backups, old)); mkdirSync(join(backups, 'board-20200102T000000000Z.json'))
-    const made = Array.from({ length: 6 }, () => board.takeBackup())
+    const made = []
+    for (let n = 0; n < 6; n++) made.push(await board.takeBackup())
     assert.equal(new Set(made.map(entry => entry.filename)).size, 6, 'two in the same moment have their own names')
     assert.deepEqual(board.listBackups(), made.slice(1).reverse())
     assert.equal(existsSync(join(backups, made[0].filename)), false)
@@ -3714,7 +3715,7 @@ await regression('only the newest five snapshots are kept, and nothing that is n
     // the removing goes wrong: the new snapshot is there all the same
     const list = board.listBackups, said = []; let asked = 0
     board.listBackups = () => { if (asked++) throw new Error('disk trouble'); return list.call(board) }; crew.log = line => said.push(line)
-    const last = board.takeBackup(); delete board.listBackups
+    const last = await board.takeBackup(); delete board.listBackups
     assert.equal(board.listBackups()[0].filename, last.filename); assert.match(said.join(), /could not remove an old backup: Error: disk trouble/)
   } finally { board.stop(); crew.stopAll() }
 })
@@ -3734,7 +3735,7 @@ await regression('verifyBackup tells a sound snapshot by its counts and size, an
   try {
     const task = board.create({ title: 'secret title', by: 'you' }); board.create({ title: 'second', by: 'you' })
     board.comment(task.id, { by: 'you', text: 'secret thread words' })
-    const made = board.takeBackup(), backups = join(dir, 'backups'), file = join(backups, made.filename)
+    const made = await board.takeBackup(), backups = join(dir, 'backups'), file = join(backups, made.filename)
     board.saveNow(); crew.saveNow()
     const files = () => readdirSync(dir, { recursive: true }).sort().map(name => { const about = lstatSync(join(dir, name)); return about.isFile() ? [name, readFileSync(join(dir, name), 'utf8'), about.mtimeMs] : [name] }) // this check's own scratch files come and go in the folder
     const before = files(), live = JSON.stringify(board.toSave()), revision = board.revision, saves = ['save', 'saveNow'].map(name => [name, board[name]])
@@ -3774,7 +3775,7 @@ await regression('verifyBackup refuses any name that is not one plain snapshot n
   const outside = mkdtempSync(join(tmpdir(), 'board-outside-'))
   try {
     const backups = join(dir, 'backups'), snapshot = JSON.stringify({ tasks: [{ id: 'T-9', title: 'secret title' }], approvals: [], goals: [], projects: [], routines: [] })
-    const made = board.takeBackup()
+    const made = await board.takeBackup()
     mkdirSync(join(backups, 'inner')); mkdirSync(join(backups, 'board-folder.json'))
     // real files a careless join would reach: beside the folder, in a folder under it, and somewhere else altogether
     for (const file of [join(dir, 'board-above.json'), join(dir, 'board.json'), join(backups, 'inner', 'board-in.json'), join(outside, 'board-out.json'), join(backups, 'board-notes.txt'), join(backups, 'notes.json')]) writeFileSync(file, snapshot)
@@ -3803,7 +3804,7 @@ await regression('verifyBackup refuses any name that is not one plain snapshot n
     const moved = mkdtempSync(join(tmpdir(), 'board-moved-')), other = make({ dir: join(moved, 'link') })
     try {
       mkdirSync(join(moved, 'real')); rmSync(join(moved, 'link'), { recursive: true, force: true }); symlinkSync(join(moved, 'real'), join(moved, 'link'))
-      const kept = other.board.takeBackup()
+      const kept = await other.board.takeBackup()
       assert.equal(other.board.verifyBackup(kept.filename).ok, true)
       assert.throws(() => other.board.verifyBackup('../board.json'), { status: 400 })
     } finally { other.board.stop(); other.crew.stopAll(); rmSync(moved, { recursive: true, force: true }) }
@@ -3838,6 +3839,191 @@ await regression('cleanIdleBuilds hands only idle in_review, done and cancelled 
     for (const task of Object.values(tasks)) assert.ok(existsSync(task.copy.dir), 'no copy is removed')
     return board.buildCleaning
   } finally { board.stop(); crew.stopAll() }
+})
+
+await regression('Wave 9: a switch that was still waiting when DSH stopped is made when the board starts', async () => {
+  const first = make()
+  const task = first.board.create({ title: 'kept talking', by: 'you' })
+  task.sessions = { Lone: 'held-on-the-old-model', W1: 'stays' }
+  first.crew.member('Lone').pendingSwitch = { cli: 'fake', model: 'chosen-while-it-ran' }
+  first.crew.saveNow(); first.board.saveNow(); first.board.stop(); first.crew.close()
+  const crew = new Crew({ stateDir: first.dir }), board = new Board(crew)
+  try {
+    assert.deepEqual(crew.member('Lone').pendingSwitch, { cli: 'fake', model: 'chosen-while-it-ran' }, 'it came back from disk still waiting')
+    // one that still has a run going is left to wait for it, as before
+    crew.member('W2').pendingSwitch = { cli: 'fake', model: 'later' }
+    const going = crew.start({ as: 'W2', command: 'sleep 0.3' }, { kind: 'board', id: 'board' })
+    board.start()
+    assert.equal(crew.member('Lone').pendingSwitch, undefined)
+    assert.equal(crew.member('Lone').model, 'chosen-while-it-ran', 'the run it waited for is gone, so the switch is made')
+    assert.deepEqual(board.get(task.id).sessions, { W1: 'stays' }, 'and the conversation held on the old model is not taken up again')
+    assert.deepEqual([crew.member('W2').model, crew.member('W2').pendingSwitch], [undefined, { cli: 'fake', model: 'later' }], 'an agent still at work keeps waiting')
+    await until(() => going.status !== 'running' && crew.member('W2').model === 'later', 'the waiting switch to be made when that run ends')
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('Wave 9: a switch that waited for a run to end wakes the tasks that were waiting on "Runs on", once', async () => {
+  const { crew, board } = make({ seconds: 0.05 })
+  try {
+    crew.setTeam([{ name: 'Later' }, { name: 'AtOnce' }, { name: 'Same', cli: 'fake' }])
+    const waited = board.create({ title: 'waits for a tool', assignee: 'Later', by: 'you' })
+    const direct = board.create({ title: 'also waits', assignee: 'AtOnce', by: 'you' })
+    for (const task of [waited, direct]) assert.match(task.waiting, /"Runs on"/)
+    const wake = board.wake.bind(board), woken = []
+    board.wake = (task, ...rest) => { woken.push(task.id); return wake(task, ...rest) }
+
+    // something of Later's is still going, so its switch waits
+    const going = crew.start({ as: 'Later', command: 'sleep 0.3' }, { kind: 'board', id: 'board' })
+    assert.equal(board.switchAgent('Later', { cli: 'fake' }).pending, true)
+    assert.deepEqual([waited.runs.length, woken.length], [0, 0])
+    await until(() => going.status !== 'running' && waited.runs.length === 1, 'the waiting task to start once the switch is made')
+    assert.equal(crew.member('Later').cli, 'fake'); assert.equal(waited.waiting, undefined)
+    assert.deepEqual(woken, [waited.id], 'woken once')
+
+    // the switch made at once still wakes, and only once
+    woken.length = 0
+    assert.equal(board.switchAgent('AtOnce', { cli: 'fake' }).applied, true)
+    assert.deepEqual(woken, [direct.id], 'not once by the switch and again by its caller')
+    await until(() => direct.runs.length === 1, 'the task of the agent switched at once to start')
+
+    // a switch that changes neither tool nor model wakes nothing
+    const idle = board.create({ title: 'not assigned yet', by: 'you' })
+    idle.assignee = 'Same'; idle.waiting = 'Same has nothing set under "Runs on", so it will not start by itself.'
+    woken.length = 0
+    board.switchAgent('Same', { cli: 'fake' })
+    assert.deepEqual(woken, [])
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('Wave 9: a proposed move is made only between the two ladder steps it named', async () => {
+  const { crew, board } = make()
+  try {
+    board.setEscalation({ scope: 'collective', ladder: [{ cli: 'fake', model: '' }, { cli: 'fake', model: 'bigger' }, { cli: 'fake', model: 'biggest' }] })
+    const task = board.create({ title: 'stuck', by: 'you' })
+    task.assignee = 'W1'
+    const propose = (fromStep, toStep) => { task.escalationProposal = { id: `${task.id}:E1`, member: 'W1', from: 0, to: 1, fromStep, toStep, kind: 'failed', reason: 'it said twice that the work could not be done', automatic: true } }
+    const refused = (fromStep, toStep, why) => {
+      propose(fromStep, toStep)
+      assert.equal(board.canApplyEscalation(task), false, why)
+      assert.equal(board.applyEscalation(task, { by: 'board' }), false, why); assert.equal(board.levelOf(task, crew.member('W1')), 0, 'nothing moved')
+    }
+    propose({ cli: 'fake', model: '' }, { cli: 'fake', model: 'bigger' })
+    assert.equal(board.canApplyEscalation(task), true)
+    propose({ cli: 'fake' }, { cli: 'fake', model: 'bigger' })
+    assert.equal(board.canApplyEscalation(task), true, 'an empty model and a missing model are the same step')
+    refused({ cli: 'fake', model: '' }, { cli: 'fake', model: 'biggest' }, 'the step it would move to is another model now')
+    refused({ cli: 'fake', model: '' }, { cli: 'other', model: 'bigger' }, 'the step it would move to is another tool now')
+    refused({ cli: 'fake', model: 'smaller' }, { cli: 'fake', model: 'bigger' }, 'the step it would move from is another model now')
+    refused({ cli: 'other', model: '' }, { cli: 'fake', model: 'bigger' }, 'the step it would move from is another tool now')
+    refused(undefined, { cli: 'fake', model: 'bigger' }, 'no step named to move from')
+    refused({ cli: 'fake', model: '' }, undefined, 'no step named to move to')
+    // the ladder changed underneath the proposal (another collective's save of the hive ladder, say)
+    propose({ cli: 'fake', model: '' }, { cli: 'fake', model: 'bigger' })
+    board.settings.escalation.override = [{ cli: 'fake', model: '' }, { cli: 'fake', model: 'swapped' }, { cli: 'fake', model: 'bigger' }]
+    assert.equal(board.canApplyEscalation(task), false, 'the ladder has another step there now')
+    board.settings.escalation.override = [{ cli: 'fake', model: '' }]
+    assert.equal(board.canApplyEscalation(task), false, 'the ladder no longer has that step')
+    board.settings.escalation.override = [{ cli: 'fake', model: '' }, { cli: 'fake', model: 'bigger' }]
+    board.noWake = true
+    try { assert.ok(board.applyEscalation(task, { by: 'board' }), 'with both steps as it named them, the move is made') } finally { board.noWake = false }
+    assert.equal(board.levelOf(task, crew.member('W1')), 1)
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('Wave 9: a wake that was gathering hand-ins does not fire after a stop, a hold or a status change', async () => {
+  const { crew, board } = make({ seconds: 0.05 })
+  try {
+    const WINDOW = 120 // how long the gathered wake has left when it is set, in milliseconds
+    board.settings.gatherMinutes = 10
+    const get = crew.get.bind(crew)
+    crew.get = id => id === 'recent' ? { status: 'done', endedAt: new Date(Date.now() - (10 * 60000 - WINDOW)).toISOString() } : get(id)
+    const part = { id: 'T-900', status: 'in_review' }
+    board.children = () => [part, { id: 'T-901', status: 'in_progress' }]
+    board.busy = child => child.id === 'T-901' // another part is still at work, so the hand-in is gathered
+    const wake = board.wake.bind(board)
+    let woken = []
+    board.wake = (task, ...rest) => { woken.push(task.id) }
+    const lead = () => {
+      const before = woken.length
+      const task = board.create({ title: 'leads the parts', by: 'you' })
+      woken.length = before // making a task looks whether it can start: not a gathered wake
+      Object.assign(task, { assignee: 'Boss', status: 'in_progress', runs: ['recent'] })
+      board.wakeGathered(task, part)
+      assert.ok(board.gathering.has(task.id) && Number.isFinite(task.gatherWakeAt), 'a gathered wake is waiting')
+      return task
+    }
+    const cancelled = task => !board.gathering.has(task.id) && task.gatherWakeAt === undefined
+
+    const fires = lead()
+    await pause(WINDOW * 3)
+    assert.deepEqual(woken, [fires.id], 'left alone, the gathered wake fires')
+
+    woken = []
+    const stoppedOne = lead(), stoppedTwo = lead()
+    board.stopEverything('you')
+    assert.ok(cancelled(stoppedOne) && cancelled(stoppedTwo), 'stop everything cancels every gathered wake')
+    const held = lead()
+    board.holdForOwner(held, 'stopped by you')
+    assert.ok(cancelled(held), 'a hold cancels it')
+    const moved = lead()
+    board.noWake = true
+    try { board.setStatus(moved, 'in_review', 'you') } finally { board.noWake = false }
+    assert.ok(cancelled(moved), 'a status change cancels it')
+    const blocked = lead(), closed = lead(), heldBefore = lead()
+    blocked.status = 'blocked'; closed.status = 'done'; heldBefore.stoppedByOwner = true
+    for (const task of [blocked, closed, heldBefore]) { board.wakeOne(task); assert.ok(cancelled(task), `a wake of a ${task.status} or held task cancels it`) }
+    await pause(WINDOW * 3)
+    assert.deepEqual(woken, [], 'none of them fired afterwards')
+
+    // a wake that could not start anything leaves the gathered wake to come: the agent is paused, or every place is taken
+    const paused = lead()
+    crew.member('Boss').paused = true
+    board.wakeOne(paused)
+    assert.equal(paused.waiting, 'Boss is paused'); assert.ok(!cancelled(paused), 'paused: the gathered wake is kept')
+    delete crew.member('Boss').paused
+    const full = crew.full
+    crew.full = () => true
+    const noPlace = lead()
+    try { board.wakeOne(noPlace) } finally { crew.full = full }
+    assert.match(noPlace.waiting, /^Waiting for a free place/); assert.ok(!cancelled(noPlace), 'no free place: the gathered wake is kept')
+    await pause(WINDOW * 3)
+    assert.deepEqual(woken.sort(), [paused.id, noPlace.id].sort(), 'both still fire')
+
+    // a run that really starts takes the hand-ins with it
+    woken = []
+    crew.get = get; board.wake = wake
+    const started = board.create({ title: 'leads and is woken', by: 'you' })
+    Object.assign(started, { assignee: 'Boss', status: 'in_progress' })
+    board.gathering.set(started.id, setTimeout(() => { woken.push(started.id) }, WINDOW)); started.gatherWakeAt = Date.now() + WINDOW
+    delete noPlace.queued; delete noPlace.waiting; delete paused.waiting
+    board.wakeOne(started)
+    assert.equal(started.runs.length, 1, 'a run started'); assert.ok(cancelled(started), 'so the gathered wake is cancelled')
+    await pause(WINDOW * 3)
+    assert.deepEqual(woken, [])
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('Wave 9: a Claude agent keeps its permission for the collective\'s own commands unless its own flags set permissions', async () => {
+  const { crew, board } = make()
+  try {
+    const usual = ['--allowedTools', 'Bash(collective:*)', '--allowedTools', 'Bash(crew:*)']
+    const asked = []
+    crew.start = request => { asked.push(request); throw new Error('not started in this check') }
+    const given = flags => {
+      crew.setTeam([{ name: 'Claudia', cli: 'claude', extraArgs: flags }])
+      asked.length = 0
+      board.create({ title: `works with ${flags.join(' ') || 'no flags'}`, assignee: 'Claudia', by: 'you' })
+      assert.equal(asked.length, 1)
+      return asked[0].extra_args
+    }
+    assert.deepEqual(given([]), usual)
+    for (const flags of [['--add-dir', '/somewhere'], ['--settings', 'own.json'], ['--profile', 'p'], ['--mcp-config', 'mcp.json'], ['--cd', '/x'], ['-C', '/x'], ['--patch', 'p.json']]) {
+      assert.deepEqual(given(flags), usual, `${flags[0]} does not take the usual permission away`)
+    }
+    for (const flags of [['--allowedTools', 'Read'], ['--allowed-tools', 'Read'], ['--dangerously-skip-permissions'], ['--permission-mode', 'plan'], ['--always-approve'], ['--auto'], ['--yolo'], ['-y']]) {
+      assert.deepEqual(given(flags), [], `${flags[0]} is the agent's own choice of permissions, so nothing is added`)
+    }
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
 })
 
 console.log(`\n${passed} checks passed${failures.length ? `, ${failures.length} failed: ${failures.join('; ')}` : ''}`)

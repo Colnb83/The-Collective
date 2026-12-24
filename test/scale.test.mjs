@@ -2,7 +2,9 @@
 // Run with: node test/scale.test.mjs
 import './tidy.mjs'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, promises, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import childProcess from 'node:child_process'
+import fs, { existsSync, mkdirSync, mkdtempSync, promises, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -234,11 +236,25 @@ const save = (dir, file, value) => writeFileSync(join(dir, file), JSON.stringify
   T('T-11').status = 'blocked'; T('T-12').queued = true; built = summed = 0
   const health = await ask('GET', 'health')
   assert.equal(built + summed, 0, 'health builds no summaries')
-  const { uptimeSeconds, stateFiles, recent24h, ...counts } = health
+  const { uptimeSeconds, stateFiles, recent24h, stalled, workHealth, ...counts } = health
   assert.deepEqual(counts, { tasksByStatus: Object.fromEntries(STATUSES.map(status => [status, board.list().filter(task => task.status === status).length])), running: 1, queued: 1, blocked: 1, maxRunning: crew.maxRunning, toolLimits: {} })
   assert.ok(counts.tasksByStatus.done > 5900 && Number.isInteger(uptimeSeconds)); assert.deepEqual(Object.keys(stateFiles), ['board.json', 'workers.json'])
   for (const key of ['runs', 'done', 'failed', 'stopped']) assert.equal(typeof recent24h[key], 'number', key)
   assert.ok(recent24h.byTool && typeof recent24h.byTool === 'object')
+  // the stalled workers and the last day's work, counted once and passed on whole, after everything that was there
+  assert.deepEqual(Object.keys(health), ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth'])
+  assert.deepEqual(Object.keys(workHealth), ['stalled', 'workRatio24h']); assert.deepEqual(stalled, workHealth.stalled)
+  assert.equal(stalled.length, 1); assert.deepEqual(Object.keys(stalled[0]), ['member', 'runMinutes', 'quietMinutes']); assert.equal(stalled[0].member, 'W2')
+  assert.ok(Number.isInteger(stalled[0].runMinutes) && Number.isInteger(stalled[0].quietMinutes) && stalled[0].quietMinutes >= 0)
+  assert.deepEqual(workHealth.workRatio24h, { total: 2, done: 1, cancelled: 0, blocked: 0, inReview: 1, docOrTestOnly: 0, productCode: 0 }, 'T-8 was renamed and T-10 went to be checked today; the thousands not touched since January do not count')
+  const counting = Board.prototype.workHealth; let counts24h = 0
+  Board.prototype.workHealth = function () { counts24h++; return { stalled: [{ member: 'W9', taskId: 'T-3', runMinutes: 95, quietMinutes: 2 }], workRatio24h: { total: 1 } } }
+  try {
+    const sent = await ask('GET', 'health')
+    assert.equal(counts24h, 1, 'health counts once'); assert.deepEqual(sent.stalled, [{ member: 'W9', taskId: 'T-3', runMinutes: 95, quietMinutes: 2 }]); assert.deepEqual(sent.workHealth, { stalled: sent.stalled, workRatio24h: { total: 1 } })
+    for (const who of [{ pass: 'pass-of-w2' }, { headers: { 'x-crew-request': '' } }]) { const refused = await ask('GET', 'health', { ...who, expect: 403 }); assert.deepEqual(Object.keys(refused), ['error']) }
+    assert.equal(counts24h, 1, 'nobody else has it counted')
+  } finally { Board.prototype.workHealth = counting }
   const stats = { windowMs: 86400000, runs: 4, done: 2, failed: 1, stopped: 1, byTool: { claude: { runs: 4, done: 2, failed: 1, stopped: 1 } } }
   board.recentStats = () => stats; built = summed = 0
   assert.deepEqual((await ask('GET', 'health')).recent24h, stats, 'health passes on what the board counted')
@@ -394,6 +410,152 @@ const megabytes = 'x'.repeat(4 << 20)
   add('n3'); crew.saveNow(); assert.ok(!existsSync(log('w3')) && !crew.get('w3'), 'saveNow() drops at once')
   crew.close(); rmSync(dir, { recursive: true, force: true })
   ok('a run that falls out of workers.json loses its log only after a write that succeeded and was not overtaken')
+}
+
+{ // ---- a run still under way is never dropped from workers.json, however many came after it
+  const dir = mkdtempSync(join(tmpdir(), 'scale-running-'))
+  const old = { startedAt: `${earlier}-01T00:00:00.000Z` }
+  save(dir, 'workers.json', [runOf('long', old), runOf('gone', old), ...Array.from({ length: 2100 }, (_, i) => runOf(`w${i}`, old))])
+  const crew = new Crew({ stateDir: dir })
+  crew.get('long').status = 'running'
+  const { kept, dropped } = crew.runsToSave(), all = crew.list().length
+  assert.ok(kept.includes(crew.get('long')), 'the running one is kept'); assert.ok(!dropped.includes(crew.get('long')))
+  assert.ok(dropped.includes(crew.get('gone')) && !kept.includes(crew.get('gone')), 'a finished one outside the newest 2,000 still goes')
+  assert.equal(kept.length, 2001); assert.equal(dropped.length, 101)
+  console.log(`     kept with ${all - 1} newer runs after it: ${JSON.stringify((({ id, status, startedAt }) => ({ id, status, startedAt }))(kept[0]))}`)
+  crew.saveNow()
+  const saved = parsed(dir, 'workers.json')
+  assert.equal(saved.length, 2001); assert.ok(saved.some(run => run.id === 'long')); assert.ok(!saved.some(run => run.id === 'gone'))
+  assert.ok(crew.get('long') && !crew.get('gone'))
+  crew.save(); await settled(crew)
+  assert.ok(parsed(dir, 'workers.json').some(run => run.id === 'long'), 'and by a save in the background')
+  crew.get('long').status = 'done'; crew.saveNow()
+  assert.ok(!parsed(dir, 'workers.json').some(run => run.id === 'long') && !crew.get('long'), 'once it has ended it goes like any other')
+  crew.close(); rmSync(dir, { recursive: true, force: true })
+  ok('a running worker older than the newest 2,000 runs stays in workers.json; a finished one that old is dropped')
+}
+
+{ // ---- a save never takes the file away, and a value that cannot be written stops nothing
+  const dir = mkdtempSync(join(tmpdir(), 'scale-place-')), path = join(dir, 'a.json')
+  const names = ['renameSync', 'linkSync'], real = Object.fromEntries(names.map(name => [name, fs[name]])), moves = []
+  const watch = (link = real.linkSync) => {
+    fs.renameSync = (from, to) => { real.renameSync(from, to); moves.push({ from, to, there: existsSync(path) }) }
+    fs.linkSync = (from, to) => { link(from, to); moves.push({ link: from, to, there: existsSync(path) }) }
+    syncBuiltinESMExports()
+  }
+  try {
+    writeJson(path, { n: 1 }); watch()
+    writeJson(path, { n: 2 })
+    assert.ok(existsSync(path)); assert.deepEqual(parsed(path), { n: 2 }); assert.deepEqual(parsed(`${path}.bak`), { n: 1 })
+    assert.equal(await writeJsonAsync(path, { n: 3 }), true)
+    assert.deepEqual(parsed(path), { n: 3 }); assert.deepEqual(parsed(`${path}.bak`), { n: 2 })
+    assert.deepEqual(moves, [{ link: path, to: `${path}.bak`, there: true }, { from: `${path}.tmp`, to: path, there: true }, { link: path, to: `${path}.bak`, there: true }, { from: `${path}.tmp-async`, to: path, there: true }],
+      'the backup is a second name for the file, which is never moved away: it is there after every step')
+    // no second name can be made (a disk without them): the new file is put in place all the same, over the old one
+    moves.length = 0; watch(() => { throw Object.assign(new Error('no links here'), { code: 'EPERM' }) })
+    writeJson(path, { n: 4 })
+    assert.deepEqual(parsed(path), { n: 4 }); assert.deepEqual(moves, [{ from: `${path}.tmp`, to: path, there: true }])
+    // the program dies before the last step: the file is where it was, whole
+    moves.length = 0; watch(); fs.renameSync = () => { throw new Error('died here') }; syncBuiltinESMExports()
+    assert.throws(() => writeJson(path, { n: 5 }), /died here/)
+    assert.ok(existsSync(path)); assert.deepEqual(parsed(path), { n: 4 }); assert.deepEqual(parsed(`${path}.bak`), { n: 4 })
+  } finally { Object.assign(fs, real); syncBuiltinESMExports() }
+  rmSync(`${path}.tmp`, { force: true })
+  const source = readFileSync(new URL('../lib/store.js', import.meta.url), 'utf8'), putInPlace = source.slice(source.indexOf('function putInPlace('), source.indexOf('\n}\n', source.indexOf('function putInPlace(')))
+  assert.ok(putInPlace.includes('linkSync(path, `${path}.bak`)'), 'the backup is made with linkSync')
+  assert.deepEqual(putInPlace.match(/renameSync\([^)]*\)/g), ['renameSync(temp, path)'], 'renameSync only moves the temporary file onto the file')
+
+  // a writeJson that cannot turn its value into text, in the same turn as a background write: that write still lands
+  const waiting = writeJsonAsync(path, { background: true })
+  assert.throws(() => writeJson(path, { big: 1n }), TypeError)
+  assert.equal(await waiting, true); assert.deepEqual(parsed(path), { background: true }); assert.deepEqual(leftovers(dir), [])
+  // one that can still wins over the older background write
+  const older = writeJsonAsync(path, { background: 'older' })
+  assert.throws(() => writeJson(path, { big: 1n }), TypeError)
+  writeJson(path, { now: true })
+  assert.equal(await older, false); assert.deepEqual(parsed(path), { now: true }); assert.deepEqual(parsed(`${path}.bak`), { background: true }); assert.deepEqual(leftovers(dir), [])
+  rmSync(dir, { recursive: true, force: true })
+  ok('a save never leaves the file missing, keeps the one before as .bak, and a writeJson that throws leaves a background write to land')
+}
+
+{ // ---- a snapshot is written in the background
+  const dir = mkdtempSync(join(tmpdir(), 'scale-snapshot-'))
+  save(dir, 'board.json', { tasks: Array.from({ length: 3000 }, (_, i) => taskOf(i + 1, undefined, { description: 'y'.repeat(1000), thread: [{ by: 'you', text: 'secret thread words' }], escalation: { level: 1 } })), counter: 3000 })
+  const crew = new Crew({ stateDir: dir }), board = new Board(crew), backups = join(dir, 'backups')
+  let done = false
+  const asked = board.takeBackup()
+  assert.ok(asked instanceof Promise, 'takeBackup() gives a promise')
+  const zero = new Promise(resolve => setTimeout(() => resolve(done), 0))
+  const made = await asked.then(value => { done = true; return value })
+  assert.equal(await zero, false, 'a timer runs before the snapshot is written')
+  assert.deepEqual(Object.keys(made), ['filename', 'sizeBytes', 'createdAt']); assert.equal(made.sizeBytes, readFileSync(join(backups, made.filename)).length)
+  const text = readFileSync(join(backups, made.filename), 'utf8'), saved = JSON.parse(text)
+  assert.equal(saved.takenAt, made.createdAt); assert.equal(saved.tasks.length, 3000); assert.ok(!text.includes('secret thread words'))
+  for (const key of ['thread', 'runs', 'escalation']) assert.ok(!(key in saved.tasks[0]), key)
+  assert.deepEqual(board.listBackups(), [made]); assert.deepEqual(readdirSync(backups), [made.filename], 'no temporary file is left')
+  // several asked for in the same moment: each has its own name, and the newest five are kept
+  const many = await Promise.all(Array.from({ length: 6 }, () => board.takeBackup()))
+  assert.equal(new Set([made, ...many].map(entry => entry.filename)).size, 7); assert.deepEqual(board.listBackups(), many.slice(1).reverse())
+  // the write does not land: said plainly, and no file is described that is not there
+  const next = () => `board-${new Date(board.lastBackupAt + 1).toISOString().replace(/[-:.]/g, '')}.json`, now = Date.now
+  Date.now = () => 0 // the next name is then the one after the last
+  try {
+    const blocked = next()
+    mkdirSync(join(backups, `${blocked}.tmp-async`))
+    await assert.rejects(board.takeBackup(), { code: 'EISDIR' })
+    rmSync(join(backups, `${blocked}.tmp-async`), { recursive: true }); assert.ok(!existsSync(join(backups, blocked)))
+    const overtaken = next(), lost = board.takeBackup()
+    writeJson(join(backups, overtaken), {}) // something else writes that very file first: the snapshot gives way, and must not pass the other off as its own
+    await assert.rejects(lost, { message: `The snapshot ${overtaken} could not be written.` })
+    rmSync(join(backups, overtaken))
+  } finally { Date.now = now }
+  assert.equal(board.listBackups().length, 5); assert.deepEqual(leftovers(backups), [])
+  board.stop(); crew.close(); rmSync(dir, { recursive: true, force: true })
+  ok('a snapshot of 3,000 tasks is written in the background, without their threads, and one that does not land is an error')
+}
+
+{ // ---- who has stalled, and what the last day's work was
+  const dir = mkdtempSync(join(tmpdir(), 'scale-health-')), ago = minutes => new Date(Date.now() - minutes * 60000 - 5000).toISOString()
+  save(dir, 'team.json', [{ name: 'W1', cli: 'fake' }])
+  const lately = ago(60), files = [['README.md'], ['docs/setup.html', 'notes.TXT', 'guide.rst'], ['test/a.mjs', 'lib/__tests__/b.js', 'src/tests/c.js', 'doc/d.png'], ['lib/a.test.mjs', 'web/b.spec.ts'], ['lib/board.js'], ['README.md', 'lib/board.js'], ['lib/contest/a.js'], ['lib/latest.js'], [], [{ path: 'lib/a.js' }], undefined]
+  const tasks = Array.from({ length: 4000 }, (_, i) => taskOf(i + 1, undefined, { status: STATUSES[i % 6], updatedAt: i < 2400 ? lately : i < 3000 ? ago(25 * 60) : new Date(Date.now() + 3600000).toISOString(),
+    [i % 2 ? 'changedFiles' : 'files']: files[i % files.length] }))
+  tasks[0] = taskOf(1, undefined, { status: 'done', updatedAt: lately, changedFiles: ['notes.md'], files: ['lib/ignored.js'] }) // changedFiles comes first
+  save(dir, 'board.json', { tasks, counter: tasks.length })
+  const running = { status: 'running', startedAt: ago(10), lastAt: ago(1) }
+  save(dir, 'workers.json', [
+    runOf('fresh', { ...running, member: 'Fresh' }), runOf('long', { ...running, member: 'Long', actsFor: 'Other', taskId: 'T-5', startedAt: ago(90) }), runOf('nearly', { ...running, member: 'Nearly', startedAt: ago(89), lastAt: ago(29) }),
+    runOf('silent', { ...running, actsFor: 'Silent', taskId: 'T-6', startedAt: ago(45.5), lastAt: ago(30.9) }), runOf('wordless', { ...running, startedAt: ago(31), lastAt: undefined }),
+    runOf('ahead', { ...running, member: 'Ahead', startedAt: ago(-600), lastAt: ago(-600) }), runOf('ended', { member: 'Ended', startedAt: ago(500), lastAt: ago(400), endedAt: ago(399) }),
+    ...Array.from({ length: 2500 }, (_, i) => runOf(`w${i}`, { startedAt: ago(5000), lastAt: ago(4000) }))])
+  const crew = new Crew({ stateDir: dir }), board = new Board(crew)
+  for (const [id, more] of [['fresh', running], ['long', { ...running, startedAt: ago(90) }], ['nearly', { ...running, startedAt: ago(89), lastAt: ago(29) }], ['silent', { ...running, startedAt: ago(45.5), lastAt: ago(30.9) }], ['wordless', { ...running, startedAt: ago(31), lastAt: undefined }], ['ahead', { ...running, startedAt: ago(-600), lastAt: ago(-600) }]]) Object.assign(crew.get(id), more) // however the crew reads runs left running
+  const expected = { total: 0, done: 0, cancelled: 0, blocked: 0, inReview: 0, docOrTestOnly: 0, productCode: 0 }
+  tasks.forEach((task, i) => {
+    const key = { done: 'done', cancelled: 'cancelled', blocked: 'blocked', in_review: 'inReview' }[task.status]
+    if (!key || i >= 2400) return
+    expected.total++; expected[key]++
+    const kind = i === 0 ? 'docOrTestOnly' : [0, 1, 2, 3].includes(i % files.length) ? 'docOrTestOnly' : [4, 5, 6, 7].includes(i % files.length) ? 'productCode' : undefined
+    if (kind) expected[kind]++
+  })
+  const real = { changes: Board.prototype.changes }, git = []
+  Board.prototype.changes = function (...args) { git.push(args); return real.changes.apply(this, args) }
+  const readdir = fs.readdirSync, exec = childProcess.execFileSync; let looked = 0
+  fs.readdirSync = (...args) => { looked++; return readdir(...args) }; childProcess.execFileSync = (...args) => { looked++; return exec(...args) }; syncBuiltinESMExports()
+  let health, took = Infinity
+  try { for (let n = 0; n < 20; n++) { const start = performance.now(); health = board.workHealth(); took = Math.min(took, performance.now() - start) } } finally { fs.readdirSync = readdir; childProcess.execFileSync = exec; syncBuiltinESMExports(); Board.prototype.changes = real.changes }
+  assert.equal(looked + git.length, 0, 'no git, no changes(), no look into a folder')
+  assert.ok(took < 5, `well under 5 ms on 4,000 tasks and 2,500 runs: ${took.toFixed(2)} ms`)
+  assert.deepEqual(Object.keys(health), ['stalled', 'workRatio24h'])
+  assert.deepEqual(JSON.parse(JSON.stringify(health.stalled)), [{ member: 'Long', taskId: 'T-5', runMinutes: 90, quietMinutes: 1 }, { member: 'Silent', taskId: 'T-6', runMinutes: 45, quietMinutes: 30 }, { member: 'wordless', runMinutes: 31, quietMinutes: 31 }])
+  assert.deepEqual(health.workRatio24h, expected)
+  assert.equal(expected.total, expected.done + expected.cancelled + expected.blocked + expected.inReview); assert.ok(expected.docOrTestOnly > 300 && expected.productCode > 300 && expected.docOrTestOnly + expected.productCode < expected.total)
+  // a clock that went back: the minutes are never below nothing
+  crew.get('ahead').lastAt = ago(31); assert.deepEqual(board.workHealth().stalled.at(-1), { member: 'Ahead', taskId: undefined, runMinutes: 0, quietMinutes: 31 })
+  console.log(`     workHealth of 4,000 tasks and 2,500 runs in ${took.toFixed(2)} ms: ${JSON.stringify(health)}`)
+
+  board.stop(); crew.close(); rmSync(dir, { recursive: true, force: true })
+  ok('workHealth names the stalled workers and counts the last day\'s work by kind, in one quick look at memory')
 }
 
 console.log(`\n${passed} checks passed`)

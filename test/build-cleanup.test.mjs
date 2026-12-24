@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Crew } from '../lib/crew.js'
 import { Board } from '../lib/board.js'
-import { cleanBuildOutput, makeCopy, sweepIncompleteCopies } from '../lib/workspace.js'
+import { cleanBuildOutput, copyUsage, makeCopy, sweepIncompleteCopies } from '../lib/workspace.js'
 
 let passed = 0
 const ok = name => { passed++; console.log(`ok   ${name}`) }
@@ -241,4 +241,18 @@ const builtCopies = (repo, root, count, files) => Array.from({ length: count }, 
   rmSync(root, { recursive: true, force: true }); rmSync(repo, { recursive: true, force: true })
 }
 
-assert.ok(passed >= 7)
+{ // ---- the disk figures count build trees at any depth, each file in the outermost tree it is in
+  const root = mkdtempSync(join(tmpdir(), 'nested-build-')), MB = 1024 * 1024
+  const put = (path, size) => { mkdirSync(join(root, path, '..'), { recursive: true }); writeFileSync(join(root, path), Buffer.alloc(size)) }
+  put('T-1/pkg/target/debug/a.o', 2 * MB); put('T-1/apps/web/target-mw/b.o', 3 * MB); put('T-1/src/main.rs', MB)
+  put('T-2/target/a.o', 2 * MB); put('T-2/target/target-mw/b.o', MB); put('T-2/target-mw/c.o', MB)
+  copyUsage(root)
+  await until(() => !copyUsage(root).scanning, 'the copies to be measured')
+  const sizes = Object.fromEntries(copyUsage(root).copies.map(({ id, totalMb, targetMb, targetMwMb }) => [id, { totalMb, targetMb, targetMwMb }]))
+  assert.deepEqual(sizes['T-1'], { totalMb: 6, targetMb: 2, targetMwMb: 3 }, 'nested build trees are in the total and in the build figures')
+  assert.deepEqual(sizes['T-2'], { totalMb: 4, targetMb: 3, targetMwMb: 1 }, 'top-level trees count as before, and a tree inside one stays in its count')
+  ok('nested and top-level build trees are both counted in the disk figures')
+  rmSync(root, { recursive: true, force: true })
+}
+
+assert.ok(passed >= 8)

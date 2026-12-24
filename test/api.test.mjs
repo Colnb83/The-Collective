@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { Board } from '../lib/board.js'
+import { Crew } from '../lib/crew.js'
 import { apply, pageVersion } from '../lib/index.js'
 
 let passed = 0
@@ -1474,7 +1475,7 @@ for (const name of ['Boss', 'W1', 'W2']) {
   await good('PUT', `settings?c=${c}`, { as: 'page', body: { maxRunning: 1 } })
   await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'waits for a place', assignee: 'Idle', cwd: dir } })
   for (const status of ['blocked', 'cancelled']) await good('PATCH', `tasks/${(await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: status } })).id}?c=${c}`, { as: 'page', body: { status } })
-  const { stateFiles, uptimeSeconds, recent24h, ...counts } = await good('GET', `health?c=${c}`, { as: 'page' })
+  const { stateFiles, uptimeSeconds, recent24h, stalled, workHealth, ...counts } = await good('GET', `health?c=${c}`, { as: 'page' })
   const shown = await good('GET', `state?c=${c}`, { as: 'page' }), having = status => shown.tasks.filter(entry => entry.status === status).length
   assert.deepEqual(counts, { tasksByStatus: { todo: having('todo'), in_progress: having('in_progress'), in_review: having('in_review'), blocked: having('blocked'), done: having('done'), cancelled: 1 },
     running: 1, queued: 1, blocked: having('blocked'), maxRunning: 1, toolLimits: shown.toolLimits })
@@ -1512,20 +1513,6 @@ for (const name of ['Boss', 'W1', 'W2']) {
   let board
   Board.prototype.toolLimits = function () { board = this; return toolLimits.call(this) }
   try { await good('GET', `health?c=${c}`, { as: 'page' }) } finally { Board.prototype.toolLimits = toolLimits }
-  // A board that cannot take snapshots yet gets a stand-in that keeps the same promises; a board that can is used as it is.
-  if (typeof board.takeBackup !== 'function') {
-    const about = filename => { const { size, mtime } = statSync(join(folder, filename)); return { filename, sizeBytes: size, createdAt: mtime.toISOString() } }
-    const names = () => existsSync(folder) ? readdirSync(folder).filter(name => /^board-.*\.json$/.test(name)).sort().reverse() : []
-    board.listBackups = () => names().map(about)
-    board.takeBackup = () => {
-      const filename = `board-${new Date().toISOString().replace(/[:.]/g, '-')}.json`, file = join(folder, filename)
-      mkdirSync(folder, { recursive: true })
-      writeFileSync(`${file}.tmp`, JSON.stringify({ tasks: [...board.tasks.values()] })); renameSync(`${file}.tmp`, file)
-      for (const old of names().slice(5)) rmSync(join(folder, old))
-      return about(filename)
-    }
-    console.log('     (the board has no snapshots of its own yet: a stand-in is used)')
-  }
   await good('POST', `runners?c=${c}`, { as: 'page', body: { id: 'waiter', bin: 'sh', argv: ['-c', `echo "$CREW_TICKET" > "${ticket}"; while [ ! -e "${go}" ]; do sleep 0.05; done`, '{prompt}'] } })
   await good('PUT', `team?c=${c}`, { as: 'page', body: { team: [{ name: 'Worker', cli: 'waiter' }] } })
   const task = await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'secret title', assignee: 'Worker', cwd: dir } })
@@ -1734,6 +1721,125 @@ for (const name of ['Boss', 'W1', 'W2']) {
   await says(0, unreachable) // nothing listens there any more
   rmSync(scratch, { recursive: true, force: true })
   ok('the agents\' command prints one plain sentence for a refused request, an answer it cannot read and a collective it cannot reach')
+}
+
+{ // ---- Wave 9: the helper door runs only known tools, never above its caller's access, and a dead pass is nobody
+  const c = (await good('POST', 'companies', { as: 'page', body: { name: 'Wave nine door' } })).id
+  const tool = id => good('POST', `runners?c=${c}`, { as: 'page', body: { id, bin: 'sh', access: { routine: ['--lvl-routine'], full: ['--lvl-full'] },
+    argv: ['-c', `echo "$CREW_TICKET" > "${dir}/w9-$CREW_AGENT.ticket"; echo "ARGS:$*"; sleep 60`, '--', '{extra}', '{prompt}'] } })
+  await tool('w9run'); await tool('w9step')
+  await good('PUT', `escalation?c=${c}`, { as: 'page', body: { scope: 'collective', ladder: [{ cli: 'w9run', model: 'cheap' }, { cli: 'w9step', model: 'big' }, { cli: 'w9step', model: 'huge' }] } })
+  const team = [
+    { name: 'W9Lead', cli: 'w9run', model: 'cheap', access: 'routine', maxStep: 1 },
+    { name: 'W9Report', cli: 'w9run', model: 'cheap', access: 'full', reportsTo: 'W9Lead', maxStep: 0 },
+    { name: 'W9Full', cli: 'w9run', model: 'cheap', access: 'full', maxStep: 0 },
+    { name: 'W9Ghost', cli: 'w9run', model: 'cheap', maxStep: 0 },
+    { name: 'W9Gone', cli: 'w9run', model: 'cheap', maxStep: 0 },
+  ]
+  await good('PUT', `team?c=${c}`, { as: 'page', body: { team } })
+  const tasks = []
+  const passOf = async name => {
+    tasks.push(await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: `${name} works`, assignee: name, cwd: dir } }))
+    const file = join(dir, `w9-${name}.ticket`)
+    await until(() => existsSync(file) && readFileSync(file, 'utf8').trim(), `${name} to start`)
+    return readFileSync(file, 'utf8').trim()
+  }
+  const lead = await passOf('W9Lead'), full = await passOf('W9Full'), ghost = await passOf('W9Ghost'), gone = await passOf('W9Gone')
+  const argsOf = async id => {
+    let line
+    await until(async () => { line = ((await good('GET', `workers/${id}?c=${c}`, { as: 'page' })).events ?? []).map(event => String(event.text ?? '')).find(text => text.startsWith('ARGS:')); return line }, 'the helper to print its arguments')
+    return line
+  }
+  const running = async () => (await good('GET', `state?c=${c}`, { as: 'page' })).workers.filter(worker => worker.status === 'running').length
+
+  // a routine caller starts a helper in the name of a report that has full access: it starts, but not at full access
+  const borrowed = await good('POST', `start?c=${c}`, { as: lead, body: { as: 'W9Report', prompt: 'borrow' } })
+  assert.equal(await argsOf(borrowed.id), 'ARGS:--lvl-routine borrow', 'the report\'s full access is lowered to the caller\'s own')
+  const own = await good('POST', `start?c=${c}`, { as: full, body: { prompt: 'mine' } })
+  assert.equal(await argsOf(own.id), 'ARGS:--lvl-full mine', 'a caller that has full access keeps it')
+  ok('Wave 9: a routine caller starting a helper as a full-access direct report does not get the full-access flags')
+
+  // every flag that widens access, or points the tool at other settings, goes; with its value when that is the next word
+  const stripped = await good('POST', `start?c=${c}`, { as: lead, body: { prompt: 'check', extra_args: [
+    '--dangerously-bypass-approvals-and-sandbox', 'keep1', '--full-auto', 'keep2', '--sandbox', 'danger-full-access', '-s', 'value1',
+    '--ask-for-approval', 'never', '-a', 'value2', '--approval-policy', 'never', '--approval-policy=never', '--patch', 'patch.json', '--profile', 'other',
+    '--add-dir', '/', '--cd', '/', '-C', '/', '--mcp-config', 'mcp.json', '--settings', 'settings.json', '--sandbox=off', '--settings=x.json',
+    '--permission-mode', 'bypassPermissions', '--allowedTools', 'Bash(*)', '--yolo', '--class-s', 'words-s', '-safe', '--also', 'keep3'] } })
+  assert.equal(await argsOf(stripped.id), 'ARGS:--lvl-routine keep1 keep2 --class-s words-s -safe --also keep3 check')
+  ok('Wave 9: sandbox, approval, profile, folder and settings flags are stripped from a helper as whole arguments, with their values')
+
+  // the steps a helper may ask for are those of the ladder between the start and the highest permitted step
+  const stepped = await good('POST', `start?c=${c}`, { as: lead, body: { cli: 'w9step', model: 'big', prompt: 'step' } })
+  assert.ok(stepped.id, 'a step inside the caller\'s range is allowed')
+  const above = await ask('POST', `start?c=${c}`, { as: lead, body: { cli: 'w9step', model: 'huge', prompt: 'step' } })
+  assert.equal(above.status, 403, 'a step above the caller\'s highest is refused'); assert.match(above.value.error, /ladder/)
+  ok('Wave 9: a helper may run on a ladder step inside its range and on none above it')
+
+  // a tool the collective does not know is never run, whether it is asked for or is the caller's own
+  await good('PUT', `team?c=${c}`, { as: 'page', body: { team: team.map(member => member.name === 'W9Ghost' ? { ...member, cli: 'w9-not-a-tool', model: undefined } : member) } })
+  let before = await running()
+  for (const body of [{ prompt: 'x' }, { cli: 'w9-not-a-tool', prompt: 'x' }, { cli: 'w9-not-a-tool', model: '', prompt: 'x' }]) {
+    const refused = await ask('POST', `start?c=${c}`, { as: ghost, body })
+    assert.equal(refused.status, 403, JSON.stringify(refused.value)); assert.match(refused.value.error, /w9-not-a-tool is not something agents can run on/)
+  }
+  assert.equal(await running(), before, 'nothing was started')
+  ok('Wave 9: an unknown cli is refused at the helper door and never reaches the program-name fallback')
+
+  // a run that is nobody on the team starts no helper, with or without "as"
+  // (an agent that closes its own task keeps its run, and with no open task it can be taken off the team)
+  await good('PATCH', `tasks/${tasks.at(-1).id}?c=${c}`, { as: gone, body: { status: 'done' } })
+  await good('PUT', `team?c=${c}`, { as: 'page', body: { team: team.filter(member => member.name !== 'W9Gone').map(member => member.name === 'W9Ghost' ? { ...member, cli: 'w9-not-a-tool', model: undefined } : member) } })
+  before = await running()
+  for (const body of [{ cli: 'w9run', prompt: 'x' }, { as: 'W9Report', prompt: 'x' }, { command: 'echo x' }]) {
+    const refused = await ask('POST', `start?c=${c}`, { as: gone, body })
+    assert.equal(refused.status, 403, JSON.stringify(refused.value)); assert.match(refused.value.error, /no place on the team/)
+  }
+  assert.equal(await running(), before, 'nothing was started')
+  ok('Wave 9: a caller that is not a team member is refused at the helper door and starts nothing')
+
+  // a pass that is still on the books after its worker ended is dead: refused outright, never let in as the owner
+  const { finish } = Crew.prototype
+  Crew.prototype.finish = function (worker, ...rest) {
+    const held = worker.name === 'w9-dead' ? [...this.tickets].filter(([, id]) => id === worker.id) : []
+    finish.call(this, worker, ...rest)
+    for (const [ticket, id] of held) this.tickets.set(ticket, id)
+  }
+  let dead
+  try {
+    const deadFile = join(dir, 'w9-dead.ticket')
+    const ended = await good('POST', `start?c=${c}`, { as: full, body: { command: `printf %s "$CREW_TICKET" > "${deadFile}"`, name: 'w9-dead' } })
+    await until(async () => (await good('GET', `workers/${ended.id}?c=${c}`, { as: 'page' })).worker?.status !== 'running' && existsSync(deadFile), 'the short helper to end')
+    dead = readFileSync(deadFile, 'utf8')
+  } finally { Crew.prototype.finish = finish }
+  assert.match(dead, /^[0-9a-f]{48}$/)
+  for (const [method, path, body] of [['GET', `state?c=${c}`], ['GET', `health?c=${c}`], ['GET', `tasks?c=${c}`], ['POST', `start?c=${c}`, { command: 'echo x' }]]) {
+    const refused = await ask(method, path, { as: dead, body })
+    assert.equal(refused.status, 403, `${method} ${path}`); assert.deepEqual(refused.value, { error: 'That pass is not a running worker\'s.' })
+  }
+  assert.equal((await ask('GET', `state?c=${c}`, { as: 'f'.repeat(48) })).status, 403, 'a pass nobody was given')
+  assert.equal((await ask('GET', `state?c=${c}`, {})).status, 200, 'a request with no pass is as it was')
+  assert.equal((await ask('GET', `state?c=${c}`, { as: full })).status, 200, 'a running worker\'s pass still works')
+  ok('Wave 9: a stored pass whose worker is no longer running is refused with 403, also from this computer')
+
+  // the Queen's one-word judgement runs with access left unset, whatever her own setting; her chat keeps her setting
+  const seen = join(dir, 'w9-queen.args')
+  for (const where of ['', `?c=${c}`]) await good('POST', `runners${where}`, { as: 'page', body: { id: 'w9queen', bin: 'sh', access: { routine: ['--lvl-routine'], full: ['--lvl-full'] },
+    argv: ['-c', `case "$*" in *"Answer YES only"*) kind=JUDGE;; *) kind=CHAT;; esac; echo "$kind ARGS:$1" >> "${seen}"; echo NO`, '--', '{extra}', '{prompt}'] } })
+  const asked = await good('POST', `approvals?c=${c}`, { as: full, body: { text: 'W9 shall I carry on?' } })
+  const lines = () => existsSync(seen) ? readFileSync(seen, 'utf8').split('\n').filter(Boolean) : []
+  try {
+    await good('PUT', 'queen/settings', { as: 'page', body: { cli: 'w9queen', model: 'm', access: 'full', away: true, limit: 'questions' } })
+    await until(() => lines().some(line => line.startsWith('JUDGE ')), 'the Queen to judge the question', 45000)
+    for (const line of lines().filter(line => line.startsWith('JUDGE '))) assert.doesNotMatch(line, /^JUDGE ARGS:--lvl-/, 'no access flags on the judgement run')
+    await good('PUT', 'queen/settings', { as: 'page', body: { away: false } })
+    await good('POST', `queen/chat?c=${c}`, { as: 'page', body: { text: 'W9 hello' } })
+    assert.ok(lines().includes('CHAT ARGS:--lvl-full'), 'her chat still runs with the access she was given')
+  } finally { await good('PUT', 'queen/settings', { as: 'page', body: { away: false, limit: 'nothing' } }) }
+  assert.equal((await good('GET', `state?c=${c}`, { as: 'page' })).approvals.find(approval => approval.id === asked.id)?.status, 'pending', 'a NO leaves the question for the owner')
+  ok('Wave 9: the Queen\'s one-word judgement is started with access left unset, and her chat keeps her chosen access')
+
+  for (const task of tasks) await good('PATCH', `tasks/${task.id}?c=${c}`, { as: 'page', body: { status: 'cancelled' } })
+  for (const worker of (await good('GET', `state?c=${c}`, { as: 'page' })).workers) if (worker.status === 'running') await ask('POST', `workers/${worker.id}/stop?c=${c}`, { as: 'page' })
 }
 
 shutDown()

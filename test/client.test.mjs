@@ -4944,6 +4944,54 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
     const broken = text((await openHealth(healthNode)).tree)
     check('T-40 a failed call says so in plain words', broken.includes('The health figures could not be loaded.') && !broken.includes('EACCES') && !broken.includes('Loading'), broken)
 
+    // T-60: stalled workers and the last day's work
+    const drawerWith = async more => { health = async () => ({ ok: true, json: async () => ({ ...figures, ...more }) }); return (await openHealth(healthNode)).tree }
+    const linesOf = tree => all(tree).filter(node => node.type === 'p').map(text)
+    const warningsOf = tree => all(tree).filter(node => node.props.role === 'status' && node.props.style?.border?.includes('--warn')).flatMap(linesOf)
+    for (const [what, stalled] of [['no stalled list', undefined], ['an empty stalled list', []]]) {
+      const tree = await drawerWith({ stalled })
+      check(`T-60 ${what} says no workers look stalled`, text(tree).includes('Stalled workersNo workers look stalled.') && warningsOf(tree).length === 0, text(tree))
+    }
+    const stuck = await drawerWith({ stalled: [{ member: 'Ada', taskId: 'T-12', runMinutes: 95, quietMinutes: 40 }, { member: 'Ada', runMinutes: 95, quietMinutes: 40 }, { member: 'Bob', taskId: 'T-3', runMinutes: 1, quietMinutes: 1 }] })
+    check('T-60 each stalled worker has one warning line, with its task when it has one, and one minute is singular', warningsOf(stuck).join('|') === 'Ada on T-12 has been running for 95 minutes and quiet for 40 minutes.|Ada has been running for 95 minutes and quiet for 40 minutes.|Bob on T-3 has been running for 1 minute and quiet for 1 minute.' && !text(stuck).includes('No workers look stalled.'), warningsOf(stuck).join('|'))
+    check('T-60 the drawer still shows the other figures', ['Up for: 1 day 3 hours', 'Working: 3', 'claude: 7 of 9 runs succeeded', 'board.json: 2.5 MB'].every(words => text(stuck).includes(words)), text(stuck))
+    const ratio = { total: 18, done: 12, cancelled: 2, blocked: 1, inReview: 3, docOrTestOnly: 4, productCode: 8 }
+    for (const [what, workHealth, line] of [
+      ['no work health', undefined, 'The 24 hour work summary is not in this answer.'],
+      ['no 24 hour object', {}, 'The 24 hour work summary is not in this answer.'],
+      ['both kinds of work', { workRatio24h: ratio }, 'In the last 24 hours: 12 done, 2 cancelled, 1 blocked, and 3 waiting for you to check. 4 only changed notes or tests. 8 changed the product.'],
+      ['product work only', { workRatio24h: { ...ratio, docOrTestOnly: 0 } }, 'In the last 24 hours: 12 done, 2 cancelled, 1 blocked, and 3 waiting for you to check. 0 only changed notes or tests. 8 changed the product.'],
+      ['neither kind known', { workRatio24h: { ...ratio, done: 1, docOrTestOnly: 0, productCode: 0 } }, 'In the last 24 hours: 1 done, 2 cancelled, 1 blocked, and 3 waiting for you to check.'],
+    ]) { const lines = linesOf(await drawerWith({ workHealth })); check(`T-60 the 24 hour summary with ${what}`, lines.includes(line), lines.join('|')) }
+
+    // T-60: what the page asks the server after a refresh, and after a change of collective
+    const stateAsks = () => asked.filter(url => /\/state\?/.test(url)), lastAsk = () => new URL(stateAsks().at(-1), 'http://box/').searchParams
+    const linked = await openPage({ tag: 'tag-one' })
+    const homeOf = tree => all(tree).find(node => node.type === page.Home)
+    check('T-60 the first look asks for everything', !lastAsk().has('since'), stateAsks().at(-1))
+    served = { same: true, tag: 'tag-one' }
+    const beforeRefresh = stateAsks().length
+    homeOf(linked.tree).props.refresh()
+    const during = linked.draw(); await run()
+    check('T-60 a refresh asks at once, with the tag already received', stateAsks().length === beforeRefresh + 1 && lastAsk().get('since') === 'tag-one', stateAsks().at(-1))
+    check('T-60 a refresh keeps the page that is shown, before and after the answer', Boolean(homeOf(during)) && Boolean(homeOf(linked.draw())))
+    const sinces = []
+    for (let n = 0; n < 20; n++) { await poll(); sinces.push(lastAsk().has('since')) }
+    check('T-60 after 20 unchanged answers, the refresh among them, everything is asked for', sinces.slice(0, 19).every(Boolean) && sinces[19] === false, sinces.join())
+    served = { ...base, tag: 'tag-two' }; await poll(); await poll()
+    check('T-60 a changed state brings the next tag', lastAsk().get('since') === 'tag-two', stateAsks().at(-1))
+    served = { ...base, company: 'second', tag: 'tag-second' }
+    homeOf(linked.draw()).props.change('second')
+    check('T-60 a change of collective goes back to linking', text(linked.draw()).includes('Linking to the collective…'))
+    await run()
+    check('T-60 and asks for everything, without the tag of the collective before', lastAsk().get('c') === 'second' && !lastAsk().has('since'), stateAsks().at(-1))
+    check('T-60 and shows the other collective', homeOf(linked.draw())?.props.state.company === 'second')
+    served = { ...base, tag: 'tag-main' }
+    all(linked.draw()).find(node => node.type === 'button' && node.props.className === 'crew-nav' && text(node).includes('Queen')).props.onClick()
+    all(linked.draw()).find(node => node.type === page.BuilderTab).props.change('main')
+    linked.draw(); await run()
+    check('T-60 opening a collective the Queen made sends no old tag either', lastAsk().get('c') === 'main' && !lastAsk().has('since'), stateAsks().at(-1))
+
     // T-47: the backups in the health drawer
     const reply = value => ({ ok: true, json: async () => value }), refused = { ok: false, status: 500, json: async () => ({ error: '{"code":"EACCES"}' }) }
     const older = { filename: 'board-1.json', sizeBytes: 41984, createdAt: '2026-12-22T09:05:00.000Z' }, newer = { filename: 'board-2.json', sizeBytes: 2621440, createdAt: '2026-12-23T09:05:00.000Z' }, fresh = { filename: 'board-3.json', sizeBytes: 900, createdAt: '2026-12-24T09:05:00.000Z' }

@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlink
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Crew, dshHome, dshModels, dshPatch, keepImportant, readLine, startOf } from '../lib/crew.js'
+import { Crew, dshHome, dshModels, dshPatch, keepImportant, killGroup, readLine, startOf } from '../lib/crew.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'crew-check-'))
 const crew = new Crew({ stateDir: dir })
@@ -802,4 +802,123 @@ const root = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, ''), i
   assert.equal(readFileSync(manifest, 'utf8'), start); assert.equal(files(), 'package.json', 'a backup, a folder and a link made just now are gone again')
   rmSync(home, { recursive: true, force: true })
   console.log('ok   the installer holds the profile lock DSH uses, waits for another holder, and a failure puts everything back')
+}
+
+// ---- Wave 9: a group is signalled only by a real process number above 1, and only while it is still the run's own
+{
+  const realKill = process.kill
+  const sent = []
+  process.kill = (...args) => { sent.push(args); return true } // nothing is really signalled while the dangerous numbers are tried
+  try {
+    assert.ok(startOf(1), 'the first program of the system is there to be mistaken for a run')
+    for (const pid of [0, 1, -1, -2, 1.5, NaN, Infinity, '4242', null, undefined]) {
+      for (const signal of [0, 'SIGTERM', 'SIGKILL']) assert.equal(killGroup(pid, startOf(1), signal), false, `${pid} is never signalled as a group`)
+    }
+    assert.equal(killGroup(process.pid, undefined, 'SIGTERM'), false, 'with no start time to compare, nothing is signalled')
+    assert.equal(killGroup(process.pid, 'not-when-it-started', 'SIGTERM'), false, 'a number now held by another program is left alone')
+    assert.deepEqual(sent, [], 'no signal was sent at all')
+  } finally { process.kill = realKill }
+  console.log('ok   Wave 9: killGroup refuses process numbers 0, 1 and -1, whatever start time it is given')
+}
+{
+  const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
+  const gone = async pid => { for (let turn = 0; turn < 100 && alive(pid); turn++) await new Promise(done => setTimeout(done, 50)); return !alive(pid) }
+  // a bystander in a group of its own: what a reused process number would be
+  const bystander = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' })
+  const dir = mkdtempSync(join(tmpdir(), 'crew-reused-'))
+  const c = new Crew({ stateDir: dir })
+  try {
+    const born = startOf(bystander.pid)
+    assert.ok(born)
+    assert.equal(killGroup(bystander.pid, `${born}0`, 'SIGKILL'), false, 'another start time: not the program that was started')
+    assert.equal(killGroup(bystander.pid, undefined, 'SIGKILL'), false)
+    assert.equal(alive(bystander.pid), true)
+    assert.equal(killGroup(bystander.pid, born, 0), true, 'the program that was started is found')
+
+    // a run whose saved number now belongs to the bystander: stopping it, and its ending, leave the bystander alone
+    await new Promise(done => setTimeout(done, 100)) // start times are told in hundredths of a second: the two must differ
+    const run = c.start({ command: 'sleep 60', cwd: dir }, { kind: 'session', id: 's' })
+    const own = run.pid
+    assert.ok(own > 1 && run.pidStart); assert.notEqual(run.pidStart, born)
+    run.pid = bystander.pid // as if the number had been given out again; pidStart is still the run's own
+    c.stop(run.id)
+    await c.wait([run.id], { timeoutMs: 8000 })
+    assert.equal(run.status, 'stopped'); assert.equal(await gone(own), true, 'the run itself is still stopped, through its own handle')
+    await new Promise(done => setTimeout(done, 300))
+    assert.equal(alive(bystander.pid), true, 'the program that holds the number now was not signalled')
+
+    // and a run that is the one that was started is stopped with everything in its group
+    const whole = c.start({ command: 'sleep 60 & echo $! > child.pid; wait', cwd: dir }, { kind: 'session', id: 's' })
+    for (let turn = 0; turn < 100 && !existsSync(join(dir, 'child.pid')); turn++) await new Promise(done => setTimeout(done, 50))
+    const child = Number(readFileSync(join(dir, 'child.pid'), 'utf8'))
+    c.stop(whole.id)
+    await c.wait([whole.id], { timeoutMs: 8000 })
+    assert.equal(await gone(child), true, 'the group of a run that is still itself is signalled')
+
+    // after a restart: a saved run whose number another program holds now is marked lost and that program is left alone
+    const saved = join(dir, 'restart'); mkdirSync(saved)
+    const lost = pidStart => ({ id: 'w-saved', name: 'Saved', status: 'running', pid: bystander.pid, pidStart, parent: { kind: 'session', id: 's' }, startedBy: { kind: 'session', id: 's' } })
+    writeFileSync(join(saved, 'workers.json'), JSON.stringify([lost(`${born}0`)]))
+    const again = new Crew({ stateDir: saved })
+    try { assert.equal(again.get('w-saved').status, 'lost') } finally { again.close() }
+    await new Promise(done => setTimeout(done, 300))
+    assert.equal(alive(bystander.pid), true, 'a restart does not signal the program that holds the number now')
+    // while a saved run that is still the program that was started is stopped, as before
+    writeFileSync(join(saved, 'workers.json'), JSON.stringify([lost(born)]))
+    const third = new Crew({ stateDir: saved })
+    try { assert.equal(third.get('w-saved').status, 'lost') } finally { third.close() }
+    await new Promise(done => bystander.once('exit', done))
+    assert.equal(killGroup(bystander.pid, born, 0), false, 'gone, with nothing left in its group: no signal')
+  } finally { try { process.kill(-bystander.pid, 'SIGKILL') } catch { /* already gone */ } c.stopAll(); c.close(); rmSync(dir, { recursive: true, force: true }) }
+  console.log('ok   Wave 9: a reused process number is never signalled as a group; the run itself is still stopped')
+}
+
+// ---- Wave 9: a save that changes an agent's tool or its model is a switch; flags alone, or a new agent, are not
+{
+  const dir = mkdtempSync(join(tmpdir(), 'crew-switched-'))
+  const c = new Crew({ stateDir: dir })
+  try {
+    const save = (...team) => { c.setTeam(team); return c.switched }
+    assert.deepEqual(save({ name: 'A', cli: 'claude', model: 'one' }, { name: 'B', cli: 'claude' }, { name: 'C', cli: 'claude', model: 'kept', extraArgs: ['--x'] }), [], 'new people have nobody to compare with')
+    assert.deepEqual(save({ name: 'A', cli: 'claude', model: 'two' }, { name: 'B', cli: 'claude' }, { name: 'C', cli: 'claude', model: 'kept', extraArgs: ['--x'] }), ['A'], 'a model replaced')
+    assert.deepEqual(save({ name: 'A', cli: 'claude', model: 'two' }, { name: 'B', cli: 'claude', model: 'added' }, { name: 'C', cli: 'claude', model: 'kept', extraArgs: ['--x'] }), ['B'], 'a model added')
+    assert.deepEqual(save({ name: 'A', cli: 'claude' }, { name: 'B', cli: 'claude', model: 'added' }, { name: 'C', cli: 'claude', model: 'kept', extraArgs: ['--y', '--z'] }), ['A'], 'a model removed; flags alone are not a switch')
+    assert.deepEqual(save({ name: 'A', cli: 'kimi' }, { name: 'B', cli: 'claude', model: 'added' }, { name: 'C', cli: 'claude', model: 'kept', role: 'edited' }, { name: 'D', cli: 'claude', model: 'new' }), ['A'], 'a tool changed; a new agent and an edited role are not switches')
+    assert.deepEqual(save({ name: 'A2', was: 'A', cli: 'kimi', model: 'renamed-and-moved' }, { name: 'B', cli: 'claude', model: 'added' }), ['A2'], 'a renamed agent is compared with what it was')
+  } finally { c.close(); rmSync(dir, { recursive: true, force: true }) }
+  console.log('ok   Wave 9: setTeam marks a model-only change as a switch, and not a flags-only change or a new agent')
+}
+
+// ---- Wave 9: after a restart, what a run left in its group is stopped even when its own program has gone; a reused number is not
+{
+  const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
+  const gone = async pid => { for (let turn = 0; turn < 100 && alive(pid); turn++) await new Promise(done => setTimeout(done, 50)); return !alive(pid) }
+  const dir = mkdtempSync(join(tmpdir(), 'crew-restart-group-'))
+  const saved = (pid, pidStart) => writeFileSync(join(dir, 'workers.json'), JSON.stringify([{ id: 'w-saved', name: 'Saved', status: 'running', pid, pidStart, parent: { kind: 'session', id: 's' }, startedBy: { kind: 'session', id: 's' } }]))
+  const restart = () => { const crew = new Crew({ stateDir: dir }); try { assert.equal(crew.get('w-saved').status, 'lost') } finally { crew.close() } }
+  // a run's own program that ends and leaves a child behind in its group
+  const leader = spawn('sh', ['-c', `sleep 60 & echo $! > "${join(dir, 'left.pid')}"; sleep 0.5`], { detached: true, stdio: 'ignore' })
+  const bystander = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' })
+  let left
+  try {
+    const born = startOf(leader.pid), other = startOf(bystander.pid)
+    assert.ok(born && other)
+    await new Promise(done => leader.once('exit', done))
+    left = Number(readFileSync(join(dir, 'left.pid'), 'utf8'))
+    assert.equal(startOf(leader.pid), undefined, 'the run\'s own program has gone'); assert.equal(alive(left), true, 'and what it left behind is still going')
+
+    saved(bystander.pid, `${other}0`) // the number belongs to another program now
+    restart()
+    await new Promise(done => setTimeout(done, 300))
+    assert.equal(alive(bystander.pid), true, 'a reused number is not signalled after a restart')
+    saved(leader.pid, undefined) // no start time was saved: nothing to tell it by
+    restart()
+    await new Promise(done => setTimeout(done, 300))
+    assert.equal(alive(left), true, 'without a saved start time nothing is signalled')
+
+    saved(leader.pid, born)
+    restart()
+    assert.equal(await gone(left), true, 'the group a run left behind is stopped after a restart')
+  } finally { for (const pid of [left, bystander.pid]) { try { process.kill(pid, 'SIGKILL') } catch { /* already gone */ } } rmSync(dir, { recursive: true, force: true }) }
+  console.log('ok   Wave 9: a restart stops the group a run left behind after its own program ended, and never a reused number')
 }

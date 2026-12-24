@@ -50,7 +50,7 @@ const measured = async where => { for (const end = clock() + 15_000; copyUsage(w
 
 for (let n = 1; n <= 12; n++) put(join(root, `T-${n}`, 'src', 'deep', 'file'), n * 100 * KB)
 put(join(root, 'T-1', 'target', 'debug', 'deps', 'big'), 3 * 1024 * KB); put(join(root, 'T-1', 'target-mw', 'big'), 1536 * KB)
-put(join(root, 'T-12', 'src', 'target', 'nested'), 1024 * KB) // not the copy's own target folder
+put(join(root, 'T-12', 'src', 'target', 'nested'), 1024 * KB) // a nested target folder counts in the build figures too
 linkSync(join(root, 'T-1', 'target', 'debug', 'deps', 'big'), join(root, 'T-1', 'target', 'debug', 'big'))
 put(join(dir, 'outside', 'huge'), 9 * 1024 * KB)
 symlinkSync(join(dir, 'outside'), join(root, 'T-2', 'target')); symlinkSync(join(dir, 'outside', 'huge'), join(root, 'T-2', 'huge')); symlinkSync(join(dir, 'outside'), join(root, 'T-99'))
@@ -63,7 +63,7 @@ const usage = await measured(root)
 assert.equal(walks.length, 1, 'overlapping calls, a refresh too, share one measurement')
 assert.deepEqual(usage.copies.map(row => row.id), ['T-1', 'T-12', 'T-11', 'T-10', 'T-9', 'T-8', 'T-7', 'T-6', 'T-5', 'T-4'], 'the ten largest, largest first')
 assert.deepEqual(usage.copies[0], { id: 'T-1', status: 'done', totalMb: 4.6, targetMb: 3, targetMwMb: 1.5 }, 'a file with two names counts once')
-assert.deepEqual(usage.copies[1], { id: 'T-12', status: 'in_progress', totalMb: 2.2, targetMb: 0, targetMwMb: 0 })
+assert.deepEqual(usage.copies[1], { id: 'T-12', status: 'in_progress', totalMb: 2.2, targetMb: 1, targetMwMb: 0 })
 assert.equal(usage.copies[2].status, 'no longer on the board'); assert.equal(usage.unreadable, false)
 assert.deepEqual(copyUsageSummary(root), { count: 12, totalMb: 13.1, at: usage.measuredAt }, 'all twelve count, and nothing behind a link')
 assert.equal(new Date(usage.measuredAt).toISOString(), usage.measuredAt)
