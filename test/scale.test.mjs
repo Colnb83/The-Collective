@@ -184,7 +184,7 @@ const save = (dir, file, value) => writeFileSync(join(dir, file), JSON.stringify
   // A new field of the state must also be in stateStamp (lib/index.js), or the page would not hear of its changes.
   // `builder` is only there while the collective builder is open.
   assert.deepEqual(Object.keys(first).sort(), ['agents', 'approvals', 'bulkStart', 'clis', 'companies', 'company', 'copyDisk', 'disk', 'dsh', 'escalation', 'goals', 'loopLimit', 'maxRunMinutes', 'maxRunning', 'modelBook', 'now', 'pageVersion', 'projects', 'queen',
-    'quietMinutes', 'rankNames', 'ranks', 'routines', 'rules', 'runners', 'sessions', 'settings', 'spendUsd', 'statuses', 'tag', 'tasks', 'team', 'toolLimits', 'voice', 'workers'].sort())
+    'quietMinutes', 'rankNames', 'ranks', 'routines', 'rules', 'runners', 'sessions', 'settings', 'spendUsd', 'statuses', 'tag', 'tasks', 'team', 'toolLimits', 'voice', 'workHealth', 'workers'].sort())
   let tag = first.tag
   const quiet = async what => { built = summed = 0; assert.deepEqual(await ask('GET', `state?since=${tag}`), { same: true, tag }, what); assert.equal(built + summed, 0, `${what}: the state was not built`) }
   const news = async (what, change, check) => {

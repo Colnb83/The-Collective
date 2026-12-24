@@ -3724,6 +3724,144 @@ await regression('copyTimeoutMinutes is honoured: a copy that hangs marks its ta
   }
 })
 
+/** Every project counts as big while `body` runs, so its first copy is made in the background. */
+const bigRepos = async body => {
+  const before = process.env.COLLECTIVE_BIG_REPO_BYTES
+  process.env.COLLECTIVE_BIG_REPO_BYTES = '-1'
+  try { await body() } finally { if (before === undefined) delete process.env.COLLECTIVE_BIG_REPO_BYTES; else process.env.COLLECTIVE_BIG_REPO_BYTES = before }
+}
+
+await regression('Wave 11: a background copy that is aborted stops its git, helpers and all, and leaves nothing half-made; a finished copy stays', async () => {
+  const { makeCopyLater } = await import('../lib/workspace.js')
+  const { repo, git: inRepo } = newRepo(), copies = mkdtempSync(join(tmpdir(), 'board-copies-')), git = hangingGit()
+  try {
+    const stop = new AbortController()
+    const copy = makeCopyLater({ repo, dir: join(copies, 'T-1'), branch: 'collective/test/T-1', signal: stop.signal })
+    const ended = copy.then(() => undefined, error => error)
+    await until(() => git.started().length === 2, 'the git that hangs to be started')
+    assert.equal(readdirSync(copies).length, 1, 'the half-made folder is there while the copy is being made')
+    assert.match(readdirSync(copies)[0], /^T-1\.making\.\d+\.\d+$/)
+    stop.abort()
+    const error = await ended
+    assert.equal(error?.aborted, true, 'the copy says it was aborted')
+    assert.notEqual(error.message, TOO_LONG); assert.doesNotMatch(error.message, /Could not make a separate copy/)
+    await until(() => !git.running().length, 'the git that was aborted, and its helper, to be gone')
+    assert.deepEqual(readdirSync(copies), [], 'no half-made folder is left')
+    // aborted before it starts: no git is run and nothing is made
+    await assert.rejects(makeCopyLater({ repo, dir: join(copies, 'T-2'), branch: 'collective/test/T-2', signal: stop.signal }), error => error.aborted === true)
+    assert.equal(git.started().length, 2); assert.deepEqual(readdirSync(copies), [])
+    // a copy that is whole is not taken away by a late abort, and the promise is the same as without a signal
+    git.restore()
+    const late = new AbortController(), dir = join(copies, 'T-3')
+    const made = await makeCopyLater({ repo, dir, branch: 'collective/test/T-3', signal: late.signal })
+    late.abort()
+    assert.deepEqual(made, { dir, branch: 'collective/test/T-3', base: inRepo('rev-parse', 'HEAD') })
+    assert.deepEqual(readdirSync(copies), ['T-3']); assert.equal(readFileSync(join(dir, 'a.txt'), 'utf8'), 'one\n')
+  } finally { git.done(); rmSync(copies, { recursive: true, force: true }) }
+})
+
+await regression('Wave 11: an abort does not replace the deadline: a copy that hangs past it still says it took too long', async () => {
+  const { makeCopyLater } = await import('../lib/workspace.js')
+  const { repo } = newRepo(), copies = mkdtempSync(join(tmpdir(), 'board-copies-')), git = hangingGit()
+  try {
+    const stop = new AbortController()
+    await assert.rejects(makeCopyLater({ repo, dir: join(copies, 'T-1'), branch: 'collective/test/T-1', timeoutMs: 600, signal: stop.signal }), error => { assert.equal(error.message, TOO_LONG); assert.equal(error.aborted, undefined); return true })
+    await until(() => !git.running().length, 'the git that hung to be gone')
+    assert.deepEqual(readdirSync(copies), [])
+  } finally { git.done(); rmSync(copies, { recursive: true, force: true }) }
+})
+
+await regression('Wave 11: board.stop() aborts a background copy that is being made and leaves no half-made folder', () => bigRepos(async () => {
+  const { repo } = newRepo(), { crew, board, dir } = make(), git = hangingGit()
+  try {
+    const project = board.saveProject({ name: 'p', cwd: repo, isolate: true })
+    const task = board.create({ title: 'top', assignee: 'W1', by: 'you', project: project.id })
+    const waiting = board.create({ title: 'behind it', assignee: 'W2', by: 'you', project: project.id })
+    await until(() => git.started().length === 2, 'the git that hangs to be started')
+    assert.ok(readdirSync(join(dir, 'copies')).some(name => /\.making\./.test(name)), 'the half-made folder is there')
+    board.stop()
+    await until(() => !board.making.size, 'both copies to be given up')
+    await until(() => !git.running().length, 'the git that was aborted, and its helper, to be gone')
+    assert.deepEqual(readdirSync(join(dir, 'copies')), [], 'no half-made folder is left')
+    assert.equal(git.started().length, 2, 'the copy waiting its turn was never started')
+    assert.equal(board.copying.size, 0)
+    for (const one of [task, waiting]) assert.deepEqual([one.status, one.copy, one.copyFailed, one.runs.length], ['todo', undefined, undefined, 0], 'a stopped board marks nothing stuck')
+  } finally { git.done(); board.stop(); crew.stopAll(); await quiet(crew) }
+}))
+
+await regression('Wave 11: cancelling a task aborts its background copy without marking it stuck; a copy already in place is written on the task', () => bigRepos(async () => {
+  const { repo } = newRepo(), { crew, board, dir } = make(), git = hangingGit()
+  try {
+    const project = board.saveProject({ name: 'p', cwd: repo, isolate: true })
+    const task = board.create({ title: 'top', assignee: 'W1', by: 'you', project: project.id })
+    await until(() => git.started().length === 2, 'the git that hangs to be started')
+    board.update(task.id, { by: 'you', status: 'cancelled' })
+    await until(() => !board.making.has(task.id), 'the copy to be given up')
+    await until(() => !git.running().length, 'the git that was aborted, and its helper, to be gone')
+    assert.deepEqual(readdirSync(join(dir, 'copies')), [], 'no half-made folder is left')
+    assert.deepEqual([task.status, task.copy, task.copyFailed, task.waiting], ['cancelled', undefined, undefined, undefined])
+    assert.ok(!task.thread.some(entry => /could not/i.test(entry.text)), 'an abort the board caused is not reported as a copy that could not be made')
+    // cancelled, then taken up again by a person before the copy had been given up: it is made afresh, not left waiting for ever
+    const again = board.create({ title: 'again', assignee: 'W1', by: 'you', project: project.id })
+    await until(() => git.started().length === 4, 'the second git that hangs to be started')
+    board.update(again.id, { by: 'you', status: 'cancelled' }); git.restore(); board.update(again.id, { by: 'you', status: 'todo' })
+    await until(() => again.status === 'in_review', 'the task taken up again to run in a fresh copy'); await quiet(crew)
+    assert.ok(existsSync(again.copy.dir)); assert.equal(again.copyFailed, undefined)
+    assert.deepEqual(readdirSync(join(dir, 'copies')), [again.id])
+    // the copy was whole before the cancel was applied: nothing is aborted, and the folder is not left untracked
+    const whole = board.create({ title: 'whole', assignee: 'W1', by: 'you', project: project.id })
+    board.making.get(whole.id).then(() => board.update(whole.id, { by: 'you', status: 'cancelled' }))
+    await until(() => whole.status === 'cancelled' && !board.making.has(whole.id), 'the copy to finish and the task to be cancelled')
+    assert.equal(whole.copy?.dir, join(dir, 'copies', whole.id)); assert.ok(existsSync(join(whole.copy.dir, 'a.txt')), 'the finished copy is left in place')
+    assert.deepEqual([whole.copy.into, whole.copy.work, whole.runs.length], [repo, whole.copy.dir, 0])
+  } finally { git.done(); board.stop(); crew.stopAll(); await quiet(crew) }
+}))
+
+await regression('Wave 11: a background copy that finishes after its task was blocked or stopped by the owner is still written on the task', () => bigRepos(async () => {
+  const { repo, git } = newRepo(), { crew, board, dir } = make()
+  try {
+    const project = board.saveProject({ name: 'p', cwd: repo, isolate: true })
+    const blocked = board.create({ title: 'blocked meanwhile', assignee: 'W1', by: 'you', project: project.id })
+    const held = board.create({ title: 'stopped meanwhile', assignee: 'W2', by: 'you', project: project.id })
+    board.update(blocked.id, { by: 'you', status: 'blocked' })
+    board.holdForOwner(held, 'stopped by you. Comment on the task to let it carry on.')
+    assert.ok(board.making.has(blocked.id) && board.making.has(held.id), 'neither copy is given up: only a cancel does that')
+    await until(() => !board.making.size, 'both copies to be made')
+    for (const task of [blocked, held]) {
+      assert.deepEqual(task.copy, { dir: join(dir, 'copies', task.id), branch: `collective/${dir.split('/').at(-1)}/${task.id}`, base: git('rev-parse', 'HEAD'), into: repo, inside: undefined, work: join(dir, 'copies', task.id) })
+      assert.ok(existsSync(join(task.copy.dir, 'a.txt')), 'the copy is whole')
+      assert.deepEqual([task.status, task.waiting, task.runs.length], [task === blocked ? 'blocked' : 'todo', undefined, 0], 'and the task stays as it was left, no longer said to be waiting for its copy')
+      assert.equal(task.thread.filter(entry => /works in its own copy/.test(entry.text)).length, 1)
+    }
+    assert.equal(held.stoppedByOwner, true)
+    assert.ok(!readdirSync(join(dir, 'copies')).some(name => /\.making/.test(name)))
+    // a person's word takes the task up again in the copy it already has
+    board.comment(blocked.id, { by: 'you', text: 'carry on' })
+    await until(() => blocked.status === 'in_review', 'the task to run in the copy made while it was blocked'); await quiet(crew)
+    assert.equal(blocked.thread.filter(entry => /works in its own copy/.test(entry.text)).length, 1)
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+}))
+
+await regression("Wave 11: a repository's size is remembered for one minute, then read again", async () => {
+  const { historySize } = await import('../lib/workspace.js')
+  const { repo, git } = newRepo(), clock = Date.now
+  git('gc', '-q') // packed, as a project with history is
+  let now = clock()
+  Date.now = () => now
+  try {
+    const first = historySize(repo)
+    assert.ok(first > 0, 'the packed history is counted')
+    writeFileSync(join(repo, '.git', 'objects', 'pack', 'grown.pack'), Buffer.alloc(4096))
+    now += 59_000
+    assert.equal(historySize(repo), first, 'inside the minute the pack folder is not read again')
+    now += 2_000
+    assert.equal(historySize(repo), first + 4096, 'after the minute it is')
+    writeFileSync(join(repo, '.git', 'objects', 'pack', 'more.pack'), Buffer.alloc(100))
+    now += 59_000
+    assert.equal(historySize(repo), first + 4096, 'and that reading is remembered for a minute in its turn')
+  } finally { Date.now = clock; rmSync(repo, { recursive: true, force: true }) }
+})
+
 await regression('recentStats counts the runs that ended lately, in all and by tool, from memory only', async () => {
   const { dir, crew, board, done } = switchSetup()
   try {

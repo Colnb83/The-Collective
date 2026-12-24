@@ -61,6 +61,15 @@ ignoring it cost something. Plain rules, no model or tool named: every hive has 
   how big each build grew before allowing more. A slow computer for the owner is a fault of the hive.
 - Moving an agent's folder is like changing what it runs on: its next run may refuse to pick up where it left off.
   Expect one failed start each, and start it again once.
+- At each look at the hive, check the health view for workers that have stalled and for how much of the last day's
+  sorted work only changed notes or tests. When most of it did, the hive is doing paperwork and someone should look.
+- Do not fill idle time with tiny cards that only add tests or notes, and do not hand out a read-only look at a diff
+  in place of the change that was asked for. Those look like progress and are not.
+- On a large repository, use the tidy that waits its turn, so that the page is not frozen, and let the first copy of
+  a large project be made in the background.
+- When the program that hosts the page is new enough to read an optional sign-in piece on the connection
+  (connection.authentication), bind that piece together with the connection. An older host has no such piece and must
+  keep working, so do not require it.
 
 ## Waste
 

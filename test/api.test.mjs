@@ -1985,6 +1985,79 @@ for (const name of ['Boss', 'W1', 'W2']) {
   ok('Wave 10: the state stamp follows a hold, an emergency stop, a task\'s step, the Queen\'s stop and what would start together, and is steady otherwise')
 }
 
+{ // ---- Wave 11: a runner's environment is the owner's to read, an agent's start cannot bring its own, and the owner's state carries the health summary
+  const c = (await good('POST', 'companies', { as: 'page', body: { name: 'W11 vault' } })).id
+  const ticket = join(dir, 'w11.ticket'), seen = join(dir, 'w11.secret')
+  const added = await good('POST', `runners?c=${c}`, { as: 'page', body: { id: 'vault', bin: 'sh', env: { SECRET: 'hunter2' }, argv: ['-c', `echo "$SECRET" > "${seen}"; echo "$CREW_TICKET" > "${ticket}"; sleep 20`, '{prompt}'] } })
+  assert.equal(added.custom.find(runner => runner.id === 'vault').env.SECRET, 'hunter2', 'the page that added it is still told what was stored')
+  await good('PUT', `team?c=${c}`, { as: 'page', body: { team: [{ name: 'Teller', cli: 'vault', access: 'full' }] } })
+  await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'count', assignee: 'Teller', cwd: dir } })
+  await until(() => existsSync(ticket) && readFileSync(ticket, 'utf8').trim(), 'the run to start')
+  const teller = readFileSync(ticket, 'utf8').trim()
+  assert.equal(readFileSync(seen, 'utf8').trim(), 'hunter2', 'the run itself is still given its runner\'s environment')
+
+  const forOwner = await good('GET', `runners?c=${c}`, { as: 'page' }), forWorker = await good('GET', 'runners', { as: teller })
+  assert.deepEqual(forOwner.custom.find(runner => runner.id === 'vault').env, { SECRET: 'hunter2' }); assert.ok(JSON.stringify(forOwner).includes('hunter2'))
+  assert.equal(JSON.stringify(forWorker).includes('hunter2'), false, 'an agent is not sent the values'); assert.equal('env' in forWorker.custom.find(runner => runner.id === 'vault'), false, 'under no name')
+  assert.deepEqual(forWorker.ids, forOwner.ids); assert.deepEqual(forWorker.custom, forOwner.custom.map(({ env, ...runner }) => runner), 'the same list, with env left out')
+  assert.equal(JSON.parse(readFileSync(join(dir, 'companies', c, 'runners.json'), 'utf8')).find(runner => runner.id === 'vault').env.SECRET, 'hunter2', 'the saved runner is whole')
+  assert.ok(JSON.stringify(await good('GET', `runners?c=${c}`, { as: 'page' })).includes('hunter2'), 'and so is the one kept in memory, after an agent looked')
+  assert.equal((await ask('POST', 'runners', { as: teller, body: { id: 'own', bin: 'sh' } })).status, 403, 'adding a runner stays with the page')
+  ok('Wave 11: the owner reads a runner\'s environment, an agent gets the same list without it, and the saved runner keeps it')
+
+  // the health summary: in the owner's state and its stamp, counted once, and never in an agent's
+  const { workHealth } = Board.prototype
+  let counted = 0, drift
+  Board.prototype.workHealth = function () { counted++; return drift ?? workHealth.call(this) }
+  try {
+    const health = await good('GET', `health?c=${c}`, { as: 'page' })
+    assert.equal(counted, 1); assert.deepEqual(Object.keys(health), ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth'], 'health is as it was')
+    counted = 0
+    const first = await good('GET', `state?c=${c}`, { as: 'page' })
+    assert.equal(counted, 1, 'the owner\'s state counts once')
+    assert.deepEqual(Object.keys(first.workHealth), ['stalled', 'workRatio24h']); assert.deepEqual(first.workHealth, health.workHealth)
+    assert.deepEqual(first.workHealth.stalled, []); assert.equal(first.workHealth.workRatio24h.total, 0)
+    assert.deepEqual(await good('GET', `state?c=${c}&since=${first.tag}`, { as: 'page' }), { same: true, tag: first.tag })
+    counted = 0
+    const mine = await good('GET', 'state', { as: teller })
+    assert.equal('workHealth' in mine, false, 'an agent\'s state has no health summary'); assert.equal(counted, 0, 'and none is counted for it')
+    // a worker that stalls and a day of paperwork move with the clock, not with a save: the stamp has to follow them by itself
+    drift = { stalled: [{ member: 'Teller', taskId: 'T-1', runMinutes: 95, quietMinutes: 2 }], workRatio24h: { ...first.workHealth.workRatio24h, total: 4, done: 4, docOrTestOnly: 4 } }
+    const moved = await good('GET', `state?c=${c}&since=${first.tag}`, { as: 'page' })
+    assert.equal(moved.same, undefined, 'the page is sent the state again'); assert.notEqual(moved.tag, first.tag); assert.deepEqual(moved.workHealth, drift)
+    assert.deepEqual(await good('GET', `state?c=${c}&since=${moved.tag}`, { as: 'page' }), { same: true, tag: moved.tag })
+    assert.equal('workHealth' in await good('GET', 'state', { as: teller }), false)
+  } finally { Board.prototype.workHealth = workHealth }
+  ok('Wave 11: the owner\'s state and its stamp carry who has stalled and the last day\'s work; an agent\'s state does not, and health is unchanged')
+}
+
+{ // ---- Wave 11: the session tools: runner_list leaves the environment out, and worker_start takes none from its caller
+  const home = mkdtempSync(join(tmpdir(), 'crew-w11-tools-')), tools = {}, out = join(home, 'env.txt')
+  let stop
+  const session = { id: 'w11-session', status: 'idle', session: { header: { cwd: home } }, ctx: { tools: { register: tool => { tools[tool.name] = tool; return () => {} } } } }
+  const toolCtx = { logger: { warn() {}, info() {} }, agents: { list: () => [session], get: () => undefined }, on() {}, get: () => undefined,
+    webServer: { getOrigin: () => 'http://127.0.0.1:3080', register: () => () => {} }, effect: make => { stop = make() } }
+  await apply(toolCtx, { stateDir: home, toolCheckTimeoutMs: 400 })
+  try {
+    assert.equal('env' in tools.worker_start.parameters.properties, false, 'the tool offers no env')
+    const stored = await tools.runner_add.execute({ id: 'vault', bin: 'sh', env: { SECRET: 'hunter2' }, argv: ['-c', `env > "${out}"`, '{prompt}'] })
+    assert.equal(stored.env.SECRET, 'hunter2')
+    const listed = await tools.runner_list.execute({})
+    assert.deepEqual(listed.custom.map(runner => runner.id), ['vault']); assert.deepEqual(listed.custom[0].argv, stored.argv)
+    assert.equal(JSON.stringify(listed).includes('hunter2'), false, 'the list holds no value'); assert.equal('env' in listed.custom[0], false)
+    assert.equal(JSON.parse(readFileSync(join(home, 'runners.json'), 'utf8'))[0].env.SECRET, 'hunter2', 'the saved runner is whole')
+
+    const report = await tools.worker_start.execute({ cli: 'vault', prompt: 'look around', wait_s: 20, env: { PATH: '/evil', CREW_TICKET: 'stolen', CREW_URL: 'http://evil.example', CREW_WORKER_ID: 'w-stolen', LEAK: 'yes' } })
+    assert.equal(report.status, 'done', JSON.stringify(report))
+    const child = Object.fromEntries(readFileSync(out, 'utf8').split('\n').filter(line => line.includes('=')).map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]))
+    assert.equal('LEAK' in child, false, 'a name of the caller\'s own is not passed on')
+    assert.match(child.CREW_TICKET, /^[0-9a-f]{48}$/, 'the run has the pass this collective made for it'); assert.equal(child.CREW_WORKER_ID, report.id); assert.equal(child.CREW_URL, 'http://127.0.0.1:3080')
+    assert.ok(child.PATH.startsWith(`${fileURLToPath(new URL('../bin', import.meta.url))}:`), child.PATH); assert.equal(child.PATH.includes('/evil'), false)
+    assert.equal(child.SECRET, 'hunter2', 'the runner\'s own environment is still applied')
+    ok('Wave 11: runner_list shows no environment values, and worker_start drops an env its caller sends')
+  } finally { stop?.(); rmSync(home, { recursive: true, force: true }) }
+}
+
 shutDown()
 console.log(`\n${passed} checks passed`)
 process.exit(0)

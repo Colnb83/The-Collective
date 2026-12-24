@@ -893,6 +893,59 @@ const root = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, ''), i
   console.log('ok   Wave 9: a reused process number is never signalled as a group; the run itself is still stopped')
 }
 
+// ---- Wave 11: a run whose group has already gone books no later kill; any other outcome of the first signal still does
+{
+  const dir = mkdtempSync(join(tmpdir(), 'crew-finish-'))
+  const c = new Crew({ stateDir: dir })
+  const realKill = process.kill, realTimeout = globalThis.setTimeout
+  const bystander = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' })
+  const own = []
+  /** End a run by hand with the system answering the first signal as told; what was signalled and the kills booked for later. */
+  const ending = (answer, change = () => {}) => {
+    const run = c.start({ command: 'sleep 60', cwd: dir }, { kind: 'session', id: 's' })
+    own.push(run.pid); assert.ok(run.pid > 1 && run.pidStart)
+    change(run)
+    const group = run.pid, sent = [], booked = []
+    process.kill = (...args) => { sent.push(args); return answer() }
+    globalThis.setTimeout = (fn, ms, ...rest) => ms === 3000 ? (booked.push(fn), { unref() {} }) : realTimeout(fn, ms, ...rest) // the later kill is caught, never waited for
+    try {
+      c.finish(run, 'done', { exitCode: 0 })
+      const first = [...sent]
+      for (const later of booked) later()
+      return { run, group, first, sent, booked }
+    } finally { process.kill = realKill; globalThis.setTimeout = realTimeout }
+  }
+  const refuse = code => () => { throw Object.assign(new Error(`kill ${code}`), { code }) }
+  try {
+    const gone = ending(refuse('ESRCH'))
+    assert.equal(gone.run.status, 'done'); assert.deepEqual(gone.first, [[-gone.group, 'SIGTERM']], 'the group is signalled once')
+    assert.equal(gone.booked.length, 0, 'no such group any more: no later kill is booked'); assert.deepEqual(gone.sent, gone.first)
+
+    const there = ending(() => true)
+    assert.deepEqual(there.first, [[-there.group, 'SIGTERM']])
+    assert.equal(there.booked.length, 1, 'a signal that was delivered is followed by the hard stop, 3000 ms later')
+    assert.deepEqual(there.sent, [[-there.group, 'SIGTERM'], [-there.group, 'SIGKILL']], 'and the hard stop goes to the same group')
+
+    const denied = ending(refuse('EPERM'))
+    assert.equal(denied.booked.length, 1, 'a signal refused for another reason is not taken for a group that has gone')
+    assert.deepEqual(denied.sent, [[-denied.group, 'SIGTERM'], [-denied.group, 'SIGKILL']])
+
+    const born = startOf(bystander.pid)
+    assert.ok(born)
+    const reused = ending(() => true, run => { assert.notEqual(run.pidStart, born); run.pid = bystander.pid }) // as if the number had been given out again
+    assert.equal(reused.group, bystander.pid); assert.equal(reused.booked.length, 1, 'a number held by another program is not a group that has gone: the later look is still booked')
+    assert.deepEqual(reused.sent, [], 'and the program that holds the number now is signalled neither at once nor later')
+
+    const unnumbered = ending(() => true, run => { delete run.pidStart })
+    assert.equal(unnumbered.booked.length, 1); assert.deepEqual(unnumbered.sent, [], 'with no start time to compare, nothing is signalled')
+  } finally {
+    process.kill = realKill; globalThis.setTimeout = realTimeout
+    for (const pid of [...own, bystander.pid]) { try { process.kill(-pid, 'SIGKILL') } catch { /* already gone */ } }
+    c.close(); rmSync(dir, { recursive: true, force: true })
+  }
+  console.log('ok   Wave 11: the end of a run books its hard stop unless the group has already gone (ESRCH), and never signals a reused number')
+}
+
 // ---- Wave 9: a save that changes an agent's tool or its model is a switch; flags alone, or a new agent, are not
 {
   const dir = mkdtempSync(join(tmpdir(), 'crew-switched-'))

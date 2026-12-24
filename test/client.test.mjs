@@ -4980,6 +4980,36 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
       if (shows) check(`T-67 the paperwork note with ${what} is a calm amber line right after the summary`, lines[lines.indexOf(DRIFT) - 1].startsWith('In the last 24 hours: ') && notes[0].props.style.color.includes('--warn') && !notes[0].props.role && !notes[0].props.className && warningsOf(tree).length === 0, JSON.stringify(notes[0].props))
     }
 
+    // T-76: the Health button in the top bar, marked from the state alone
+    const topHealth = tree => all(all(tree).find(node => node.props?.className === 'crew-top')).filter(node => node.type === 'button' && text(node) === 'Health')
+    const marksOf = node => all(node).filter(part => part.type === 'span')
+    const STALLED = 'a worker looks stalled', PAPERWORK = 'most of the day\'s sorted work only changed notes or tests'
+    const ada = { member: 'Ada', taskId: 'T-12', runMinutes: 95, quietMinutes: 40 }, sorted = (docOrTestOnly, productCode) => ({ ...ratio, docOrTestOnly, productCode })
+    const callsBefore = healthCalls()
+    for (const [what, workHealth, name] of [
+      ['one stalled worker', { stalled: [ada], workRatio24h: sorted(0, 0) }, `Health: ${STALLED}`],
+      ['4 of 5 on paperwork', { stalled: [], workRatio24h: sorted(4, 1) }, `Health: ${PAPERWORK}`],
+      ['both at once', { stalled: [ada], workRatio24h: sorted(4, 1) }, `Health: ${STALLED}, and ${PAPERWORK}`],
+      ['exactly 60% paperwork', { stalled: [], workRatio24h: sorted(3, 2) }, undefined],
+      ['only 4 sorted tasks', { stalled: [], workRatio24h: sorted(4, 0) }, undefined],
+      ['a quiet day', { stalled: [], workRatio24h: ratio }, undefined],
+      ['no work health', undefined, undefined],
+    ]) {
+      const { draw, tree } = await openPage({ workHealth }), found = topHealth(tree), marks = marksOf(found[0])
+      check(`T-76 ${what}: one Health button, ${name ? 'with one amber mark and a name that says why' : 'with no mark'}`, found.length === 1 && found[0].props['aria-label'] === name && marks.length === (name ? 1 : 0) && marks.every(mark => mark.props.className === 'crew-dot' && mark.props['data-s'] === 'stopped'), JSON.stringify(found))
+      await poll(); draw(); await run()
+      check(`T-76 ${what}: the button and a refresh never ask for health`, healthCalls() === callsBefore, String(healthCalls()))
+      found[0].props.onClick()
+      const opened = draw()
+      check(`T-76 ${what}: the button opens the health drawer`, Boolean(healthDrawer(opened)))
+      topHealth(opened)[0].props.onClick()
+      check(`T-76 ${what}: pressing it again closes the drawer`, !healthDrawer(draw()))
+    }
+    const marked = await openPage({ workHealth: { stalled: [ada], workRatio24h: sorted(4, 1) } })
+    all(marked.tree).find(node => node.type === 'button' && text(node) === 'Settings').props.onClick()
+    const inSettings = healthButton(mount(page.SettingsPop)(all(marked.draw()).find(node => node.type === page.SettingsPop).props)); effects = []
+    check('T-76 the Collective health button in Settings carries no mark', Boolean(inSettings) && marksOf(inSettings).length === 0)
+
     // T-60: what the page asks the server after a refresh, and after a change of collective
     const stateAsks = () => asked.filter(url => /\/state\?/.test(url)), lastAsk = () => new URL(stateAsks().at(-1), 'http://box/').searchParams
     const linked = await openPage({ tag: 'tag-one' })

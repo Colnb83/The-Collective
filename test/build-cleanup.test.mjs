@@ -213,6 +213,75 @@ const builtCopies = (repo, root, count, files) => Array.from({ length: count }, 
   rmSync(repo, { recursive: true, force: true })
 }
 
+{ // ---- a copy that a part's copy is being made from is not cleaned meanwhile; when that copy ends, made or given up, it is cleaned again
+  const before = process.env.COLLECTIVE_BIG_REPO_BYTES
+  process.env.COLLECTIVE_BIG_REPO_BYTES = '-1' // every project counts as big for this block, so the part's copy is made in the background
+  const { repo } = makeRepo()
+  const { board, crew } = make()
+  try {
+    const [copy] = builtCopies(repo, crew.stateDir, 1, 5)
+    const parent = { id: 'T-1', status: 'in_review', thread: [], runs: [], copy: { ...copy, work: copy.dir } }
+    board.tasks.set(parent.id, parent)
+    const part = id => { const task = { id, parent: parent.id, cwd: repo, status: 'todo', thread: [], runs: [] }; board.tasks.set(id, task); return task }
+    const built = () => existsSync(join(copy.dir, 'target-mw/debug/deps/0.o'))
+    // the copies wait behind this, so each is still under way for as long as the test wants
+    const hold = () => { let let_go; board.copyQueue = new Promise(resolve => { let_go = resolve }); return let_go }
+
+    let release = hold()
+    const first = part('T-2')
+    assert.equal(board.copyLater(first), true, "the part's copy is made in the background, from its boss's copy")
+    assert.equal(board.copying.get(first.id).reads, copy.dir)
+    board.cleanBuildOutput(parent)
+    assert.equal(board.toClean?.size ?? 0, 0, 'nothing is queued for a copy that is being read')
+    assert.equal(board.cleanIdleBuilds(), 1); await board.buildCleaning
+    assert.ok(built(), 'and nothing is removed from it')
+    release()
+    await until(() => !board.making.has(first.id), "the part's copy to be made")
+    assert.ok(existsSync(join(first.copy.dir, 'a.txt')), 'the part has its copy'); assert.equal(first.copy.into, copy.dir)
+    assert.ok(built(), 'the build output was there all the time the copy was read')
+    age(copy.dir)
+    board.cleanBuildOutput(parent)
+    assert.equal(board.toClean.size, 1, 'once the copy is made, cleaning is queued as before')
+    await board.buildCleaning
+    assert.equal(existsSync(join(copy.dir, 'target-mw')), false, 'and the build output goes')
+
+    // a clean that was already waiting its turn when the part's copy began is held back too
+    mkdirSync(join(copy.dir, 'target-mw/debug/deps'), { recursive: true }); writeFileSync(join(copy.dir, 'target-mw/debug/deps/0.o'), ''); age(copy.dir)
+    board.cleanBuildOutput(parent)
+    release = hold()
+    const second = part('T-3')
+    assert.equal(board.copyLater(second), true)
+    await board.buildCleaning
+    assert.ok(built(), 'a clean already queued does nothing once a copy starts reading')
+    // that copy is given up instead: cleaning works again all the same
+    board.copying.get(second.id).stop.abort(); release()
+    await until(() => !board.making.has(second.id), "the part's copy to be given up")
+    assert.equal(second.copy, undefined); assert.equal(existsSync(join(crew.stateDir, 'copies', second.id)), false)
+    assert.deepEqual(readdirSync(join(crew.stateDir, 'copies')).filter(name => /\.making/.test(name)), [])
+    age(copy.dir)
+    board.cleanBuildOutput(parent); await board.buildCleaning
+    assert.equal(existsSync(join(copy.dir, 'target-mw')), false, 'after an aborted copy the boss is cleaned again')
+
+    // and after a copy that fails
+    mkdirSync(join(copy.dir, 'target-mw/debug/deps'), { recursive: true }); writeFileSync(join(copy.dir, 'target-mw/debug/deps/0.o'), ''); age(copy.dir)
+    release = hold()
+    const third = part('T-4')
+    assert.equal(board.copyLater(third), true)
+    mkdirSync(join(crew.stateDir, 'copies', third.id)) // something appears where the copy should go, so it cannot be moved into place
+    release()
+    await until(() => !board.making.has(third.id), "the part's copy to fail")
+    assert.equal(third.copy, undefined); assert.equal(board.copying.size, 0)
+    age(copy.dir)
+    board.cleanBuildOutput(parent); await board.buildCleaning
+    assert.equal(existsSync(join(copy.dir, 'target-mw')), false, 'after a failed copy the boss is cleaned again')
+    ok("a copy is not cleaned while a part's copy is being made from it, and is cleaned again once that ends")
+  } finally {
+    board.stop(); crew.stopAll(); await quiet(crew)
+    if (before === undefined) delete process.env.COLLECTIVE_BIG_REPO_BYTES; else process.env.COLLECTIVE_BIG_REPO_BYTES = before
+    rmSync(repo, { recursive: true, force: true })
+  }
+}
+
 { // ---- one huge folder yields too, stops when told, and never follows a folder swapped for a link during a pause
   const { repo } = makeRepo()
   const root = mkdtempSync(join(tmpdir(), 'huge-'))
@@ -255,4 +324,4 @@ const builtCopies = (repo, root, count, files) => Array.from({ length: count }, 
   rmSync(root, { recursive: true, force: true })
 }
 
-assert.ok(passed >= 8)
+assert.ok(passed >= 9)
