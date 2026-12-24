@@ -1,6 +1,6 @@
 // A DSH session's choice of collective: remembered across a restart of DSH, and lockable.
 // Run with: node test/session.test.mjs
-import './tidy.mjs'
+import { ownerToken } from './tidy.mjs'
 import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -23,7 +23,7 @@ const start = async () => {
     effect: make => { shutDown = make() },
   }, { stateDir: dir })
   const page = async (method, path, body) => {
-    const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), { method, url: `/crew/api/${path}`, headers: { host: '127.0.0.1:3080', 'x-crew-request': '1' }, socket: { remoteAddress: '127.0.0.1' } })
+    const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), { method, url: `/crew/api/${path}`, headers: { host: '127.0.0.1:3080', 'x-crew-request': '1', 'x-crew-owner-token': ownerToken(dir) }, socket: { remoteAddress: '127.0.0.1' } })
     let text = ''
     await handler(req, { writeHead() {}, end: chunk => { text += chunk ?? '' } })
     return JSON.parse(text || '{}')
@@ -59,9 +59,9 @@ dsh.stop()
   const agentOf = (id, parentSession) => ({ id, status: 'idle', session: { header: { parentSession } }, ctx: { tools: { register: tool => { (tools[id] ??= {})[tool.name] = tool; return () => {} } } } })
   const open = async (id, parent) => { live.set(id, agentOf(id, parent)); await on['agent/created']({ agent: live.get(id) }) }
   const close = id => { on['agent/disposed']({ agent: live.get(id) }); live.delete(id) }
-  let handler, shutDown
+  let handler, shutDown, home
   const start = async (stateDir, config = {}) => {
-    live.clear(); live.set('root', agentOf('root'))
+    live.clear(); live.set('root', agentOf('root')); home = stateDir
     await apply({
       logger: { warn() {}, info() {} }, agents: { list: () => [...live.values()], get: id => live.get(id) }, on: (name, listener) => { on[name] = listener }, get: () => undefined,
       webServer: { getOrigin: () => 'http://127.0.0.1:3080', register: entry => { handler = entry.handler; return () => {} } },
@@ -69,7 +69,7 @@ dsh.stop()
     }, { stateDir, ...config })
   }
   const page = async (method, path, body) => {
-    const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), { method, url: `/crew/api/${path}`, headers: { host: '127.0.0.1:3080', 'x-crew-request': '1' }, socket: { remoteAddress: '127.0.0.1' } })
+    const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), { method, url: `/crew/api/${path}`, headers: { host: '127.0.0.1:3080', 'x-crew-request': '1', 'x-crew-owner-token': ownerToken(home) }, socket: { remoteAddress: '127.0.0.1' } })
     let text = ''
     await handler(req, { writeHead() {}, end: chunk => { text += chunk ?? '' } })
     return JSON.parse(text || '{}')

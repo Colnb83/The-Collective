@@ -1,7 +1,7 @@
 // The /crew/api door, driven with a stand-in for DSH: who may do what. The agents are a tiny shell command that
 // writes its pass to a file and waits, so nothing real is started and the live state is never touched.
 // Run with: node test/api.test.mjs
-import './tidy.mjs'
+import { ownerToken } from './tidy.mjs'
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { Board } from '../lib/board.js'
 import { Crew } from '../lib/crew.js'
 import { Queen } from '../lib/queen.js'
-import { apply, pageVersion } from '../lib/index.js'
+import { apply, MAX_STATE_ENDED_WORKERS, pageVersion, stateWorkers } from '../lib/index.js'
 
 let passed = 0
 const ok = name => { passed++; console.log(`ok   ${name}`) }
@@ -25,10 +25,12 @@ const ctx = {
   effect: make => { shutDown = make() },
 }
 await apply(ctx, { stateDir: dir, toolCheckTimeoutMs: 400 })
+const pageToken = ownerToken(dir) // read once: this DSH has no sign-in, so the page's stand-in sends the secret made at this start
 
-/** One request. `as` is 'page' (the owner's browser), a worker's pass, or nothing (some other program on this computer). */
-const ask = async (method, path, { as, body, host = '127.0.0.1:3080', address = '127.0.0.1', origin, page = false } = {}) => {
-  const headers = { host, ...(origin ? { origin } : {}), ...(as === 'page' || page ? { 'x-crew-request': '1' } : {}), ...(as && as !== 'page' ? { 'x-crew-ticket': as } : {}) }
+/** One request. `as` is 'page' (the owner's browser), a worker's pass, or nothing (the owner's sign-in without the page's header: another site's form, or some other program).
+ * This DSH has no sign-in, so the owner's sign-in is the owner token; `token: null` leaves it out. */
+const ask = async (method, path, { as, body, host = '127.0.0.1:3080', address = '127.0.0.1', origin, page = false, token = as === undefined || as === 'page' ? pageToken : undefined, cookie } = {}) => {
+  const headers = { host, ...(origin ? { origin } : {}), ...(as === 'page' || page ? { 'x-crew-request': '1' } : {}), ...(token ? { 'x-crew-owner-token': token } : {}), ...(cookie ? { cookie } : {}), ...(as && as !== 'page' ? { 'x-crew-ticket': as } : {}) }
   const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), { method, url: `/crew/api/${path}`, headers, socket: { remoteAddress: address } })
   let status, sent = {}, text = ''
   await handler(req, { writeHead: (code, given = {}) => { status = code; sent = given }, end: chunk => { text += chunk ?? '' } })
@@ -1925,7 +1927,7 @@ for (const name of ['Boss', 'W1', 'W2']) {
   let door, stop
   await apply({ ...ctx, webServer: { getOrigin: () => 'http://127.0.0.1:3080', register: entry => { door = entry.handler; return () => {} } }, effect: make => { stop = make() } }, { stateDir: home })
   const call = async (method, path, body) => {
-    const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), { method, url: `/crew/api/${path}`, headers: { host: '127.0.0.1:3080', 'x-crew-request': '1' }, socket: { remoteAddress: '127.0.0.1' } })
+    const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), { method, url: `/crew/api/${path}`, headers: { host: '127.0.0.1:3080', 'x-crew-request': '1', 'x-crew-owner-token': ownerToken(home) }, socket: { remoteAddress: '127.0.0.1' } })
     let status, text = ''
     await door(req, { writeHead: code => { status = code }, end: chunk => { text += chunk ?? '' } })
     assert.equal(status, 200, text)
@@ -2247,7 +2249,7 @@ for (const name of ['Boss', 'W1', 'W2']) {
     // from end to end: the collective itself answers the owner, and the six lines are its own figures for that window
     const realUrl = `http://127.0.0.1:${real.address().port}`
     for (let tries = 0; ; tries++) {
-      const before = await good('GET', 'health?hours=1', { as: 'page' }), told = await command(['health', '--hours', '1'], { CREW_URL: realUrl }), after = await good('GET', 'health?hours=1', { as: 'page' })
+      const before = await good('GET', 'health?hours=1', { as: 'page' }), told = await command(['health', '--hours', '1'], { CREW_URL: realUrl, CREW_COOKIE: `crew_owner_token=${pageToken}` }) /* this DSH has no sign-in, so the owner's command carries the owner token as its cookie */, after = await good('GET', 'health?hours=1', { as: 'page' })
       assert.equal(told.code, 0, told.stderr); assert.equal(told.stderr, '')
       const said = told.stdout.split('\n'), span = 'the last 1 hour'
       assert.equal(said.length, 7); assert.equal(said[6], '')
@@ -2496,6 +2498,172 @@ const asProcess = async (names, run) => {
     })
     ok('Wave 15: a worker\'s session is refused an unknown cli and a folder outside its own, has blocked flags stripped, and the owner\'s chat is unchanged')
   } finally { stop?.(); rmSync(home, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }) }
+}
+
+{ // ---- Wave 16: the state carries every running run and the newest ended ones; ?allWorkers=1 carries all, with a tag of its own
+  assert.equal(MAX_STATE_ENDED_WORKERS, 100)
+  { // the choice itself: by when a run ended, then by its place in the list, and the list given is left alone
+    const run = (id, more = {}) => ({ id, status: 'done', parent: { kind: 'board', id: 'board' }, ...more })
+    const ids = list => list.map(worker => worker.id)
+    const few = [run('a', { endedAt: '2026-01-01T00:00:00.000Z' }), run('b', { status: 'running' })]
+    assert.equal(stateWorkers(few), few, 'a short list goes out as it is')
+    const tied = [run('t1', { endedAt: '2026-01-02T00:00:00.000Z' }), run('t2', { endedAt: '2026-01-02T00:00:00.000Z' }), run('t3', { endedAt: '2026-01-02T00:00:00.000Z' }), run('old', { endedAt: '2026-01-01T00:00:00.000Z' })]
+    const before = [...tied]
+    assert.deepEqual(ids(stateWorkers(tied, 2)), ['t2', 't3'], 'of runs that ended together the later in the list stay')
+    assert.deepEqual(tied, before, 'the list given keeps its order and its length')
+    // endedAt, then lastAt, then startedAt says how new a run is; one with no time at all is the oldest
+    const times = [run('ended', { endedAt: '2026-01-05T00:00:00.000Z', lastAt: '2026-01-01T00:00:00.000Z' }), run('last', { lastAt: '2026-01-04T00:00:00.000Z', startedAt: '2026-01-01T00:00:00.000Z' }), run('started', { startedAt: '2026-01-03T00:00:00.000Z' }), run('none'), run('early', { endedAt: '2026-01-02T00:00:00.000Z', lastAt: '2026-01-09T00:00:00.000Z' })]
+    assert.deepEqual(ids(stateWorkers(times, 3)), ['ended', 'last', 'started'])
+    assert.deepEqual(ids(stateWorkers(times, 4)), ['ended', 'last', 'started', 'early'])
+    // a running helper keeps every ended run it sits under, however old, and each is there once
+    const chain = [run('top', { endedAt: '2025-01-01T00:00:00.000Z' }), run('mid', { endedAt: '2025-01-02T00:00:00.000Z', parent: { kind: 'worker', id: 'top' } }), run('aside', { endedAt: '2025-01-03T00:00:00.000Z' }),
+      run('new', { endedAt: '2026-01-01T00:00:00.000Z' }), run('h1', { status: 'running', parent: { kind: 'worker', id: 'mid' } }), run('h2', { status: 'running', parent: { kind: 'worker', id: 'mid' } }), run('orphan', { status: 'running', parent: { kind: 'worker', id: 'gone' } })]
+    assert.deepEqual(ids(stateWorkers(chain, 1)), ['top', 'mid', 'new', 'h1', 'h2', 'orphan'])
+    assert.deepEqual(ids(stateWorkers(chain, 0)), ['top', 'mid', 'h1', 'h2', 'orphan'])
+    // a parent among the newest does not end the walk: the older run above it is kept too, and so is the one above that
+    const deep = [run('great', { endedAt: '2025-01-01T00:00:00.000Z' }), run('grand', { endedAt: '2025-01-02T00:00:00.000Z', parent: { kind: 'worker', id: 'great' } }), run('other', { endedAt: '2025-01-03T00:00:00.000Z' }),
+      run('parent', { endedAt: '2026-01-02T00:00:00.000Z', parent: { kind: 'worker', id: 'grand' } }), run('newer', { endedAt: '2026-01-03T00:00:00.000Z' }), run('child', { status: 'running', parent: { kind: 'worker', id: 'parent' } })]
+    assert.deepEqual(ids(stateWorkers(deep, 2)), ['great', 'grand', 'parent', 'newer', 'child'], 'the parent is one of the two newest, and what it sits under is still kept')
+    assert.deepEqual(ids(stateWorkers(deep, 1)), ['great', 'grand', 'parent', 'newer', 'child'])
+    // runs that sit under each other, or under themselves, are walked once and the walk ends
+    const round = [run('x', { endedAt: '2025-01-01T00:00:00.000Z' }), run('a', { endedAt: '2025-01-02T00:00:00.000Z', parent: { kind: 'worker', id: 'b' } }), run('b', { endedAt: '2025-01-03T00:00:00.000Z', parent: { kind: 'worker', id: 'a' } }),
+      run('self', { endedAt: '2025-01-04T00:00:00.000Z', parent: { kind: 'worker', id: 'self' } }), run('y', { endedAt: '2026-01-01T00:00:00.000Z' }),
+      run('under-a', { status: 'running', parent: { kind: 'worker', id: 'a' } }), run('under-self', { status: 'running', parent: { kind: 'worker', id: 'self' } }), run('own', { status: 'running', parent: { kind: 'worker', id: 'own' } })]
+    assert.deepEqual(ids(stateWorkers(round, 1)), ['a', 'b', 'self', 'y', 'under-a', 'under-self', 'own'])
+    assert.deepEqual(ids(stateWorkers(round, 0)), ['a', 'b', 'self', 'under-a', 'under-self', 'own'])
+  }
+  const c = (await good('POST', 'companies', { as: 'page', body: { name: 'W16 trim' } })).id
+  const { toolLimits } = Board.prototype
+  let board
+  Board.prototype.toolLimits = function () { board = this; return toolLimits.call(this) }
+  try { await good('GET', `health?c=${c}`, { as: 'page' }) } finally { Board.prototype.toolLimits = toolLimits }
+  const crew = board.crew, nowMs = Date.now(), stamp = ms => new Date(ms).toISOString(), month = stamp(nowMs).slice(0, 7)
+  const began = stamp(Math.max(Date.parse(`${month}-01T00:00:00.000Z`), nowMs - 3 * 3600000)) // always this month, also in the first hours of the 1st
+  const run = (id, more = {}) => ({ id, name: id, cli: 'fake', parent: { kind: 'board', id: 'board' }, root: 'board', status: 'done', startedAt: began, lastAt: stamp(nowMs), count: 0, task: 'work', ...more })
+  // two that run, put first so that their place in the list cannot save them; 130 that ended a minute apart, the
+  // oldest of them failures on a usage limit, which the newest hundred do not hold
+  const all = [run('w16-live-a', { status: 'running', member: 'Solo' }), run('w16-live-b', { status: 'running', member: 'Solo' }),
+    ...Array.from({ length: 130 }, (_, i) => run(`w16-e${i}`, { member: 'Solo', costUsd: (i + 1) / 100, endedAt: stamp(nowMs - (130 - i) * 30000), ...(i < 5 ? { status: 'failed', failedWhy: 'limit' } : {}) }))]
+  for (const worker of all) crew.workers.set(worker.id, worker)
+  const listed = crew.list().map(worker => worker.id)
+  const first = await good('GET', `state?c=${c}`, { as: 'page' })
+  assert.deepEqual(first.workers.map(worker => worker.id), ['w16-live-a', 'w16-live-b', ...Array.from({ length: 100 }, (_, i) => `w16-e${i + 30}`)], 'every running run and the hundred that ended last, in the list\'s order')
+  assert.equal(crew.workers.size, 132); assert.deepEqual(crew.list().map(worker => worker.id), listed, 'the crew keeps every run, in its order')
+  // what is counted is counted from the crew, not from what was sent
+  const spent = all.filter(worker => worker.startedAt.startsWith(month)).reduce((sum, worker) => sum + (worker.costUsd ?? 0), 0)
+  assert.equal(first.spendUsd, board.spendAll()); assert.ok(Math.abs(first.spendUsd - spent) < 1e-9, `${first.spendUsd} is all ${spent} that was spent`); assert.ok(Math.abs(spent - 85.15) < 1e-9, 'every run was started this month')
+  assert.deepEqual(first.toolLimits, board.toolLimits()); assert.equal(first.toolLimits.fake.count, 5, 'the limit failures that were not sent still count')
+  const stats = board.recentStats(), health = await good('GET', `health?c=${c}`, { as: 'page' })
+  assert.deepEqual(health.recent24h, stats); assert.equal(stats.runs, 130); assert.equal(stats.failed, 5); assert.equal(health.running, 2); assert.deepEqual(health.toolLimits, first.toolLimits)
+  // every run, when asked for: nothing of the ordinary poll is read or written by it
+  assert.deepEqual(await good('GET', `state?c=${c}&since=${first.tag}`, { as: 'page' }), { same: true, tag: first.tag })
+  const whole = await good('GET', `state?c=${c}&allWorkers=1&since=${first.tag}`, { as: 'page' })
+  assert.deepEqual(whole.workers.map(worker => worker.id), listed, 'all 132, though the ordinary tag was given'); assert.notEqual(whole.tag, first.tag)
+  assert.deepEqual(Object.keys(whole).sort(), Object.keys(first).sort()); assert.equal(whole.spendUsd, first.spendUsd)
+  assert.deepEqual(await good('GET', `state?c=${c}&since=${first.tag}`, { as: 'page' }), { same: true, tag: first.tag }, 'the ordinary poll still has what it was sent')
+  assert.deepEqual(await good('GET', `state?c=${c}&allWorkers=1&since=${whole.tag}`, { as: 'page' }), { same: true, tag: whole.tag })
+  assert.equal((await good('GET', `state?c=${c}&since=${whole.tag}`, { as: 'page' })).workers.length, 102, 'the tag of all the runs never answers the ordinary poll')
+  assert.equal((await good('GET', `state?c=${c}&allWorkers=0`, { as: 'page' })).workers.length, 102, 'only 1 asks for all')
+  assert.deepEqual(await good('GET', `state?c=${c}&since=${first.tag}`, { as: 'page' }), { same: true, tag: first.tag })
+  // a run that ends pushes the oldest one out, and the page hears of it
+  Object.assign(crew.get('w16-live-b'), { status: 'done', endedAt: stamp(nowMs + 1000) })
+  const next = await good('GET', `state?c=${c}&since=${first.tag}`, { as: 'page' })
+  assert.deepEqual(next.workers.map(worker => worker.id), ['w16-live-a', 'w16-live-b', ...Array.from({ length: 99 }, (_, i) => `w16-e${i + 31}`)])
+  // an agent's corner is cut from all the runs: its own helpers are not lost among everybody's newer ones
+  for (let i = 0; i < 3; i++) crew.workers.set(`w16-old-helper${i}`, run(`w16-old-helper${i}`, { parent: { kind: 'worker', id: 'w16-live-a' }, endedAt: stamp(nowMs - 6 * 3600000 + i) }))
+  crew.tickets.set('w16-pass', 'w16-live-a')
+  const corner = await good('GET', `state?c=${c}`, { as: 'w16-pass' })
+  assert.deepEqual(corner.workers.map(worker => worker.id), ['w16-live-a', 'w16-old-helper0', 'w16-old-helper1', 'w16-old-helper2'])
+  assert.equal((await good('GET', `state?c=${c}`, { as: 'page' })).workers.some(worker => worker.id.startsWith('w16-old-helper')), false, 'the owner\'s page has the newest hundred of all')
+  crew.tickets.delete('w16-pass'); for (const worker of crew.list()) if (worker.status === 'running') worker.status = 'done'
+  ok('the state carries every running run and the hundred ended last; ?allWorkers=1 carries all under a tag of its own; spend, limits and health count every run')
+}
+
+{ // ---- Wave 16: where DSH has no sign-in, the owner is whoever holds the secret this start made, not whoever sends the page's header
+  const home = mkdtempSync(join(tmpdir(), 'api-owner-token-')), file = join(home, 'owner-token')
+  writeFileSync(file, 'left-from-before', { mode: 0o644 })
+  let door, stop, connection
+  const start = () => apply({ ...ctx, get: name => name === 'connection' ? connection : undefined, webServer: { getOrigin: () => 'http://127.0.0.1:3080', register: entry => { door = entry.handler; return () => {} } }, effect: make => { stop = make() } }, { stateDir: home, toolCheckTimeoutMs: 400 })
+  const call = async (method, path, { body, headers = {}, peer, address = '127.0.0.1' } = {}) => {
+    const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), { method, url: `/crew/api/${path}`, headers: { host: '127.0.0.1:3080', 'x-crew-request': '1', ...headers }, socket: { remoteAddress: address } })
+    let status, text = ''
+    await door(req, { writeHead: code => { status = code }, end: chunk => { text += chunk ?? '' } }, peer)
+    return { status, value: text ? JSON.parse(text) : {} }
+  }
+  await start()
+  try {
+    const token = readFileSync(file, 'utf8')
+    assert.equal(statSync(file).mode & 0o777, 0o600)
+    assert.match(token, /^[\w-]{43}$/)
+    ok('the owner token is written at the start for the owner alone to read, and a looser file left from before is replaced')
+    const changes = [['PUT', 'settings', { budgetUsd: 1 }], ['POST', 'stop-everything', {}], ['POST', 'resume', {}], ['POST', 'queen/chat', { text: 'hello' }], ['POST', 'tasks', { title: 'x' }], ['POST', 'import', {}], ['POST', 'runners', { id: 'x', bin: 'sh' }], ['PATCH', 'agents/Boss', { paused: true }], ['POST', 'start', { cli: 'fake', prompt: 'x' }], ['POST', 'approvals', { text: 'x' }], ['POST', 'outcome', { outcome: 'failed' }], ['POST', 'voice', {}], ['POST', 'speak', { text: 'x' }], ['POST', 'goals', { title: 'x' }], ['PUT', 'models', {}], ['PUT', 'ranks', {}], ['POST', 'backups', {}], ['POST', 'copies/clean-build', {}], ['POST', 'rules/propose', { id: 'x', text: 'x', summary: 'x' }], ['POST', 'rules/adopt', { id: 'x' }], ['POST', 'escalation', {}], ['PUT', 'escalation', {}], ['POST', 'workers/x/stop', {}], ['DELETE', 'workers/x', undefined], ['POST', 'tasks/T-1/comments', { text: 'x' }], ['PATCH', 'tasks/T-1', { title: 'x' }], ['DELETE', 'tasks/T-1', undefined], ['POST', 'companies', { name: 'x' }], ['POST', 'settings/notify-test', {}], ['POST', 'tools/claude/check', {}], ['PUT', 'team', { team: [] }], ['PATCH', 'companies/main', { name: 'Mine' }], ['DELETE', 'companies/main', undefined], ['DELETE', 'builder', undefined]]
+    for (const [method, path, body] of changes) {
+      const refused = await call(method, path, { body })
+      assert.equal(refused.status, 403, `${method} ${path}`); assert.match(refused.value.error, /owner token/)
+      const bare = await call(method, path, { body, headers: { 'x-crew-request': undefined } })
+      assert.equal(bare.status, 403, `${method} ${path}, no header`); assert.match(bare.value.error, /owner token/)
+    }
+    const owned = { headers: { 'x-crew-owner-token': token } }
+    assert.equal((await call('GET', 'state', owned)).value.settings.budgetUsd, undefined)
+    ok('with no DSH sign-in, nothing is changed without the owner token, with the page header or without it')
+    const task = (await call('POST', 'tasks', { ...owned, body: { title: 'the owner\'s own' } })).value
+    assert.match(task.id, /^T-\d+$/)
+    const reads = ['state', 'state?c=main', 'runners', 'routines', 'workers/w1', 'tasks', `tasks/${task.id}`, 'search?q=owner', 'health', 'health/export', 'copies', 'backups', 'rules', 'goals', 'projects', 'export', 'queen', 'builder', 'attempt-agents', 'approvals', 'escalation', 'nothing-here']
+    for (const path of reads) for (const headers of [{}, { 'x-crew-request': undefined }, { 'x-crew-owner-token': 'nope' }, { cookie: 'crew_owner_token=nope' }]) for (const method of ['GET', 'HEAD']) {
+      const refused = await call(method, path, { headers })
+      assert.equal(refused.status, 403, `${method} ${path} ${JSON.stringify(headers)}`); assert.deepEqual(Object.keys(refused.value), ['error']); assert.match(refused.value.error, /owner token/)
+    }
+    for (const path of ['state', 'runners', 'routines', 'tasks', `tasks/${task.id}`, 'search?q=owner']) {
+      assert.equal((await call('GET', path, owned)).status, 200, path)
+      assert.equal((await call('GET', path, { headers: { cookie: `crew_owner_token=${token}` } })).status, 200, path)
+    }
+    assert.equal((await call('GET', 'state', { address: '192.168.1.9' })).value.error, 'Open DSH in this browser first')
+    assert.equal((await call('GET', 'state', { headers: { host: 'elsewhere.example:3080' } })).value.error, 'Open DSH in this browser first')
+    ok('with no DSH sign-in, nothing is read without the owner token either: not the board, the runners, the routines, a run, the tasks or a search')
+    for (const wrong of ['nope', `${token}x`, token.slice(1), token.replace(/.$/, last => last === 'A' ? 'B' : 'A'), '']) {
+      assert.equal((await call('PUT', 'settings', { body: { budgetUsd: 1 }, headers: { 'x-crew-owner-token': wrong } })).status, 403, wrong)
+      assert.equal((await call('PUT', 'settings', { body: { budgetUsd: 1 }, headers: { cookie: `crew_owner_token=${wrong}` } })).status, 403, wrong)
+      assert.equal((await call('GET', 'health', { headers: { 'x-crew-owner-token': wrong } })).status, 403, wrong)
+    }
+    assert.equal((await call('PUT', 'settings', { body: { budgetUsd: 1 }, headers: { cookie: `other_token=${token}` } })).status, 403)
+    assert.equal((await call('GET', 'state', owned)).value.settings.budgetUsd, undefined)
+    ok('a wrong owner token is refused, whatever its length, in the header and in the cookie')
+    assert.equal((await call('PUT', 'settings', { body: { budgetUsd: 2 }, headers: { 'x-crew-owner-token': token } })).status, 200)
+    assert.equal((await call('GET', 'state', owned)).value.settings.budgetUsd, 2)
+    assert.equal((await call('GET', 'health', { headers: { 'x-crew-owner-token': token } })).status, 200)
+    assert.equal((await call('PUT', 'settings', { body: { budgetUsd: 3 }, headers: { cookie: `theme=dark; crew_owner_token=${token}; other=1` } })).status, 200)
+    assert.equal((await call('GET', 'state', owned)).value.settings.budgetUsd, 3)
+    assert.equal((await call('POST', 'stop-everything', { body: {}, headers: { cookie: `crew_owner_token=${token}` } })).status, 200)
+    assert.equal((await call('POST', 'resume', { body: {}, headers: { 'x-crew-owner-token': token } })).status, 200)
+    ok('the right owner token is the owner, sent as the x-crew-owner-token header or the crew_owner_token cookie')
+    assert.equal((await call('PUT', 'settings', { body: { budgetUsd: 4 }, headers: { 'x-crew-owner-token': token }, address: '192.168.1.9' })).status, 403)
+    assert.equal((await call('PUT', 'settings', { body: { budgetUsd: 4 }, headers: { 'x-crew-owner-token': token, origin: 'http://elsewhere.example' } })).status, 403)
+    ok('the owner token does not open the door from another computer or to another site\'s page')
+    connection = { admit: () => ({ peer: {} }) }
+    assert.equal((await call('PUT', 'settings', { body: { budgetUsd: 5 }, address: '192.168.1.9' })).status, 200)
+    assert.equal((await call('GET', 'health')).status, 200)
+    connection = { admit: () => ({ rejection: 401 }) }
+    assert.equal((await call('PUT', 'settings', { body: { budgetUsd: 6 }, headers: { 'x-crew-owner-token': token } })).status, 401)
+    connection = { requestRejection: () => undefined }
+    assert.equal((await call('PUT', 'settings', { body: { budgetUsd: 7 } })).status, 200)
+    assert.equal((await call('GET', 'health')).status, 200)
+    connection = { requestRejection: () => 403 }
+    assert.equal((await call('PUT', 'settings', { body: { budgetUsd: 8 }, headers: { 'x-crew-owner-token': token } })).status, 403)
+    connection = undefined
+    assert.equal((await call('PUT', 'settings', { body: { budgetUsd: 9 }, peer: {}, address: '192.168.1.9' })).status, 200)
+    assert.equal((await call('GET', 'health', { peer: {} })).status, 200)
+    assert.equal((await call('GET', 'state', owned)).value.settings.budgetUsd, 9)
+    ok('DSH 0.3 admit, older DSH requestRejection and a signed-in peer are the owner as before, with no owner token, and DSH\'s refusal still stands')
+    stop()
+    assert.equal(existsSync(file), false)
+    ok('closing DSH removes the owner token from the disk')
+    await start()
+    const next = readFileSync(file, 'utf8')
+    assert.notEqual(next, token); assert.equal(statSync(file).mode & 0o777, 0o600)
+    assert.equal((await call('PUT', 'settings', { body: { budgetUsd: 10 }, headers: { 'x-crew-owner-token': token } })).status, 403)
+    assert.equal((await call('PUT', 'settings', { body: { budgetUsd: 10 }, headers: { 'x-crew-owner-token': next } })).status, 200)
+    ok('every start makes a new owner token, and the one before it stops working')
+  } finally { stop(); assert.equal(existsSync(file), false); rmSync(home, { recursive: true, force: true }) }
 }
 
 shutDown()

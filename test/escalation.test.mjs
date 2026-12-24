@@ -1,7 +1,7 @@
 // The owner's model ladder, driven end to end against throwaway state folders. Every "tool" here is a tiny shell or
 // node stand-in: nothing real is started, nothing leaves this computer, and no model is called. Run with:
 //   node test/escalation.test.mjs
-import './tidy.mjs'
+import { ownerToken } from './tidy.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -130,6 +130,7 @@ const startGate = async ({ stateDir, maxRunning = 12 } = {}) => {
   const ask = async (method, path, { body, ticket, page = !ticket, headers = {} } = {}) => {
     const sent = { ...headers }
     if (page) sent['x-crew-request'] = '1'
+    if (!ticket) sent['x-crew-owner-token'] = ownerToken(stateDir)
     if (ticket) sent['x-crew-ticket'] = ticket
     if (body !== undefined) sent['content-type'] = 'application/json'
     const response = await fetch(`${origin}/crew/api/${path}`, { method, headers: sent, body: body === undefined ? undefined : JSON.stringify(body) })
@@ -742,7 +743,7 @@ const startGate = async ({ stateDir, maxRunning = 12 } = {}) => {
   try {
     await apply(ctx, { stateDir: dir, toolCheckTimeoutMs: 100 })
     const ask = async (method, path, { body } = {}) => {
-      const headers = { host: '127.0.0.1:3080', 'x-crew-request': '1' }
+      const headers = { host: '127.0.0.1:3080', 'x-crew-request': '1', 'x-crew-owner-token': ownerToken(dir) }
       const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), { method, url: `/crew/api/${path}`, headers, socket: { remoteAddress: '127.0.0.1' } })
       let status, text = ''
       await handler(req, { writeHead: code => { status = code }, end: chunk => { text += chunk ?? '' } })

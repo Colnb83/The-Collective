@@ -5547,4 +5547,38 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
   } finally { globalThis.fetch = realFetch }
 }
 
+// ==== T-120: the state lists only the newest ended runs, and a run it no longer lists still opens from a link. ====
+{
+  let page, active
+  globalThis.window.__ModuleLoader__ = { load: ({ factory }) => { page = factory(() => ({ Fragment: 'fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = typeof start === 'function' ? start() : start; return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }] },
+    useRef: start => { const at = active.at++, hooks = active.hooks; if (!(at in hooks)) hooks[at] = { current: start }; return hooks[at] },
+    useEffect() {}, useMemo: make => make() })) } }
+  new Function(readFileSync(fileURLToPath(new URL('../lib/client.js', import.meta.url)), 'utf8'))()
+  const all = (node, out = []) => { if (node && typeof node === 'object') { out.push(node); for (const child of node.children ?? []) all(child, out) } return out }
+  const text = node => typeof node === 'string' || typeof node === 'number' ? String(node) : node && typeof node === 'object' ? (node.children ?? []).map(text).join('') : ''
+  const run = (id, more = {}) => ({ id, name: id, status: 'done', parent: { kind: 'board', id: 'board' }, root: 'board', startedAt: '2026-01-01T00:00:00.000Z', endedAt: '2026-01-01T00:01:00.000Z', lastAt: '2026-01-01T00:01:00.000Z', ...more })
+  const runsState = { company: 'main', companies: [{ id: 'main', name: 'Main' }], agents: [], team: [], tasks: [], sessions: [], routines: [], now: '2026-01-02T00:00:00.000Z',
+    workers: [run('w-new'), run('w-live', { status: 'running' }), run('w-queen', { name: 'Queen', member: 'Queen' })] }
+  const went = []
+  const draw = nav => { active = { hooks: [], at: 0 }; return page.RunsTab({ state: runsState, nav, go: to => went.push(to), ctx: { get: () => undefined } }) }
+  const detailOf = tree => all(tree).find(node => node.type === page.Detail)
+  check('T-120 the runs page and the run it opens are there to check', typeof page.RunsTab === 'function' && typeof page.Detail === 'function')
+  const listed = detailOf(draw({ tab: 'runs', run: 'w-new' }))
+  check('T-120 a run the state lists opens as before', listed?.props.id === 'w-new')
+  const old = draw({ tab: 'runs', run: 'w-old' }), opened = detailOf(old)
+  check('T-120 a run older than the ones the state lists still opens', opened?.props.id === 'w-old' && opened.props.key === 'w-old' && Array.isArray(opened.props.state.workers), JSON.stringify(opened?.props.id))
+  check('T-120 ... and the page does not ask to pick a run instead', !text(old).includes('Pick a run on the left'))
+  // Detail reads the run by its id and draws while it waits, with a state that does not hold the run
+  active = { hooks: [], at: 0 }
+  check('T-120 the run opened that way draws while it is being fetched', Boolean(opened) && text(page.Detail({ id: 'w-old', state: opened.props.state })).includes('Loading…'))
+  const none = draw({ tab: 'runs' })
+  check('T-120 no run named: none is open', !detailOf(none) && text(none).includes('Pick a run on the left'))
+  const hidden = draw({ tab: 'runs', run: 'w-queen' })
+  check('T-120 a run the state lists but the page leaves out stays closed', !detailOf(hidden) && text(hidden).includes('Pick a run on the left'))
+  all(old).find(node => typeof node.type === 'function' && node.props.select)?.props.select('w-live')
+  check('T-120 picking a run on the left still goes to it', JSON.stringify(went) === JSON.stringify([{ tab: 'runs', run: 'w-live' }]), JSON.stringify(went))
+}
+
 if (!process.exitCode) console.log(`${passed} checks passed`)

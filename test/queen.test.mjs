@@ -1,4 +1,4 @@
-import './tidy.mjs'
+import { ownerToken } from './tidy.mjs'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -167,7 +167,7 @@ const makeHive = async () => {
   }
 
   const ask = async (method, path, { as, body, host = '127.0.0.1:3080', address = '127.0.0.1', origin, page = false } = {}) => {
-    const headers = { host, ...(origin ? { origin } : {}), ...(as === 'page' || page ? { 'x-crew-request': '1' } : {}), ...(as && as !== 'page' ? { 'x-crew-ticket': as } : {}) }
+    const headers = { host, ...(origin ? { origin } : {}), ...(as === 'page' || page ? { 'x-crew-request': '1' } : {}), ...(as === undefined || as === 'page' ? { 'x-crew-owner-token': ownerToken(dir) } : {}), ...(as && as !== 'page' ? { 'x-crew-ticket': as } : {}) }
     const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), { method, url: `/crew/api/${path}`, headers, socket: { remoteAddress: address } })
     let status, text = ''
     await handler(req, { writeHead: code => { status = code }, end: chunk => { text += chunk ?? '' } })

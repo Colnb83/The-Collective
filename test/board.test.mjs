@@ -8,7 +8,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Crew } from '../lib/crew.js'
-import { Board, whyFailed } from '../lib/board.js'
+import { Board, MAX_THREAD, THREAD_HEAD_KEEP, trimThread, whyFailed } from '../lib/board.js'
 
 let passed = 0
 const ok = name => { passed++; console.log(`ok   ${name}`) }
@@ -4285,6 +4285,170 @@ await regression('Wave 9: a Claude agent keeps its permission for the collective
     for (const flags of [['--allowedTools', 'Read'], ['--allowed-tools', 'Read'], ['--dangerously-skip-permissions'], ['--permission-mode', 'plan'], ['--always-approve'], ['--auto'], ['--yolo'], ['-y']]) {
       assert.deepEqual(given(flags), [], `${flags[0]} is the agent's own choice of permissions, so nothing is added`)
     }
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+// ---- Wave 16: a task's thread is kept within MAX_THREAD entries
+const numbersRise = thread => thread.every((entry, at) => at === 0 || entry.n > thread[at - 1].n)
+const entryOf = (n, more = {}) => ({ n, at: '2026-01-01T00:00:00.000Z', by: 'you', kind: 'comment', text: `old ${n}`, ...more })
+const savedTask = (id, more = {}) => ({ id, title: id, description: '', status: 'done', createdBy: 'you', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', thread: [], runs: [], sessions: {}, seen: {}, ...more })
+
+await regression('Wave 16: a thread is capped at 300 entries, its first 10 and its newest 290, and counts what it let go', async () => {
+  const { crew, board } = make()
+  try {
+    assert.equal(MAX_THREAD, 300); assert.equal(THREAD_HEAD_KEEP, 10)
+    const task = board.create({ title: 'lives long', by: 'you' })
+    while (task.thread.length < MAX_THREAD) board.note(task, 'you', 'comment', `word ${task.thread.length + 1}`)
+    assert.equal(task.thread.length, 300)
+    assert.ok(!('threadTrimmed' in task), 'a thread at the limit was never trimmed, and says nothing')
+    const head = task.thread.slice(0, 10).map(entry => ({ ...entry })), all = task.thread.map(entry => entry.n)
+    const one = board.note(task, 'you', 'comment', 'word 301')
+    assert.equal(one.n, 301)
+    assert.equal(task.thread.length, 300); assert.equal(task.threadTrimmed, 1)
+    assert.deepEqual(task.thread.map(entry => entry.n), [...all.slice(0, 10), ...all.slice(11), 301], 'the eleventh entry is the one let go')
+    for (let n = 302; n <= 700; n++) {
+      const entry = board.note(task, n % 3 ? 'you' : 'board', n % 3 ? 'comment' : 'run', `word ${n}`)
+      assert.equal(entry.n, n, 'the number of a new entry goes up by one')
+      assert.equal(task.thread.length, 300)
+    }
+    assert.equal(task.threadTrimmed, 400, 'every entry let go is counted, over all the writes')
+    assert.deepEqual(task.thread.slice(0, 10), head, 'the first ten are the ones the task began with')
+    assert.deepEqual(task.thread.slice(10).map(entry => entry.n), Array.from({ length: 290 }, (_, i) => 411 + i), 'then the newest 290')
+    assert.ok(numbersRise(task.thread)); assert.equal(task.thread.at(-1).text, 'word 700')
+    assert.equal(task.thread.length + task.threadTrimmed, task.thread.at(-1).n, 'kept and let go add up to every entry ever written')
+    assert.equal(trimThread(task), 0, 'nothing more to let go'); assert.equal(task.threadTrimmed, 400)
+    assert.equal(trimThread({ thread: [] }), 0); assert.equal(trimThread({}), 0)
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('Wave 16: threadText, the task page and the summary are right on a trimmed thread', async () => {
+  const { crew, board } = make()
+  try {
+    const short = board.create({ title: 'short', by: 'you' }), task = board.create({ title: 'lives long', by: 'you' })
+    board.note(short, 'you', 'comment', 'hello')
+    for (let n = task.thread.length + 1; n <= 500; n++) board.note(task, n % 4 ? 'you' : 'board', n % 4 ? 'comment' : 'run', `word ${n} .`)
+    assert.equal(task.threadTrimmed, 200)
+    const text = board.threadText(task), lines = text.split('\n')
+    const shown = task.thread.filter(entry => entry.kind !== 'run'), headShown = task.thread.slice(0, 10).filter(entry => entry.kind !== 'run').length
+    assert.equal(lines.length, shown.length + 1, 'every kept message, and one line about the gap')
+    assert.equal(lines[headShown], '(200 older entries of this long task are no longer kept here.)', 'the gap is said where it is')
+    assert.equal(lines.filter(line => /no longer kept here/.test(line)).length, 1)
+    assert.match(lines[0], /you: /); assert.match(lines.at(-1), /word 499 \.$/)
+    assert.doesNotMatch(text, /word 50 \./); assert.doesNotMatch(text, /earlier messages? (is|are) left out/)
+    // what an agent that has already seen the start is shown has no gap in it
+    const seen = task.thread[10].n
+    assert.doesNotMatch(board.threadText(task, seen), /no longer kept here/)
+    assert.equal(board.threadText(task, seen).split('\n').length, task.thread.filter(entry => entry.n > seen && entry.kind !== 'run').length)
+    assert.equal(board.threadText(task, task.thread.at(-1).n), '')
+    assert.match(board.threadText(task, task.thread[8].n), /no longer kept here/, 'from before the gap, it is said')
+    // a short allowance cuts the start: the line about the gap is not counted as a message
+    const few = board.threadText(task, 0, 200)
+    assert.match(few, /^\(\d+ earlier messages are left out/); assert.doesNotMatch(few, /no longer kept here/)
+    const leftOut = Number(/^\((\d+) earlier/.exec(few)[1])
+    assert.equal(leftOut + few.split('\n').length - 1, shown.length, 'left out and shown add up to the messages kept')
+    assert.doesNotMatch(board.threadText(short), /no longer kept here/)
+    // one entry let go is said in the singular
+    const once = board.create({ title: 'once', by: 'you' })
+    while (!once.threadTrimmed) board.note(once, 'you', 'comment', 'again')
+    assert.match(board.threadText(once), /\(1 older entry of this long task is no longer kept here\.\)/)
+
+    const detail = board.detail(task)
+    assert.equal(detail.thread.length, 300); assert.equal(detail.threadTrimmed, 200)
+    assert.ok(!('threadTrimmed' in board.detail(short)), 'a task never trimmed has no such key on its page')
+    assert.deepEqual(Object.keys(board.summary(task)), Object.keys(board.summary(short)), 'the summary has the keys it always had')
+    assert.ok(!('threadTrimmed' in board.summary(task)))
+    assert.equal(board.summary(task).comments, task.thread.filter(entry => entry.kind === 'comment').length)
+    const before = board.summary(task).updatedAt
+    await pause(5); board.note(task, 'you', 'comment', 'one more')
+    assert.notEqual(board.summary(task).updatedAt, before, 'a new word on a full thread still renews the summary')
+    assert.ok(Buffer.byteLength(JSON.stringify(detail)) < 60_000, 'the page of a long task stays small')
+    // a snapshot carries the count, not the thread
+    const made = await board.takeBackup()
+    const kept = JSON.parse(readFileSync(join(board.backupDir, made.filename), 'utf8')).tasks.find(entry => entry.id === task.id)
+    assert.equal(kept.threadTrimmed, 201); assert.ok(!('thread' in kept))
+    assert.equal(board.verifyBackup(made.filename).ok, true)
+  } finally { board.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('Wave 16: the count of entries let go is saved, read back and carried on', async () => {
+  const { crew, board, dir } = make()
+  let second, third
+  try {
+    const short = board.create({ title: 'short', by: 'you' }), task = board.create({ title: 'lives long', by: 'you' })
+    for (let n = task.thread.length + 1; n <= 450; n++) board.note(task, 'you', 'comment', `word ${n}`)
+    board.saveNow(); board.stop()
+    const onDisk = JSON.parse(readFileSync(join(dir, 'board.json'), 'utf8')).tasks
+    assert.equal(onDisk.find(entry => entry.id === task.id).threadTrimmed, 150)
+    assert.equal(onDisk.find(entry => entry.id === task.id).thread.length, 300)
+    assert.ok(!('threadTrimmed' in onDisk.find(entry => entry.id === short.id)), 'a short task is saved as it always was')
+    second = new Board(new Crew({ stateDir: dir }))
+    const again = second.get(task.id)
+    assert.equal(again.threadTrimmed, 150, 'reading it back lets nothing more go'); assert.equal(again.thread.length, 300)
+    assert.deepEqual(again.thread, task.thread)
+    assert.ok(!('threadTrimmed' in second.get(short.id)))
+    for (let n = 451; n <= 500; n++) assert.equal(second.note(again, 'you', 'comment', `word ${n}`).n, n)
+    assert.equal(again.threadTrimmed, 200); assert.ok(numbersRise(again.thread))
+    second.saveNow(); second.stop()
+    third = new Board(new Crew({ stateDir: dir }))
+    assert.equal(third.get(task.id).threadTrimmed, 200); assert.equal(third.get(task.id).thread.length, 300)
+    assert.equal(third.get(task.id).thread.at(-1).n, 500)
+    assert.match(third.threadText(third.get(task.id)), /\(200 older entries of this long task are no longer kept here\.\)/)
+  } finally { board.stop(); second?.stop(); third?.stop(); crew.stopAll(); await quiet(crew) }
+})
+
+await regression('Wave 16: a board saved before the limit has its long threads trimmed when it is read', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-check-'))
+  const thread = length => Array.from({ length }, (_, i) => entryOf(i + 1, i % 5 === 4 ? { by: 'board', kind: 'run', text: 'started working' } : {}))
+  writeFileSync(join(dir, 'workers.json'), JSON.stringify([{ id: 'w1', name: 'w1', cli: 'fake', member: 'Lone', parent: { kind: 'board', id: 'board' }, root: 'board', status: 'running', startedAt: '2026-01-01T00:00:00.000Z', count: 0, task: 'work' }]))
+  writeFileSync(join(dir, 'board.json'), JSON.stringify({ counter: 5, approvals: [], tasks: [
+    savedTask('T-1', { thread: thread(1000) }), savedTask('T-2', { thread: thread(300) }), savedTask('T-3', { thread: thread(12) }),
+    savedTask('T-4', { thread: thread(650), threadTrimmed: 40 }),
+    // its run was going when DSH stopped: the board says so on the thread as it loads, which takes it over the limit
+    savedTask('T-5', { status: 'in_progress', assignee: 'Lone', activeRun: 'w1', runs: ['w1'], thread: thread(300) }),
+  ] }))
+  const crew = new Crew({ stateDir: dir, maxRunning: 0 }), board = new Board(crew)
+  try {
+    const old = board.get('T-1')
+    assert.equal(old.thread.length, 300); assert.equal(old.threadTrimmed, 700)
+    assert.deepEqual(old.thread.map(entry => entry.n), [...Array.from({ length: 10 }, (_, i) => i + 1), ...Array.from({ length: 290 }, (_, i) => 711 + i)])
+    assert.equal(old.thread[0].text, 'old 1'); assert.equal(old.thread.at(-2).text, 'old 999')
+    assert.equal(board.note(old, 'you', 'comment', 'after the restart').n, 1001); assert.equal(old.threadTrimmed, 701)
+    assert.match(board.threadText(old), /\(701 older entries of this long task are no longer kept here\.\)/)
+    for (const id of ['T-2', 'T-3']) assert.ok(!('threadTrimmed' in board.get(id)), `${id} was within the limit and is left as it was`)
+    assert.equal(board.get('T-2').thread.length, 300); assert.equal(board.get('T-3').thread.length, 12)
+    assert.equal(board.get('T-4').thread.length, 300); assert.equal(board.get('T-4').threadTrimmed, 390, 'added to what was counted before')
+    const cut = board.get('T-5')
+    assert.equal(cut.thread.length, 300); assert.equal(cut.threadTrimmed, 1)
+    assert.match(cut.thread.at(-1).text, /cut off when DSH restarted/); assert.equal(cut.thread.at(-1).n, 301)
+    assert.ok(board.list().every(task => numbersRise(task.thread)))
+    assert.equal(board.detail(old).threadTrimmed, 701); assert.equal(board.summary(old).comments, old.thread.filter(entry => entry.kind === 'comment').length)
+    board.saveNow()
+    const saved = JSON.parse(readFileSync(join(dir, 'board.json'), 'utf8')).tasks
+    assert.deepEqual(saved.map(task => [task.thread.length, task.threadTrimmed]), [[300, 701], [300, undefined], [12, undefined], [300, 390], [300, 1]])
+  } finally { board.stop(); crew.stopAll(); await quiet(crew); rmSync(dir, { recursive: true, force: true }) }
+})
+
+await regression('Wave 16: an unanswered question, what an agent has seen and the run limit still work on a trimmed thread', async () => {
+  const { crew, board } = make({ seconds: 0.05 })
+  try {
+    crew.setMaxRunning?.(0)
+    const task = board.create({ title: 'asks late', by: 'you' })
+    for (let n = task.thread.length + 1; n <= 400; n++) board.note(task, 'board', 'event', `word ${n}`)
+    task.assignee = 'Lone'
+    board.ask({ by: 'Lone', taskId: task.id, text: 'which way?' })
+    assert.ok(task.threadTrimmed > 100)
+    await pause(5)
+    assert.equal(board.waitingOnQuestion(task), true, 'its question is on the kept part of the thread')
+    for (let i = 0; i < 320; i++) board.note(task, 'Lone', 'comment', `thinking ${i}`)
+    assert.ok(!task.thread.some(entry => entry.kind === 'ask'), 'the question itself has been let go')
+    assert.equal(board.waitingOnQuestion(task), true, 'the time it was asked still tells what came after it')
+    board.note(task, 'Boss', 'comment', 'go left')
+    assert.equal(board.waitingOnQuestion(task), false, 'someone else has spoken since')
+    // an agent that had seen up to an entry since let go is shown everything newer that is kept, with no gap line
+    task.seen.Lone = task.thread[10].n - 5
+    const text = board.threadText(task, task.seen.Lone)
+    assert.doesNotMatch(text, /no longer kept here/); assert.match(text, /go left$/)
+    assert.equal(text.split('\n').length, 290)
   } finally { board.stop(); crew.stopAll(); await quiet(crew) }
 })
 

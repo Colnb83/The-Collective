@@ -1,6 +1,6 @@
 // A board of thousands of tasks: the index of parts, the monthly totals, and the status answer when nothing has changed.
 // Run with: node test/scale.test.mjs
-import './tidy.mjs'
+import { ownerToken } from './tidy.mjs'
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
 import fs, { existsSync, mkdirSync, mkdtempSync, promises, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -8,7 +8,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { Board, STATUSES } from '../lib/board.js'
+import { Board, MAX_THREAD, STATUSES, THREAD_HEAD_KEEP } from '../lib/board.js'
 import { Crew } from '../lib/crew.js'
 import { apply } from '../lib/index.js'
 import { writeJson, writeJsonAsync } from '../lib/store.js'
@@ -172,8 +172,9 @@ const save = (dir, file, value) => writeFileSync(join(dir, file), JSON.stringify
     logger: { warn() {}, info() {} }, agents: { list: () => [], get: () => undefined }, on() {}, get: () => undefined,
     webServer: { getOrigin: () => 'http://127.0.0.1:3080', register: entry => { handler = entry.handler; return () => {} } }, effect: make => { shutDown = make() },
   }, { stateDir: dir, toolCheckTimeoutMs: 400 })
+  const pageToken = ownerToken(dir)
   const ask = async (method, path, { body, pass, headers: more, expect = 200 } = {}) => {
-    const headers = { host: '127.0.0.1:3080', ...(pass ? { 'x-crew-ticket': pass } : { 'x-crew-request': '1' }), ...more }
+    const headers = { host: '127.0.0.1:3080', ...(pass ? { 'x-crew-ticket': pass } : { 'x-crew-request': '1', 'x-crew-owner-token': pageToken }), ...more }
     let text = '', status
     await handler(Object.assign(Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []), { method, url: `/crew/api/${path}`, headers, socket: { remoteAddress: '127.0.0.1' } }), { writeHead: code => { status = code }, end: chunk => { text += chunk ?? '' } })
     assert.equal(status, expect, text)
@@ -983,6 +984,137 @@ const megabytes = 'x'.repeat(4 << 20)
   assert.deepEqual(leftovers(dir), [])
   crew.close(); rmSync(dir, { recursive: true, force: true })
   ok('the board: after stop() has returned, no save of any kind writes board.json')
+}
+
+{ // ---- the state of a crew with 2,000 ended runs carries a hundred of them; everything counted still counts them all
+  const dir = mkdtempSync(join(tmpdir(), 'scale-trim-'))
+  const nowMs = Date.now(), stamp = ms => new Date(ms).toISOString(), month = stamp(nowMs).slice(0, 7)
+  const began = stamp(Math.max(Date.parse(`${month}-01T00:00:00.000Z`), nowMs - 20 * 3600000)) // always this month, also on the 1st
+  const run = (id, more = {}) => runOf(id, { member: 'W1', startedAt: began, lastAt: stamp(nowMs), ...more })
+  // five that will run, first in the file; then 2,000 that ended half a minute apart over the last 17 hours. Some
+  // failed on a usage limit within the last two hours, but before the newest hundred.
+  const live = ['r0', 'r1', 'r2', 'r3', 'r4']
+  const ended = Array.from({ length: 2000 }, (_, i) => run(`e${i}`, { member: i % 2 ? 'W1' : 'W2', costUsd: i / 1000, endedAt: stamp(nowMs - (2000 - i) * 30000),
+    ...(i % 3 === 0 ? { status: 'failed', failedWhy: i >= 1800 && i < 1860 ? 'limit' : 'crash' } : i % 7 === 0 ? { status: 'stopped' } : {}) }))
+  save(dir, 'team.json', [{ name: 'W1', cli: 'fake' }, { name: 'W2', cli: 'fake' }])
+  save(dir, 'workers.json', [...live.map(id => run(id, id === 'r4' ? { parent: { kind: 'worker', id: 'e3' } } : {})), ...ended])
+  const boards = new Set(), agents = Board.prototype.agents
+  Board.prototype.agents = function () { boards.add(this); return agents.call(this) }
+  let handler, shutDown
+  await apply({
+    logger: { warn() {}, info() {} }, agents: { list: () => [], get: () => undefined }, on() {}, get: () => undefined,
+    webServer: { getOrigin: () => 'http://127.0.0.1:3080', register: entry => { handler = entry.handler; return () => {} } }, effect: make => { shutDown = make() },
+  }, { stateDir: dir, toolCheckTimeoutMs: 400 })
+  const pageToken = ownerToken(dir)
+  const ask = async path => {
+    let text = '', status
+    await handler(Object.assign(Readable.from([]), { method: 'GET', url: `/crew/api/${path}`, headers: { host: '127.0.0.1:3080', 'x-crew-request': '1', 'x-crew-owner-token': pageToken }, socket: { remoteAddress: '127.0.0.1' } }), { writeHead: code => { status = code }, end: chunk => { text += chunk ?? '' } })
+    assert.equal(status, 200, text)
+    return { value: JSON.parse(text), bytes: Buffer.byteLength(text) }
+  }
+  await ask('state')
+  Board.prototype.agents = agents
+  const board = [...boards][0], crew = board.crew
+  for (const id of live) Object.assign(crew.get(id), { status: 'running', endedAt: undefined })
+  assert.equal(crew.workers.size, 2005)
+  const listed = crew.list().map(worker => worker.id)
+  const spent = crew.list().filter(worker => worker.startedAt.startsWith(month)).reduce((sum, worker) => sum + (worker.costUsd ?? 0), 0)
+  const limits = board.toolLimits(), spend = board.spendAll(), stats = board.recentStats()
+  assert.equal(limits.fake.count, 20); assert.ok(Math.abs(spend - spent) < 1e-6); assert.ok(Math.abs(spent - 1999) < 1e-6, 'every run was started this month'); assert.equal(stats.runs, 2000)
+
+  const trimmed = await ask('state'), ids = trimmed.value.workers.map(worker => worker.id)
+  // the five running, the ended run that a running helper sits under, and the hundred that ended last: in the crew's order
+  assert.deepEqual(ids, ['r0', 'r1', 'r2', 'r3', 'r4', 'e3', ...Array.from({ length: 100 }, (_, i) => `e${1900 + i}`)])
+  assert.equal(trimmed.value.workers.filter(worker => worker.status === 'running').length, 5)
+  const whole = await ask('state?allWorkers=1')
+  assert.deepEqual(whole.value.workers.map(worker => worker.id), listed)
+  const size = value => Buffer.byteLength(JSON.stringify(value.workers))
+  assert.ok(size(trimmed.value) * 15 < size(whole.value), `${size(trimmed.value)} bytes of runs instead of ${size(whole.value)}`)
+  assert.ok(whole.bytes - trimmed.bytes > size(whole.value) * 0.9, 'the answer is smaller by the runs left out')
+  // nothing in memory moved, and all that is counted is counted from every run
+  assert.equal(crew.workers.size, 2005); assert.deepEqual(crew.list().map(worker => worker.id), listed)
+  assert.deepEqual(board.toolLimits(), limits); assert.equal(board.spendAll(), spend)
+  for (const { value } of [trimmed, whole]) { assert.equal(value.spendUsd, spend); assert.deepEqual(value.toolLimits, limits); assert.equal(value.agents.reduce((sum, agent) => sum + agent.spendUsd, 0).toFixed(6), spend.toFixed(6)) }
+  const counted = board.recentStats(), health = (await ask('health')).value
+  assert.deepEqual(health.recent24h, counted); assert.deepEqual({ ...counted, windowMs: 0 }, { ...stats, windowMs: 0 }, 'the last day still counts all 2,000')
+  assert.equal(health.recent24h.runs, 2000); assert.equal(health.recent24h.failed, 667); assert.equal(health.running, 5); assert.deepEqual(health.toolLimits, limits)
+  // the two answers have their own tags, and neither is taken for the other
+  assert.notEqual(whole.value.tag, trimmed.value.tag)
+  assert.deepEqual((await ask(`state?since=${trimmed.value.tag}`)).value, { same: true, tag: trimmed.value.tag })
+  assert.equal((await ask(`state?allWorkers=1&since=${trimmed.value.tag}`)).value.workers.length, 2005)
+  assert.deepEqual((await ask(`state?allWorkers=1&since=${whole.value.tag}`)).value, { same: true, tag: whole.value.tag })
+  assert.deepEqual((await ask(`state?since=${trimmed.value.tag}`)).value, { same: true, tag: trimmed.value.tag }, 'asking for all left the ordinary poll as it was')
+  assert.equal((await ask(`state?since=${whole.value.tag}`)).value.workers.length, 106)
+  // a run that left the page still tells it when its figures change: the stamp reads every run
+  crew.get('e5').costUsd = 9
+  const moved = (await ask(`state?since=${trimmed.value.tag}`)).value
+  assert.equal(moved.same, undefined); assert.equal(moved.workers.length, 106); assert.equal(moved.spendUsd, board.spendAll()); assert.ok(moved.spendUsd > spend + 8)
+  for (const id of live) crew.get(id).status = 'done'
+  await shutDown(); rmSync(dir, { recursive: true, force: true })
+  ok('2,000 ended runs: the state carries the running ones and the newest hundred, a fifteenth of the bytes; the crew, the spend, the limits and health count them all')
+}
+
+{ // ---- a task that lives for months: thousands of comments and runs, and a thread that stays small
+  const dir = mkdtempSync(join(tmpdir(), 'scale-thread-'))
+  const file = join(dir, 'board.json'), words = 'x'.repeat(400)
+  const entry = n => ({ n, at, by: n % 3 ? 'W1' : 'board', kind: n % 3 ? 'comment' : 'run', text: n % 3 ? `report ${n} ${words}` : 'started working' })
+  // T-2 was saved before there was a limit, with 2,500 entries; the other 6,000 tasks are ordinary
+  const tasks = Array.from({ length: 6000 }, (_, i) => taskOf(i + 1, i < 20 ? undefined : `T-${Math.floor(i / 5)}`))
+  tasks[1].thread = Array.from({ length: 2500 }, (_, i) => entry(i + 1))
+  save(dir, 'board.json', { tasks, counter: tasks.length })
+  const legacyBytes = Buffer.byteLength(JSON.stringify(tasks[1]))
+  const crew = new Crew({ stateDir: dir, maxRunning: 0 }), board = new Board(crew)
+  const long = board.get('T-2')
+  assert.equal(long.thread.length, MAX_THREAD, 'trimmed as the board was read'); assert.equal(long.threadTrimmed, 2200)
+  const head = long.thread.slice(0, THREAD_HEAD_KEEP).map(item => item.n)
+  assert.deepEqual(head, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+  // 2,400 more comments and runs, as months of work would add
+  let last = long.thread.at(-1).n
+  const began = performance.now()
+  for (let i = 0; i < 2400; i++) {
+    const made = board.note(long, i % 3 ? 'W1' : 'board', i % 3 ? 'comment' : 'run', i % 3 ? `report ${i} ${words}` : 'started working')
+    assert.equal(made.n, ++last, 'the number of each new entry goes up by one')
+    assert.ok(long.thread.length <= MAX_THREAD)
+  }
+  const writing = performance.now() - began
+  assert.ok(writing < 2000, `2,400 entries on a full thread took ${Math.round(writing)} ms`)
+  assert.equal(long.thread.length, MAX_THREAD); assert.equal(long.threadTrimmed, 4600); assert.equal(last, 4900)
+  assert.deepEqual(long.thread.slice(0, THREAD_HEAD_KEEP).map(item => item.n), head, 'the opening of the task is still there')
+  assert.deepEqual(long.thread.slice(THREAD_HEAD_KEEP).map(item => item.n), Array.from({ length: MAX_THREAD - THREAD_HEAD_KEEP }, (_, i) => 4611 + i), 'and its newest 290')
+  for (const task of board.list()) if (task !== long) assert.ok(!('threadTrimmed' in task), `${task.id} was never trimmed`)
+
+  // the task, its page and the board file are all small, and quick to write out
+  const taskBytes = Buffer.byteLength(JSON.stringify(long))
+  assert.ok(taskBytes < 200_000, `the task is ${taskBytes} bytes`)
+  assert.ok(taskBytes * 5 < legacyBytes, `${taskBytes} bytes now, ${legacyBytes} as it was saved`)
+  const timed = work => { const from = performance.now(); const value = work(); return [value, performance.now() - from] }
+  const [page, pageMs] = timed(() => JSON.stringify(board.detail(long)))
+  assert.ok(Buffer.byteLength(page) < 250_000 && pageMs < 100, `the page of the task: ${Buffer.byteLength(page)} bytes in ${Math.round(pageMs)} ms`)
+  assert.equal(JSON.parse(page).thread.length, MAX_THREAD); assert.equal(JSON.parse(page).threadTrimmed, 4600)
+  const [text, textMs] = timed(() => board.threadText(long))
+  assert.ok(text.length < 62_000 && textMs < 100, `threadText: ${text.length} characters in ${Math.round(textMs)} ms`)
+  assert.match(text, /report 2399 /)
+  const [whole, wholeMs] = timed(() => JSON.stringify(board.toSave()))
+  assert.ok(wholeMs < 1000, `the whole board as text took ${Math.round(wholeMs)} ms`)
+  const [, saveMs] = timed(() => board.saveNow())
+  assert.ok(saveMs < 2000, `saving the board took ${Math.round(saveMs)} ms`)
+  const onDisk = readFileSync(file, 'utf8')
+  assert.ok(Buffer.byteLength(onDisk) < Buffer.byteLength(whole) * 1.5 + 1000)
+  const others = Buffer.byteLength(JSON.stringify(tasks.filter(task => task.id !== 'T-2')))
+  assert.ok(Buffer.byteLength(onDisk) < others * 1.5 + 250_000, `board.json is ${Buffer.byteLength(onDisk)} bytes: the long task adds no more than a bounded thread`)
+  const saved = JSON.parse(onDisk).tasks.find(task => task.id === 'T-2')
+  assert.equal(saved.thread.length, MAX_THREAD); assert.equal(saved.threadTrimmed, 4600)
+  assert.equal(JSON.parse(onDisk).tasks.filter(task => 'threadTrimmed' in task).length, 1)
+  board.stop()
+
+  // read again: nothing more is let go, the numbering carries on, and the summary of the task is as before
+  const [again, loadMs] = timed(() => new Board(new Crew({ stateDir: dir, maxRunning: 0 })))
+  assert.ok(loadMs < 3000, `reading the board back took ${Math.round(loadMs)} ms`)
+  assert.deepEqual(again.get('T-2').thread, long.thread); assert.equal(again.get('T-2').threadTrimmed, 4600)
+  assert.deepEqual(again.summary(again.get('T-2')), board.summary(long))
+  assert.equal(again.note(again.get('T-2'), 'you', 'comment', 'still here').n, 4901); assert.equal(again.get('T-2').threadTrimmed, 4601)
+  again.stop(); crew.close?.(); rmSync(dir, { recursive: true, force: true })
+  ok('a task with 4,900 comments and runs keeps a thread of 300, counts the 4,600 let go, and leaves board.json small and quick to write')
 }
 
 
