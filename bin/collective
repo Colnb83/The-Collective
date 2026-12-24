@@ -18,24 +18,28 @@
 //   collective goals                the collective's goals and projects
 //   collective rule status          what this run has learned from the owner's corrections
 //   collective rule propose --summary "..." --id name --text "the rule"
+// For the owner, in a terminal of their own (no worker's pass; CREW_URL if the collective is not at http://127.0.0.1:3080):
+//   collective health [--hours N]   six lines on how the collective is doing now and over the last N hours (1 to 168, the last day if not given)
 const { CREW_URL: url, CREW_TICKET: token, CREW_WORKER_ID: parent, CREW_TASK_ID: currentTask } = process.env
 const fail = message => { console.error(`collective: ${message}`); process.exit(2) }
 const [verb, ...rest] = process.argv.slice(2)
 if (!verb || verb === '-h' || verb === '--help') {
-  console.log('collective run <cli> [--name N] [--role R] [--model M] [--as MEMBER] [--cwd DIR] [--no-wait] "<task>" [-- extra flags]\ncollective sh [--name N] [--role R] "<shell command>"\ncollective wait <id>\ncollective stop <id>\ncollective comment "text" [--task T-3]\ncollective status done|in_review|blocked [--note "why"] [--task T-3]\ncollective outcome cannot-do|failed [--task T-3]\ncollective task new --to AGENT "title" [--body "details"]\ncollective task show T-3\ncollective tasks\ncollective search "words"\ncollective merge T-3\ncollective ask "question for the owner"\ncollective goals\ncollective rule status\ncollective rule propose --summary "what you got wrong" --id short-name --text "the rule"')
+  console.log('collective run <cli> [--name N] [--role R] [--model M] [--as MEMBER] [--cwd DIR] [--no-wait] "<task>" [-- extra flags]\ncollective sh [--name N] [--role R] "<shell command>"\ncollective wait <id>\ncollective stop <id>\ncollective comment "text" [--task T-3]\ncollective status done|in_review|blocked [--note "why"] [--task T-3]\ncollective outcome cannot-do|failed [--task T-3]\ncollective task new --to AGENT "title" [--body "details"]\ncollective task show T-3\ncollective tasks\ncollective search "words"\ncollective merge T-3\ncollective ask "question for the owner"\ncollective goals\ncollective rule status\ncollective rule propose --summary "what you got wrong" --id short-name --text "the rule"\ncollective health [--hours N]')
   process.exit(0)
 }
-if (!url || !token || !parent) fail('this command only works inside a worker started by the DSH crew add-on')
+// The owner's summary is the one command that is not a worker's: a pass of any kind is turned away before anything is asked.
+if (verb === 'health' && token !== undefined) fail('This summary is for the owner. A worker\'s pass cannot see how the collective is doing.')
+if (verb !== 'health' && (!url || !token || !parent)) fail('this command only works inside a worker started by the DSH crew add-on')
 const unreachable = () => fail('The collective could not be reached. It may be stopped or still starting.')
 const refusals = { 400: 'That request was not accepted.', 403: 'That is not allowed.' }
 /** An error worth showing as it is: one short line of words, not raw data or a stack trace. */
 const isPlain = text => typeof text === 'string' && text.trim() !== '' && text.length <= 500 && !/[\r\n{}]|Unhandled/.test(text)
-const call = async (path, method = 'GET', body) => {
-  const response = await fetch(`${url}/crew/api/${path}`, { method, headers: { 'x-crew-ticket': token, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined }).catch(unreachable)
+const answered = async response => {
   const value = await response.json().catch(error => error instanceof SyntaxError ? {} : unreachable())
   if (!response.ok) fail(isPlain(value?.error) ? value.error : refusals[response.status] ?? `The request failed (${response.status}).`)
   return value
 }
+const call = async (path, method = 'GET', body) => answered(await fetch(`${url}/crew/api/${path}`, { method, headers: { 'x-crew-ticket': token, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined }).catch(unreachable))
 const wait = async id => {
   for (;;) {
     const report = await call(`workers/${id}/wait?s=45`)
@@ -46,7 +50,29 @@ const wait = async id => {
     }
   }
 }
-if (verb === 'wait') await wait(rest[0] || fail('which worker?'))
+if (verb === 'health') {
+  // The window as the collective reads it: a number is held within an hour and a week, and anything else is the last day.
+  let hours = 24
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] !== '--hours' || ++i >= rest.length) fail('usage: collective health [--hours N]')
+    const asked = rest[i].trim() ? Number(rest[i]) : NaN
+    hours = Number.isFinite(asked) ? Math.min(168, Math.max(1, asked)) : 24
+  }
+  const { CREW_COOKIE: cookie } = process.env
+  const health = await answered(await fetch(`${url || 'http://127.0.0.1:3080'}/crew/api/health?hours=${hours}`, { headers: { 'x-crew-request': '1', ...(cookie ? { cookie } : {}) } }).catch(unreachable))
+  const span = hours === 1 ? 'the last 1 hour' : hours === 168 ? 'the last 7 days' : `the last ${hours} hours`
+  const money = value => !value ? '$0' : value < 0.995 ? `$${value.toFixed(value < 0.01 ? 4 : 3)}` : `$${value.toFixed(2)}` // as the page writes it
+  const stalled = (health.stalled ?? []).map(worker => worker?.member || 'a worker'), { runs = 0, done = 0, costUsd } = health.recent24h ?? {}
+  const { docOrTestOnly: notes = 0, productCode = 0 } = health.workHealth?.workRatio24h ?? {}, sorted = notes + productCode
+  console.log([
+    `Running: ${health.running} of ${health.maxRunning}.`,
+    `Blocked: ${health.blocked}.`,
+    `Stalled workers: ${stalled.length ? stalled.join(', ') : 'none'}.`,
+    runs ? `Reliability: ${done} of ${runs} runs succeeded in ${span}.` : `Reliability: no runs finished in ${span}.`,
+    `Cost: ${money(costUsd)} in ${span}.`,
+    sorted ? `Paperwork: ${notes} of ${sorted} sorted tasks in ${span} only changed notes or tests.` : `Paperwork: no sorted tasks in ${span}.`,
+  ].join('\n'))
+} else if (verb === 'wait') await wait(rest[0] || fail('which worker?'))
 else if (verb === 'stop') console.log(JSON.stringify(await call(`workers/${rest[0] || fail('which worker?')}/stop`, 'POST')))
 else if (verb === 'run' || verb === 'sh') {
   const request = { parent, cwd: process.cwd() }

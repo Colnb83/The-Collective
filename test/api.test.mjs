@@ -2118,6 +2118,147 @@ for (const name of ['Boss', 'W1', 'W2']) {
   ok('Wave 13: the owner downloads the health figures as a named file; a worker, another program and another origin are refused, and health is unchanged')
 }
 
+{ // ---- Wave 14: health and its report take a window of 1 to 168 hours, and the owner's command prints six lines for it
+  const c = (await good('POST', 'companies', { as: 'page', body: { name: 'W14 window' } })).id
+  const ticket = join(dir, 'w14.ticket'), { toolLimits } = Board.prototype
+  let board
+  Board.prototype.toolLimits = function () { board = this; return toolLimits.call(this) }
+  try { await good('GET', `health?c=${c}`, { as: 'page' }) } finally { Board.prototype.toolLimits = toolLimits }
+  await good('POST', `runners?c=${c}`, { as: 'page', body: { id: 'w14hold', bin: 'sh', argv: ['-c', `echo "$CREW_TICKET" > "${ticket}"; sleep 20`, '{prompt}'] } })
+  await good('PUT', `team?c=${c}`, { as: 'page', body: { team: [{ name: 'Watcher', cli: 'w14hold', access: 'full' }] } })
+  await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'watch', assignee: 'Watcher', cwd: dir } })
+  await until(() => existsSync(ticket) && readFileSync(ticket, 'utf8').trim(), 'the run to start')
+  const worker = readFileSync(ticket, 'utf8').trim()
+  const healthKeys = ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth', 'teamBalance', 'activeCopies']
+  const ago = minutes => new Date(Date.now() - minutes * 60000).toISOString()
+  // A run that ended about two hours ago and one that failed three days ago; a task of notes and one of product code, both sorted two hours ago.
+  const runs = [['w14-two-hours', 'done', ago(120), 0.25], ['w14-three-days', 'failed', ago(3 * 24 * 60), 2]]
+  for (const [id, status, endedAt, costUsd] of runs) board.crew.workers.set(id, { id, name: id, cli: 'w14tool', status, startedAt: endedAt, endedAt, costUsd, parent: {} })
+  for (const [title, changedFiles] of [['notes', ['docs/a.md']], ['product', ['lib/a.js']]]) {
+    const made = await good('POST', `tasks?c=${c}`, { as: 'page', body: { title } })
+    await good('PATCH', `tasks/${made.id}?c=${c}`, { as: 'page', body: { status: 'done' } })
+    Object.assign(board.tasks.get(made.id), { updatedAt: ago(120), changedFiles })
+  }
+  try {
+    const read = async (query = '') => good('GET', `health?c=${c}${query}`, { as: 'page' })
+    const figures = ({ recent24h, workHealth }) => ({ recent24h, work: workHealth.workRatio24h })
+    const [hour, day, week, plain] = await Promise.all([read('&hours=1'), read('&hours=24'), read('&hours=168'), read()])
+    // one hour and one day disagree about the run and the tasks of two hours ago
+    assert.equal(hour.recent24h.windowMs, 3600000); assert.equal(hour.recent24h.runs, 0); assert.equal(hour.workHealth.workRatio24h.total, 0)
+    assert.equal(day.recent24h.windowMs, 86400000); assert.equal(day.recent24h.runs, 1); assert.equal(day.recent24h.done, 1); assert.equal(day.recent24h.costUsd, 0.25)
+    assert.deepEqual(day.workHealth.workRatio24h, { total: 2, done: 2, cancelled: 0, blocked: 0, inReview: 0, docOrTestOnly: 1, productCode: 1 })
+    assert.equal(week.recent24h.windowMs, 604800000); assert.equal(week.recent24h.runs, 2); assert.equal(week.recent24h.failed, 1); assert.equal(week.recent24h.costUsd, 2.25)
+    assert.deepEqual(figures(plain), figures(day), 'a request with no hours gives the numbers of the last day, as before')
+    assert.deepEqual(figures(plain), { recent24h: JSON.parse(JSON.stringify(board.recentStats())), work: board.workHealth().workRatio24h })
+    for (const answer of [hour, day, week, plain]) { assert.deepEqual(Object.keys(answer), healthKeys, 'the window adds no key'); assert.equal(answer.running, 1) }
+    assert.equal((await read('&hours=1.5')).recent24h.runs, 0, 'an hour and a half is not rounded up to two'); assert.equal((await read('&hours=2.5')).recent24h.runs, 1)
+    // the clamps and the values that are not a number, read the same way by both addresses
+    const windows = [['', 24], ['&hours=', 24], ['&hours=%20', 24], ['&hours=foo', 24], ['&hours=Infinity', 24], ['&hours=-Infinity', 24], ['&hours=NaN', 24],
+      ['&hours=0', 1], ['&hours=-5', 1], ['&hours=1', 1], ['&hours=1.5', 1.5], ['&hours=24', 24], ['&hours=167.5', 167.5], ['&hours=168', 168], ['&hours=999', 168]]
+    for (const [query, used] of windows) {
+      const [health, report] = await Promise.all([ask('GET', `health?c=${c}${query}`, { as: 'page' }), ask('GET', `health/export?c=${c}${query}`, { as: 'page' })])
+      assert.equal(health.status, 200, query); assert.equal(report.status, 200, query)
+      assert.equal(health.value.recent24h.windowMs, used * 3600000, `health${query}`); assert.equal(report.value.recent24h.windowMs, used * 3600000, `health/export${query}`)
+      assert.deepEqual(Object.keys(health.value), healthKeys); assert.deepEqual(Object.keys(report.value), [...healthKeys, 'exportedAt', 'company'])
+      assert.equal(report.value.company, c, 'the collective named by c'); assert.deepEqual(figures(report.value), figures(health.value), `the report is on the same window${query}`)
+    }
+    assert.equal((await good('GET', 'health/export?hours=1', { as: 'page' })).company, 'main', 'with no c it is still Main')
+    // a worker and anyone who is not the owner are refused as before, whatever hours they ask for
+    for (const who of [{ as: worker }, { as: worker, page: true }, {}, { as: 'page', origin: 'http://elsewhere.example' }]) {
+      for (const [path, error] of [['health', 'Only the owner can see how the collective is doing, from the Collective page.'], ['health/export', 'Only the owner can download a health report, from the Collective page.']]) {
+        const refused = await ask('GET', `${path}?c=${c}&hours=1`, who)
+        assert.equal(refused.status, 403); assert.deepEqual(refused.value, { error })
+      }
+    }
+    // the state has no window: its summary is the last day, counted by a call with no argument
+    const { workHealth } = Board.prototype, given = []
+    Board.prototype.workHealth = function (...args) { given.push(args); return workHealth.apply(this, args) }
+    try {
+      const shown = await good('GET', `state?c=${c}&hours=1`, { as: 'page' })
+      assert.deepEqual(given, [[]]); assert.equal(shown.workHealth.workRatio24h.total, 2, 'the badge stays the last day')
+    } finally { Board.prototype.workHealth = workHealth }
+    ok('Wave 14: health and its report take 1 to 168 hours, clamp the rest, read anything else as the last day and add no key; a worker is still refused and the state has no window')
+  } finally { for (const [id] of runs) board.crew.workers.delete(id) }
+
+  // ---- the owner's command
+  const bin = fileURLToPath(new URL('../bin/collective', import.meta.url)), scratch = mkdtempSync(join(tmpdir(), 'health-command-'))
+  const ownerOnly = 'Only the owner can see how the collective is doing, from the Collective page.'
+  const answers = {
+    1: { running: 2, maxRunning: 5, blocked: 3, stalled: [], recent24h: { runs: 0, done: 0, costUsd: 0 }, workHealth: { workRatio24h: { docOrTestOnly: 0, productCode: 0 } } },
+    24: { running: 1, maxRunning: 4, blocked: 0, stalled: [{ member: 'Ada' }, { taskId: 'T-1' }, { member: 'Bo' }], recent24h: { runs: 4, done: 3, costUsd: 0.1234 }, workHealth: { workRatio24h: { docOrTestOnly: 1, productCode: 2 } } },
+    168: { running: 0, maxRunning: 4, blocked: 1, stalled: [{ member: 'Ada' }], recent24h: { runs: 10, done: 9, costUsd: 12.3456 }, workHealth: { workRatio24h: { docOrTestOnly: 2, productCode: 0 } } },
+    1.5: { running: 0, maxRunning: 4, blocked: 0, stalled: [], recent24h: { runs: 1, done: 0, costUsd: 0.0042 }, workHealth: { workRatio24h: { docOrTestOnly: 0, productCode: 1 } } },
+    2: { status: 403, body: JSON.stringify({ error: ownerOnly }) }, 3: { status: 500, body: 'Error: {boom}\n    at run (file.js:1:2)' }, 4: { status: 403, body: '{"detail":{"raw":1}}' },
+  }
+  const lines = {
+    1: ['Running: 2 of 5.', 'Blocked: 3.', 'Stalled workers: none.', 'Reliability: no runs finished in the last 1 hour.', 'Cost: $0 in the last 1 hour.', 'Paperwork: no sorted tasks in the last 1 hour.'],
+    24: ['Running: 1 of 4.', 'Blocked: 0.', 'Stalled workers: Ada, a worker, Bo.', 'Reliability: 3 of 4 runs succeeded in the last 24 hours.', 'Cost: $0.123 in the last 24 hours.', 'Paperwork: 1 of 3 sorted tasks in the last 24 hours only changed notes or tests.'],
+    168: ['Running: 0 of 4.', 'Blocked: 1.', 'Stalled workers: Ada.', 'Reliability: 9 of 10 runs succeeded in the last 7 days.', 'Cost: $12.35 in the last 7 days.', 'Paperwork: 2 of 2 sorted tasks in the last 7 days only changed notes or tests.'],
+    1.5: ['Running: 0 of 4.', 'Blocked: 0.', 'Stalled workers: none.', 'Reliability: 0 of 1 runs succeeded in the last 1.5 hours.', 'Cost: $0.0042 in the last 1.5 hours.', 'Paperwork: 0 of 1 sorted tasks in the last 1.5 hours only changed notes or tests.'],
+  }
+  const seen = []
+  const stub = createServer((req, res) => {
+    seen.push({ method: req.method, url: req.url, headers: req.headers })
+    const answer = answers[new URL(req.url, 'http://localhost').searchParams.get('hours')]
+    res.writeHead(answer.status ?? 200); res.end(answer.body ?? JSON.stringify(answer))
+  })
+  const real = createServer((req, res) => handler(req, res)) // the collective itself, for one look from end to end
+  await Promise.all([stub, real].map(server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve))))
+  const origin = `http://127.0.0.1:${stub.address().port}`
+  // The owner's terminal: no pass, no worker and no task, whoever runs this check.
+  const command = (args, env = {}) => new Promise(resolve => execFile(process.execPath, [bin, ...args], { cwd: scratch, timeout: 15_000,
+    env: { ...process.env, NO_COLOR: undefined, FORCE_COLOR: undefined, CREW_URL: origin, CREW_TICKET: undefined, CREW_WORKER_ID: undefined, CREW_TASK_ID: undefined, CREW_COOKIE: undefined, ...env } },
+    (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr })))
+  const fails = async (args, env, sentence, requests = 0) => {
+    const before = seen.length
+    assert.deepEqual(await command(args, env), { code: 2, stdout: '', stderr: `collective: ${sentence}\n` }, JSON.stringify(args))
+    assert.equal(seen.length, before + requests, `${JSON.stringify(args)} asks ${requests} time(s)`)
+  }
+  try {
+    // the six lines, and the window each set of arguments asks for
+    for (const [args, hours] of [[[], 24], [['--hours', '1'], 1], [['--hours', '24'], 24], [['--hours', '168'], 168], [['--hours', '1.5'], 1.5], [['--hours', '999'], 168], [['--hours', '0'], 1], [['--hours', '-3'], 1],
+      [['--hours', 'foo'], 24], [['--hours', ''], 24], [['--hours', 'Infinity'], 24], [['--hours', 'NaN'], 24], [['--hours', '1', '--hours', '168'], 168], [['--hours', '168', '--hours', '1'], 1]]) {
+      const before = seen.length
+      assert.deepEqual(await command(['health', ...args]), { code: 0, stdout: `${lines[hours].join('\n')}\n`, stderr: '' }, JSON.stringify(args))
+      assert.equal(seen.length, before + 1); const asked = seen.at(-1)
+      assert.equal(asked.method, 'GET'); assert.equal(asked.url, `/crew/api/health?hours=${hours}`); assert.equal(asked.headers['x-crew-request'], '1')
+      assert.equal('x-crew-ticket' in asked.headers, false, 'no worker\'s pass is sent'); assert.equal('cookie' in asked.headers, false)
+    }
+    await command(['health'], { CREW_COOKIE: 'dsh=abc' }); assert.equal(seen.at(-1).headers.cookie, 'dsh=abc', 'the owner\'s cookie is sent when there is one')
+    // a worker's pass is turned away before anything is asked, with or without an address
+    const refusal = 'This summary is for the owner. A worker\'s pass cannot see how the collective is doing.'
+    for (const env of [{ CREW_TICKET: 'pass' }, { CREW_TICKET: 'pass', CREW_WORKER_ID: 'w1' }, { CREW_TICKET: 'pass', CREW_URL: undefined }, { CREW_TICKET: '' }]) for (const args of [['health'], ['health', '--hours', '1'], ['health', '--hours']]) await fails(args, env, refusal)
+    // --hours with no number, and anything that is not --hours, is a usage failure that asks nothing
+    for (const args of [['health', '--hours'], ['health', '--hours', '1', '--hours'], ['health', '1'], ['health', '--hour', '1']]) await fails(args, {}, 'usage: collective health [--hours N]')
+    // a refusal is the collective's own short sentence, and never raw data or a stack
+    await fails(['health', '--hours', '2'], {}, ownerOnly, 1)
+    await fails(['health', '--hours', '3'], {}, 'The request failed (500).', 1)
+    await fails(['health', '--hours', '4'], {}, 'That is not allowed.', 1)
+    // every other command is still a worker's, and help has one more line
+    for (const args of [['tasks'], ['goals'], ['comment', 'x'], ['wait', 'w1'], ['rule', 'status'], ['nonsense']]) await fails(args, {}, 'this command only works inside a worker started by the DSH crew add-on')
+    await fails(['tasks'], { CREW_TICKET: 'pass', CREW_WORKER_ID: undefined }, 'this command only works inside a worker started by the DSH crew add-on')
+    const help = await command(['--help']), helpLines = help.stdout.trimEnd().split('\n')
+    assert.equal(help.code, 0); assert.equal(helpLines.at(-1), 'collective health [--hours N]'); assert.equal(helpLines.filter(line => line.includes('health')).length, 1)
+    assert.deepEqual(helpLines.slice(0, -1).map(line => line.split(' ').slice(0, 2).join(' ')), ['collective run', 'collective sh', 'collective wait', 'collective stop', 'collective comment', 'collective status', 'collective outcome', 'collective task', 'collective task', 'collective tasks', 'collective search', 'collective merge', 'collective ask', 'collective goals', 'collective rule', 'collective rule'])
+    // from end to end: the collective itself answers the owner, and the six lines are its own figures for that window
+    const realUrl = `http://127.0.0.1:${real.address().port}`
+    for (let tries = 0; ; tries++) {
+      const before = await good('GET', 'health?hours=1', { as: 'page' }), told = await command(['health', '--hours', '1'], { CREW_URL: realUrl }), after = await good('GET', 'health?hours=1', { as: 'page' })
+      assert.equal(told.code, 0, told.stderr); assert.equal(told.stderr, '')
+      const said = told.stdout.split('\n'), span = 'the last 1 hour'
+      assert.equal(said.length, 7); assert.equal(said[6], '')
+      const expected = ({ running, maxRunning, blocked, stalled, recent24h: { runs, done } }) => [`Running: ${running} of ${maxRunning}.`, `Blocked: ${blocked}.`, `Stalled workers: ${stalled.length ? stalled.map(one => one.member || 'a worker').join(', ') : 'none'}.`, runs ? `Reliability: ${done} of ${runs} runs succeeded in ${span}.` : `Reliability: no runs finished in ${span}.`]
+      if (tries < 20 && JSON.stringify(expected(before)) !== JSON.stringify(expected(after))) continue // a run ended in between: look again
+      assert.deepEqual(said.slice(0, 4), expected(before))
+      assert.match(said[4], /^Cost: \$\d+(\.\d{2,4})? in the last 1 hour\.$/); assert.match(said[5], /^Paperwork: (no|\d+ of \d+) sorted tasks in the last 1 hour( only changed notes or tests)?\.$/)
+      break
+    }
+  } finally { for (const server of [stub, real]) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) } }
+  await fails(['health'], {}, 'The collective could not be reached. It may be stopped or still starting.') // nothing listens there any more
+  rmSync(scratch, { recursive: true, force: true })
+  ok('Wave 14: collective health prints six lines for the hour, the day and the week, turns a worker\'s pass away without asking, and says in one sentence why it could not')
+}
+
 // The session tools judge their own process: these three names are set as given for one check, and put back after it.
 const asProcess = async (names, run) => {
   const judged = ['CREW_TICKET', 'CREW_WORKER_ID', 'CREW_AGENT'], kept = judged.map(name => process.env[name])

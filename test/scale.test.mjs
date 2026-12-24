@@ -550,6 +550,25 @@ const megabytes = 'x'.repeat(4 << 20)
   assert.deepEqual(JSON.parse(JSON.stringify(health.stalled)), [{ member: 'Long', taskId: 'T-5', runMinutes: 90, quietMinutes: 1 }, { member: 'Silent', taskId: 'T-6', runMinutes: 45, quietMinutes: 30 }, { member: 'wordless', runMinutes: 31, quietMinutes: 31 }])
   assert.deepEqual(health.workRatio24h, expected)
   assert.equal(expected.total, expected.done + expected.cancelled + expected.blocked + expected.inReview); assert.ok(expected.docOrTestOnly > 300 && expected.productCode > 300 && expected.docOrTestOnly + expected.productCode < expected.total)
+  // the hours asked for move only which tasks are counted: 600 were last touched 25 hours ago, outside the last day and inside the week
+  const inWeek = { total: 0, done: 0, cancelled: 0, blocked: 0, inReview: 0, docOrTestOnly: 0, productCode: 0 }
+  tasks.forEach((task, i) => {
+    const key = { done: 'done', cancelled: 'cancelled', blocked: 'blocked', in_review: 'inReview' }[task.status]
+    if (!key || i >= 3000) return
+    inWeek.total++; inWeek[key]++
+    const kind = i === 0 ? 'docOrTestOnly' : [0, 1, 2, 3].includes(i % files.length) ? 'docOrTestOnly' : [4, 5, 6, 7].includes(i % files.length) ? 'productCode' : undefined
+    if (kind) inWeek[kind]++
+  })
+  assert.equal(inWeek.total, expected.total + 400, 'four of every six statuses are counted')
+  for (const [hours, ratio] of [[1, { ...expected, total: 0, done: 0, cancelled: 0, blocked: 0, inReview: 0, docOrTestOnly: 0, productCode: 0 }], [24, expected], [168, inWeek], [200, inWeek], [0, undefined], [Infinity, expected], ['168', expected]]) {
+    let windowed, quickest = Infinity
+    for (let n = 0; n < 20; n++) { const start = performance.now(); windowed = board.workHealth(hours); quickest = Math.min(quickest, performance.now() - start) }
+    assert.ok(quickest < 5, `well under 5 ms for the last ${hours} hours: ${quickest.toFixed(2)} ms`)
+    assert.deepEqual(Object.keys(windowed), ['stalled', 'workRatio24h'], 'the keys are the same whatever the hours')
+    assert.deepEqual(windowed.stalled, health.stalled, 'the stalled are not windowed')
+    if (ratio) assert.deepEqual(windowed.workRatio24h, ratio, `the last ${hours} hours`)
+  }
+  assert.deepEqual(board.workHealth(0), board.workHealth(1)); assert.deepEqual(board.workHealth(1.5).workRatio24h, expected, 'an hour and a half is not rounded down: it takes in the work of an hour ago')
   // a clock that went back: the minutes are never below nothing
   crew.get('ahead').lastAt = ago(31); assert.deepEqual(board.workHealth().stalled.at(-1), { member: 'Ahead', taskId: undefined, runMinutes: 0, quietMinutes: 31 })
   console.log(`     workHealth of 4,000 tasks and 2,500 runs in ${took.toFixed(2)} ms: ${JSON.stringify(health)}`)
@@ -818,7 +837,7 @@ const megabytes = 'x'.repeat(4 << 20)
   const none = { runs: 0, done: 0, failed: 0, stopped: 0, costUsd: 0, byReason: {} }
   assert.deepEqual(board.recentStats(), { windowMs: 86400000, ...none, byTool: {} }, 'an empty board')
 
-  const tools = ['claude', 'codex', 'gemini', undefined], whys = ['limit', 'sign-in', 'session', undefined, '']
+  const tools = ['claude', 'codex', 'gemini', undefined], whys = ['limit', 'sign-in', 'session', undefined, ''], made = Date.now()
   const ago = hours => new Date(Date.now() - hours * 3600000).toISOString()
   // 6,000 runs of the last day: every fifth failed, every twentieth was stopped, the rest are done, and each cost a quarter of a cent
   for (let i = 0; i < 6000; i++) crew.workers.set(`r${i}`, runOf(`r${i}`, { cli: tools[i % 4], status: i % 5 === 0 ? 'failed' : i % 20 === 1 ? 'stopped' : 'done', endedAt: ago(1 + i % 20), costUsd: 0.0025, ...(i % 5 === 0 ? { failedWhy: whys[i / 5 % 5] } : {}) }))
@@ -853,7 +872,20 @@ const megabytes = 'x'.repeat(4 << 20)
   }
   for (const why of Object.keys(big.byReason)) assert.equal(Object.values(byTool).reduce((total, tool) => total + (tool.byReason[why] ?? 0), 0), big.byReason[why], why)
   const hour = { ...none, runs: 300, failed: 300, costUsd: 0.75, byReason: { limit: 60, 'sign-in': 60, session: 60, other: 120 } }
-  assert.deepEqual(board.recentStats(5400000), { windowMs: 5400000, ...hour, byTool: { claude: hour } }, 'a shorter window takes only its own')
+  // the newest runs ended an hour before they were made, so the hour is counted as of that moment: a moment later they are just outside it
+  const clock = Date.now; Date.now = () => made
+  try { assert.deepEqual(board.recentStats(1), { windowMs: 3600000, ...hour, byTool: { claude: hour } }, 'a shorter window, given in hours, takes only its own') } finally { Date.now = clock }
+  assert.equal(board.recentStats(1).runs, 0, 'and an hour is an hour, not an hour and a half'); assert.deepEqual(board.recentStats(1.5), { windowMs: 5400000, ...hour, byTool: { claude: hour } }, 'part of an hour is not rounded away')
+  // a week takes in the 1,000 runs of 30 hours ago that the last day leaves out, and no window is slower than another
+  const week = board.recentStats(168)
+  assert.deepEqual(Object.keys(week), Object.keys(big)); assert.equal(week.windowMs, 604800000); assert.equal(week.runs, 7000); assert.equal(week.failed, 2200); assert.equal(week.costUsd, 1015)
+  assert.deepEqual(week.byReason, { limit: 1240, 'sign-in': 240, session: 240, other: 480 }); assert.equal(week.byTool.claude.runs, 2500); assert.deepEqual(week.byTool.codex, byTool.codex)
+  assert.deepEqual(board.recentStats(200), week, 'more than a week is a week'); assert.deepEqual(board.recentStats(Infinity), big, 'and no number at all is the last day')
+  for (const hours of [1, 24, 168]) {
+    let quickest = Infinity
+    for (let n = 0; n < 50; n++) { const start = performance.now(); board.recentStats(hours); quickest = Math.min(quickest, performance.now() - start) }
+    assert.ok(quickest < 1, `under 1 ms for the last ${hours} hours of 7,300 runs: ${quickest.toFixed(3)} ms`)
+  }
   board.stop(); crew.close?.(); rmSync(dir, { recursive: true, force: true })
   ok('recentStats: the cost and the failure reasons of 6,000 runs are counted in under a millisecond from memory alone')
 }

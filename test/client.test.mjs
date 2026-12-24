@@ -5051,13 +5051,13 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
         health = async () => ({ ok: false, status: 500, json: async () => ({}) })
         const failing = await openHealth(rowNode)
         check('T-94 the download shows while the figures load, when they show and when they fail', [opened.first, opened.tree, failing.tree].every(tree => control(tree).length === 1) && text(failing.tree).includes('The health figures could not be loaded.'))
-        check('T-94 its address is the export of the open collective', control(opened.tree)[0].props.href === '/crew/api/health/export?c=main', control(opened.tree)[0].props.href)
+        check('T-94 its address is the export of the open collective', control(opened.tree)[0].props.href === '/crew/api/health/export?c=main&hours=24', control(opened.tree)[0].props.href)
         check('T-94 opening the drawer never asks for the export', exports.length === 0)
         moves.length = 0
         const press = async view => { let stopped = false; control(view.draw())[0].props.onClick({ preventDefault: () => { stopped = true } }); await settle(); return stopped }
         answerExport = file('attachment; filename="health-main.json"')
         const stopped = await press(opened)
-        check('T-94 pressing it asks once for that address with the page header, and the browser does not go there', stopped && exports.length === 1 && exports[0].url === '/crew/api/health/export?c=main' && exports[0].options.headers['x-crew-request'] === '1', JSON.stringify(exports))
+        check('T-94 pressing it asks once for that address with the page header, and the browser does not go there', stopped && exports.length === 1 && exports[0].url === '/crew/api/health/export?c=main&hours=24' && exports[0].options.headers['x-crew-request'] === '1', JSON.stringify(exports))
         check('T-94 the file is saved under the name the server gave', JSON.stringify(saved) === JSON.stringify([{ href: 'blob:report', name: 'health-main.json' }]), JSON.stringify(saved))
         answerExport = file(''); await press(opened)
         check('T-94 without a name from the server it is saved under a plain one', saved[1]?.name === 'collective-health.json', saved[1]?.name)
@@ -5070,8 +5070,63 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
         answerExport = file(''); await press(opened)
         check('T-94 a later download that works takes the sentence away', saved.length === 3 && !text(opened.draw()).includes(FAILED))
         globalThis.document.baseURI = 'http://box/ui/'
-        check('T-94 a page under a prefix keeps it in the address', control(opened.draw())[0].props.href === '/ui/crew/api/health/export?c=main')
+        check('T-94 a page under a prefix keeps it in the address', control(opened.draw())[0].props.href === '/ui/crew/api/health/export?c=main&hours=24')
       } finally { globalThis.document.baseURI = 'http://box/'; globalThis.fetch = drawerFetch; delete globalThis.document.createElement; URL.createObjectURL = urlBefore.create; URL.revokeObjectURL = urlBefore.revoke }
+    }
+
+    // T-101: the last hour, day or week in the health drawer
+    {
+      const healthUrls = () => asked.filter(url => /\/health\?/.test(url)), since = healthUrls().length, lookedFor = () => healthUrls().slice(since).map(url => new URL(url, 'http://box').searchParams.get('hours')).join()
+      const windowButton = (tree, label) => all(tree).find(node => node.type === 'button' && text(node) === label)
+      const pressed = tree => ['1h', '24h', '7d'].filter(label => windowButton(tree, label)?.props['aria-pressed'] === true).join()
+      const reportOf = tree => all(tree).find(node => node.type === 'a' && text(node) === 'Download health report').props.href
+      const pick = (view, label) => windowButton(view.draw(), label).props.onClick()
+      const work = { workRatio24h: { done: 6, cancelled: 0, blocked: 1, inReview: 2, docOrTestOnly: 5, productCode: 1 } }
+      const answerOf = (runs, more = {}) => ({ ok: true, json: async () => ({ ...figures, workHealth: work, recent24h: { costUsd: 1.25, byReason: { limit: 2 }, byTool: { claude: { runs, done: 1 } } }, ...more }) })
+      const sentences = (heading, last, whose) => [heading, `In the ${last}: 6 done, 0 cancelled, 1 blocked, and 2 waiting for you to check. 5 only changed notes or tests. 1 changed the product.`, `Most of the ${whose} sorted work only changed notes or tests.`, `${heading}, by tool`, `Spent $1.25 in the ${last}.`, `Failures in the ${last}: 2 usage limit.`]
+      const shows = (tree, words) => words.every(line => all(tree).some(node => ['p', 'h3'].includes(node.type) && text(node) === line))
+      const DAY = sentences('Last 24 hours', 'last 24 hours', 'last day\'s')
+
+      health = async () => answerOf(24); backupCalls.length = 0
+      const view = await openHealth(healthNode)
+      check('T-101 the drawer opens on 24h, with that one button pressed', pressed(view.first) === '24h' && pressed(view.tree) === '24h' && ['1h', '7d'].every(label => windowButton(view.tree, label).props['aria-pressed'] === false))
+      check('T-101 opening asks once with hours=24 and names the collective', lookedFor() === '24' && /[?&]c=main(&|$)/.test(healthUrls().at(-1)), healthUrls().at(-1))
+      check('T-101 the 24 hour sentences are as they were', shows(view.tree, DAY), text(view.tree))
+      await poll(); well.draw(); await run(); view.draw(); await run(); pick(view, '24h'); await settle()
+      check('T-101 a refresh, or pressing the chosen window, does not ask again', lookedFor() === '24', lookedFor())
+      for (const [label, hours, ...words] of [['1h', 1, 'Last 1 hour', 'last 1 hour', 'last 1 hour\'s'], ['7d', 168, 'Last 7 days', 'last 7 days', 'last 7 days\''], ['24h', 24, 'Last 24 hours', 'last 24 hours', 'last day\'s']]) {
+        const before = lookedFor()
+        health = async () => answerOf(hours); pick(view, label)
+        const waiting = view.draw(); await run(); const tree = view.draw(); await run()
+        check(`T-101 choosing ${label} asks once for hours=${hours}`, lookedFor() === `${before},${hours}` && pressed(tree) === label, lookedFor())
+        check(`T-101 no older figures stand under ${label} while its own load`, pressed(waiting) === label && text(waiting).includes('Loading the figures…') && !text(waiting).includes('runs succeeded'), text(waiting))
+        check(`T-101 the ${label} sentences and figures are of that window`, shows(tree, sentences(...words)) && text(tree).includes(`claude: 1 of ${hours} `) && (hours === 24 || !/24 hour|last day/.test(text(tree))), text(tree))
+        check(`T-101 the download address follows ${label}`, reportOf(tree) === `/crew/api/health/export?c=main&hours=${hours}`, reportOf(tree))
+      }
+      check('T-101 changing the window never asks for the backups again', backupCalls.length === 1, String(backupCalls.length))
+
+      for (const [label, missing] of [['1h', '1 hour'], ['7d', '7 day']]) {
+        health = async () => answerOf(1, { workHealth: undefined, recent24h: undefined }); pick(view, label); await settle()
+        check(`T-101 figures missing from the ${label} answer are named by that window`, shows(view.draw(), [`The ${missing} work summary is not in this answer.`, `The ${missing} figures are not in this answer.`]), text(view.draw()))
+        health = async () => answerOf(1, { recent24h: { byTool: {} } }); pick(view, '24h'); pick(view, label); await settle()
+        check(`T-101 a ${label} window without runs says so`, text(view.draw()).includes(label === '1h' ? 'No runs in the last 1 hour.' : 'No runs in the last 7 days.'), text(view.draw()))
+      }
+
+      const slowAnswer = () => { let answer; const wait = new Promise(resolve => { answer = resolve }); return { wait, answer } }
+      for (const [what, early] of [['answer', answerOf(111)], ['failure', { ok: false, status: 500, json: async () => ({}) }]]) {
+        const hour = slowAnswer(), week = slowAnswer(), raced = await openHealth(healthNode)
+        health = () => hour.wait; pick(raced, '1h')
+        health = () => week.wait; pick(raced, '7d')
+        week.answer(answerOf(777)); await settle(); hour.answer(early); await settle()
+        const tree = raced.draw()
+        check(`T-101 a slow ${what} for an earlier window does not replace the later one`, pressed(tree) === '7d' && text(tree).includes('claude: 1 of 777 ') && !/of 111 |could not be loaded/.test(text(tree)), text(tree))
+      }
+
+      const FAILED = 'The health figures could not be loaded. Close this and open it again to try once more.'
+      health = async () => ({ ok: false, status: 500, json: async () => ({}) }); pick(view, '24h'); await settle()
+      check('T-101 a failed window says the same plain sentence and keeps the switch', text(view.draw()).includes(FAILED) && pressed(view.draw()) === '24h', text(view.draw()))
+      health = async () => answerOf(24); pick(view, '24h'); await settle()
+      check('T-101 pressing it again tries again and takes the sentence away', !text(view.draw()).includes(FAILED) && shows(view.draw(), DAY), text(view.draw()))
     }
 
     // T-76: the Health button in the top bar, marked from the state alone

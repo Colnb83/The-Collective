@@ -3877,7 +3877,16 @@ await regression('recentStats counts the runs that ended lately, in all and by t
     board.save = crew.save = () => assert.fail('nothing is saved')
     assert.deepEqual(board.recentStats(), { windowMs: 86400000, runs: 4, done: 1, failed: 1, stopped: 1, costUsd: 0, byReason: { other: 1 }, byTool: {
       claude: { runs: 2, done: 1, failed: 1, stopped: 0, costUsd: 0, byReason: { other: 1 } }, kimi: { ...none, runs: 1, stopped: 1 }, '(none)': { ...none, runs: 1 } } })
-    assert.deepEqual(board.recentStats(3600000), { windowMs: 3600000, ...none, runs: 1, done: 1, byTool: { claude: { ...none, runs: 1, done: 1 } } })
+    const hour = { windowMs: 3600000, ...none, runs: 1, done: 1, byTool: { claude: { ...none, runs: 1, done: 1 } } }, day = board.recentStats()
+    assert.deepEqual(board.recentStats(1), hour, 'the window is given in hours')
+    // a number is held within an hour and a week and is not rounded; anything that is not a finite number is the last day
+    for (const low of [0, -5, 0.2, 1 / 3600000]) assert.deepEqual(board.recentStats(low), hour, `${low} hours is one hour`)
+    assert.equal(board.recentStats(1.5).windowMs, 5400000); assert.equal(board.recentStats(24.5).runs, 4); assert.equal(board.recentStats(25.5).runs, 5, 'an hour and a half more takes in the run of 25 hours ago')
+    const week = board.recentStats(168)
+    assert.equal(week.windowMs, 604800000); assert.equal(week.runs, 5); assert.equal(week.byTool.claude.done, 2)
+    for (const high of [169, 200, 1e9, Number.MAX_VALUE]) assert.deepEqual(board.recentStats(high), week, `${high} hours is a week`)
+    for (const not of [Infinity, -Infinity, NaN, null, '1', '168', true, {}, [], 86400000n]) assert.deepEqual(board.recentStats(not), day, `${typeof not} ${String(not)} is the last day`)
+    assert.deepEqual(board.recentStats(undefined), day)
     board.save = save; crew.save = crewSave
     assert.deepEqual(files(), before, 'no file is written')
     crew.workers.clear()
@@ -3917,13 +3926,15 @@ await regression('recentStats adds up what the last day cost and why its failed 
     assert.deepEqual(files(), before, 'no file is written')
     assert.equal(crew.workers.get('l1').costUsd, 0.5); assert.equal(crew.workers.get('o1').failedWhy, undefined, 'and no run is changed')
     crew.workers.clear()
-    // a time written another way is still read as a time, and a window with no beginning takes every ended run
+    // a time written another way is still read as a time, and the widest window is a week: one with no beginning is the last day
     const short = hours => ago(hours).replace(/\.\d{3}Z$/, '+00:00'), one = { runs: 1, done: 0, failed: 1, stopped: 0, costUsd: 0.5, byReason: { limit: 1 } }
     add('t1', 'claude', 'failed', { failedWhy: 'limit', costUsd: 0.5, endedAt: short(2) }); add('t2', 'claude', 'failed', { failedWhy: 'session', costUsd: 2, endedAt: short(30) })
     add('t3', 'claude', 'done', { costUsd: 4, endedAt: new Date(Date.now() - 30 * 3600000).toUTCString() }); add('t4', 'claude', 'done', { costUsd: 8, endedAt: ago(-1) }); add('t5', 'claude', 'done', { costUsd: 8, endedAt: short(-1) })
     assert.deepEqual(board.recentStats(), { windowMs: 86400000, ...one, byTool: { claude: one } }, 'neither the earlier ones nor one that ends in the future')
     const every = { runs: 3, done: 1, failed: 2, stopped: 0, costUsd: 6.5, byReason: { limit: 1, session: 1 } }
-    assert.deepEqual(board.recentStats(Infinity), { windowMs: Infinity, ...every, byTool: { claude: every } })
+    assert.deepEqual(board.recentStats(168), { windowMs: 604800000, ...every, byTool: { claude: every } }, 'a week takes in the runs of 30 hours ago, and still not one that ends in the future')
+    assert.deepEqual(board.recentStats(200), board.recentStats(168)); assert.deepEqual(board.recentStats(0), { windowMs: 3600000, runs: 0, done: 0, failed: 0, stopped: 0, costUsd: 0, byReason: {}, byTool: {} })
+    assert.deepEqual(board.recentStats(Infinity), { windowMs: 86400000, ...one, byTool: { claude: one } })
     crew.workers.clear()
   } finally { await done() }
 })
