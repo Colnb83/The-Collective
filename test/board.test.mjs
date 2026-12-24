@@ -359,6 +359,14 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
     ['"message": "The model did not answer within 300s, the headless retry deadline.", "error_kind": "retry_deadline"', 'connection'],
     ['dsh: session "28cc2f98-f12b" does not exist; omit --session-id to start a new Session', 'session'],
     ['ENOSPC: no space left on device, write', 'disk'], ['write error: No space left on device', 'disk'],
+    ["You've hit your limit · resets 3pm (Europe/London)", 'limit'], ['Claude usage limit reached. Your limit will reset at 5pm.', 'limit'],
+    ["You're out of extra usage · resets Friday", 'limit'], ['"rateLimitType": "seven_day"', 'limit'], ['"rateLimitType":"seven_day_opus","status":"rejected"', 'limit'],
+    ['{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your limit"}}', 'limit'],
+    ['grok: request failed: quota exhausted for this billing period', 'limit'], ['grok: API error (HTTP 429)', 'limit'], ['grok: rate limit exceeded, retry later', 'limit'],
+    ['kimi: quota exceeded for this account', 'limit'], ['kimi: you have reached the usage limit of your plan', 'limit'],
+    ['[API Error: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}]', 'limit'], ['gemini: resource_exhausted', 'limit'],
+    ['Quota exceeded for quota metric "Generate Content API requests per minute"', 'limit'], ['Your quota has been exhausted for today', 'limit'],
+    ['{"error": "quota", "message": "try again tomorrow"}', 'limit'], ['error: quota_exceeded', 'limit'], ['error: quota', 'limit'], ['{"error": "quota"}', 'limit'],
     ['boom', 'unknown'],
   ]
   for (const [text, why] of table) assert.equal(failed(text), why, `"${text}" should be ${why}`)
@@ -368,6 +376,12 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
     'Updated the billing page and the rate limit docs.',
     'Line 401 of the file has a typo.',
     'The command was found and the disk has room.',
+    'The quota of samples in the plan is 12.',
+    'See page 429 for the diagram.',
+    'The team hit its stride this week.',
+    'Resources are exhausted after the long meeting.',
+    'seven days of work remain.',
+    'error: quotation marks are wrong', 'code: quotation', 'reason: quotas were discussed', 'I fixed the type: quotation mark',
   ]) assert.equal(failed(text, 'say'), 'unknown', `ordinary text must not match: ${text}`)
   assert.equal(whyFailed([{ kind: 'tool', text: 'run: grep "401 Unauthorized" log.txt' }]).why, 'unknown', 'a command it ran is not read')
   assert.equal(whyFailed([{ kind: 'note', text: 'Error: 401 Unauthorized' }, ...Array.from({ length: 40 }, () => ({ kind: 'say', text: 'ok' }))]).why, 'unknown', 'only the last lines are read')
@@ -3702,6 +3716,127 @@ await regression('only the newest five snapshots are kept, and nothing that is n
     board.listBackups = () => { if (asked++) throw new Error('disk trouble'); return list.call(board) }; crew.log = line => said.push(line)
     const last = board.takeBackup(); delete board.listBackups
     assert.equal(board.listBackups()[0].filename, last.filename); assert.match(said.join(), /could not remove an old backup: Error: disk trouble/)
+  } finally { board.stop(); crew.stopAll() }
+})
+
+/** Every file the board looks at or reads while `work` runs, as { call, path }. The built-in file calls are put back afterwards. */
+const watchFiles = async work => {
+  const fs = (await import('node:fs')).default, { syncBuiltinESMExports } = await import('node:module')
+  const names = ['readFileSync', 'openSync', 'lstatSync', 'statSync', 'realpathSync', 'readlinkSync', 'readdirSync', 'existsSync'], real = Object.fromEntries(names.map(name => [name, fs[name]])), seen = []
+  for (const name of names) fs[name] = (path, ...rest) => { seen.push({ call: name, path: String(path) }); return real[name](path, ...rest) }
+  syncBuiltinESMExports()
+  try { work() } finally { Object.assign(fs, real); syncBuiltinESMExports() }
+  return seen
+}
+
+await regression('verifyBackup tells a sound snapshot by its counts and size, and a broken one in one plain sentence, changing nothing', async () => {
+  const { dir, crew, board } = make()
+  try {
+    const task = board.create({ title: 'secret title', by: 'you' }); board.create({ title: 'second', by: 'you' })
+    board.comment(task.id, { by: 'you', text: 'secret thread words' })
+    const made = board.takeBackup(), backups = join(dir, 'backups'), file = join(backups, made.filename)
+    board.saveNow(); crew.saveNow()
+    const files = () => readdirSync(dir, { recursive: true }).sort().map(name => { const about = lstatSync(join(dir, name)); return about.isFile() ? [name, readFileSync(join(dir, name), 'utf8'), about.mtimeMs] : [name] }) // this check's own scratch files come and go in the folder
+    const before = files(), live = JSON.stringify(board.toSave()), revision = board.revision, saves = ['save', 'saveNow'].map(name => [name, board[name]])
+    for (const [name] of saves) board[name] = () => assert.fail('nothing is saved')
+    const lengths = Object.fromEntries(['tasks', 'approvals', 'goals', 'projects', 'routines'].map(part => [part, JSON.parse(readFileSync(file, 'utf8'))[part].length]))
+    let good
+    const seen = await watchFiles(() => { good = board.verifyBackup(made.filename) })
+    assert.equal(lengths.tasks, 2)
+    assert.deepEqual(good, { ok: true, filename: made.filename, sizeBytes: statSync(file).size, counts: lengths,
+      summary: `This backup looks sound: 2 tasks, ${lengths.approvals} approval${lengths.approvals === 1 ? '' : 's'}, ${lengths.goals} goal${lengths.goals === 1 ? '' : 's'}, ${lengths.projects} project${lengths.projects === 1 ? '' : 's'}, ${lengths.routines} routine${lengths.routines === 1 ? '' : 's'}.` })
+    assert.ok(seen.some(entry => entry.call === 'readFileSync' && entry.path === file), 'the snapshot itself is read')
+    for (const entry of seen) assert.ok(entry.path === backups || entry.path === file, `${entry.call} ${entry.path}`)
+    // the words follow the real counts, one by one
+    const one = 'board-one.json', shape = { tasks: [{ id: 'T-1' }], approvals: [{}], goals: [{}, {}], projects: [], routines: [{}, {}, {}] }
+    writeFileSync(join(backups, one), JSON.stringify(shape))
+    assert.deepEqual(board.verifyBackup(one), { ok: true, filename: one, sizeBytes: statSync(join(backups, one)).size, counts: { tasks: 1, approvals: 1, goals: 2, projects: 0, routines: 3 },
+      summary: 'This backup looks sound: 1 task, 1 approval, 2 goals, 0 projects, 3 routines.' })
+    // broken JSON and a wrong shape: said plainly, nothing thrown, nothing of the file given back
+    const bad = { 'board-broken.json': '{"tasks": [{"title": "secret title"', 'board-list.json': '[]', 'board-null.json': 'null', 'board-empty.json': '', 'board-words.json': '"secret title"',
+      'board-no-goals.json': JSON.stringify({ ...shape, goals: undefined }), 'board-tasks-object.json': JSON.stringify({ ...shape, tasks: {} }), 'board-task-word.json': JSON.stringify({ ...shape, tasks: ['secret title'] }),
+      'board-task-null.json': JSON.stringify({ ...shape, tasks: [null] }), 'board-task-list.json': JSON.stringify({ ...shape, tasks: [[]] }) }
+    for (const [name, text] of Object.entries(bad)) {
+      writeFileSync(join(backups, name), text)
+      assert.deepEqual(board.verifyBackup(name), { ok: false, filename: name, sizeBytes: Buffer.byteLength(text), counts: { tasks: 0, approvals: 0, goals: 0, projects: 0, routines: 0 }, summary: 'This backup could not be read as a board snapshot.' }, name)
+    }
+    assert.doesNotMatch(JSON.stringify([good, ...Object.keys(bad).map(name => board.verifyBackup(name))]), /secret|thread/)
+    for (const name of [one, ...Object.keys(bad)]) rmSync(join(backups, name))
+    for (const [name, was] of saves) board[name] = was
+    assert.deepEqual(files(), before, 'no file is written, removed or touched')
+    assert.equal(JSON.stringify(board.toSave()), live); assert.equal(board.revision, revision)
+    assert.deepEqual(board.listBackups(), [made])
+  } finally { board.stop(); crew.stopAll() }
+})
+
+await regression('verifyBackup refuses any name that is not one plain snapshot name before it reads anything, and never follows a link out of the folder', async () => {
+  const { dir, crew, board } = make()
+  const outside = mkdtempSync(join(tmpdir(), 'board-outside-'))
+  try {
+    const backups = join(dir, 'backups'), snapshot = JSON.stringify({ tasks: [{ id: 'T-9', title: 'secret title' }], approvals: [], goals: [], projects: [], routines: [] })
+    const made = board.takeBackup()
+    mkdirSync(join(backups, 'inner')); mkdirSync(join(backups, 'board-folder.json'))
+    // real files a careless join would reach: beside the folder, in a folder under it, and somewhere else altogether
+    for (const file of [join(dir, 'board-above.json'), join(dir, 'board.json'), join(backups, 'inner', 'board-in.json'), join(outside, 'board-out.json'), join(backups, 'board-notes.txt'), join(backups, 'notes.json')]) writeFileSync(file, snapshot)
+    symlinkSync(join(outside, 'board-out.json'), join(backups, 'board-link.json')); symlinkSync(made.filename, join(backups, 'board-near.json')); symlinkSync(outside, join(backups, 'board-way.json'))
+    const refused = ['', '.', '..', '/', '../board-above.json', '../board.json', `../backups/${made.filename}`, `./${made.filename}`, `${made.filename}/`, `/${made.filename}`, join(backups, made.filename), join(outside, 'board-out.json'),
+      'inner/board-in.json', 'inner\\board-in.json', '..\\board-above.json', 'board-..json', 'board-a..b.json', 'board-../board-above.json', 'board-x.json/../../board-above.json', `${made.filename}\0`, `board-\0.json`, `../board-above.json\0${made.filename}`,
+      'board-notes.txt', 'notes.json', 'board.json', 'board-.json.tmp', `${made.filename}.tmp`, made.filename.replace('.json', '.JSON'), `${made.filename}\n`, ` ${made.filename}`, 'board-a b.json', 'board-é.json', 'board-%2e%2e.json',
+      undefined, null, 7, {}, [made.filename], { toString: () => made.filename }]
+    for (const name of refused) {
+      let thrown
+      const seen = await watchFiles(() => { try { board.verifyBackup(name) } catch (error) { thrown = error } })
+      assert.equal(thrown?.message, 'That backup name is not allowed.', JSON.stringify(name)); assert.equal(thrown.status, 400)
+      assert.deepEqual(seen, [], `nothing is looked at for ${JSON.stringify(name)}`)
+    }
+    // a safe name with no plain file behind it: a link (to a file outside, to a real snapshot, to a folder), a folder, or nothing
+    for (const name of ['board-link.json', 'board-near.json', 'board-way.json', 'board-folder.json', 'board-gone.json', 'board-20200101T000000000Z.json']) {
+      let thrown
+      const seen = await watchFiles(() => { try { board.verifyBackup(name) } catch (error) { thrown = error } })
+      assert.equal(thrown?.message, 'There is no backup with that name.', name); assert.equal(thrown.status, 404)
+      assert.deepEqual(seen, [{ call: 'lstatSync', path: join(backups, name) }], `${name} is looked at, never opened or followed`)
+      assert.doesNotMatch(JSON.stringify({ ...thrown, message: thrown.message }), /secret|T-9/)
+    }
+    assert.equal(readFileSync(join(outside, 'board-out.json'), 'utf8'), snapshot); assert.ok(lstatSync(join(backups, 'board-link.json')).isSymbolicLink())
+    assert.equal(board.verifyBackup(made.filename).ok, true, 'the real one beside them is still checked')
+    // the folder itself reached through a link (the state folder was moved to another disk): still only its own files
+    const moved = mkdtempSync(join(tmpdir(), 'board-moved-')), other = make({ dir: join(moved, 'link') })
+    try {
+      mkdirSync(join(moved, 'real')); rmSync(join(moved, 'link'), { recursive: true, force: true }); symlinkSync(join(moved, 'real'), join(moved, 'link'))
+      const kept = other.board.takeBackup()
+      assert.equal(other.board.verifyBackup(kept.filename).ok, true)
+      assert.throws(() => other.board.verifyBackup('../board.json'), { status: 400 })
+    } finally { other.board.stop(); other.crew.stopAll(); rmSync(moved, { recursive: true, force: true }) }
+  } finally { board.stop(); crew.stopAll(); rmSync(outside, { recursive: true, force: true }) }
+})
+
+await regression('cleanIdleBuilds hands only idle in_review, done and cancelled copies to the build cleaning, and does not wait for it', () => {
+  const { dir, crew, board } = make()
+  try {
+    const tasks = Object.fromEntries(['todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'].map(status => {
+      const task = board.create({ title: status, by: 'you' }), copy = join(dir, 'copies', task.id)
+      mkdirSync(copy, { recursive: true }); task.status = status; task.copy = { dir: copy, branch: `b-${task.id}` }
+      return [status, task]
+    }))
+    const extra = status => { const task = board.create({ title: `${status} more`, by: 'you' }); task.status = status; return task }
+    const noCopy = extra('done'), gone = extra('done'), running = extra('in_review'), active = extra('cancelled')
+    gone.copy = { dir: join(dir, 'copies', 'removed'), branch: 'b' }
+    for (const task of [running, active]) { task.copy = { dir: join(dir, 'copies', task.id), branch: 'b' }; mkdirSync(task.copy.dir, { recursive: true }) }
+    const list = crew.running, now = board.runningNow, handed = []
+    crew.running = () => [{ id: 'w-1', taskId: running.id }]; board.runningNow = task => task === active
+    board.cleanBuildOutput = task => { handed.push(task.id) }
+    try {
+      assert.equal(board.cleanIdleBuilds(), 3)
+      assert.deepEqual(handed, [tasks.in_review.id, tasks.done.id, tasks.cancelled.id])
+      assert.equal(board.cleanIdleBuilds(), 3, 'asked again, the same ones are handed over again')
+      for (const task of [noCopy, gone, running, active, tasks.todo, tasks.in_progress, tasks.blocked]) assert.ok(!handed.includes(task.id), task.title)
+    } finally { delete board.cleanBuildOutput; crew.running = list; board.runningNow = now }
+    // with the real cleaning: back at once, the work goes on behind
+    const started = Date.now()
+    assert.equal(board.cleanIdleBuilds(), 5); assert.ok(Date.now() - started < 1000)
+    assert.ok(board.buildCleaning instanceof Promise)
+    for (const task of Object.values(tasks)) assert.ok(existsSync(task.copy.dir), 'no copy is removed')
+    return board.buildCleaning
   } finally { board.stop(); crew.stopAll() }
 })
 

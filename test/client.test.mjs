@@ -4981,6 +4981,90 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
     backUpButton(view.tree).props.onClick(); await settle(); late(reply({ backups: [older] })); await settle()
     check('T-47 a slow first list does not hide the new backup', text(view.draw()).includes('board-3.json'), text(view.draw()))
 
+    // T-53: an old backup error does not outlive a good backup
+    const LIST_FAILED = 'The list of backups could not be loaded. Close this and open it again to try once more.', SAVE_FAILED = 'The board could not be backed up. Try again in a moment.'
+    const slow = () => { let answer; const wait = new Promise(resolve => { answer = resolve }); return { wait, answer } }
+    let list = slow(), save = slow()
+    backups = method => method === 'POST' ? save.wait : list.wait
+    view = await openHealth(healthNode); backUpButton(view.tree).props.onClick()
+    list.answer(refused); await settle()
+    check('T-53 a list that fails while a backup is being made says so', text(view.draw()).includes(LIST_FAILED), text(view.draw()))
+    backups = async () => reply({ backups: [fresh, older] }); save.answer(reply(fresh)); await settle()
+    seenWords = text(view.draw())
+    check('T-53 the good backup then clears that error and is shown', !seenWords.includes('could not be') && seenWords.includes('board-3.json'), seenWords)
+    backups = async () => refused
+    view = await openHealth(healthNode)
+    check('T-53 a failed list shows its error', text(view.draw()).includes(LIST_FAILED))
+    list = slow(); backups = method => method === 'POST' ? Promise.resolve(reply(fresh)) : list.wait
+    backUpButton(view.draw()).props.onClick(); await settle()
+    seenWords = text(view.draw())
+    check('T-53 a later good backup clears it before the new list is in', !seenWords.includes('could not be') && seenWords.includes('board-3.json'), seenWords)
+    list = slow(); view = await openHealth(healthNode)
+    backups = async method => reply(method === 'POST' ? fresh : { backups: [fresh, older] })
+    backUpButton(view.tree).props.onClick(); await settle(); list.answer(refused); await settle()
+    seenWords = text(view.draw())
+    check('T-53 a slow list that fails after the good backup does not bring the error back', !seenWords.includes('could not be') && seenWords.includes('board-3.json'), seenWords)
+    list = slow(); backups = method => method === 'POST' ? Promise.resolve(refused) : list.wait
+    view = await openHealth(healthNode); backUpButton(view.tree).props.onClick(); await settle(); list.answer(refused); await settle()
+    check('T-53 a failed backup keeps its own words when the list fails too', text(view.draw()).includes(SAVE_FAILED), text(view.draw()))
+
+    // T-53: checking one backup
+    const odd = { filename: 'board 4?.json', sizeBytes: 900, createdAt: '2026-12-21T09:05:00.000Z' }, posts = []
+    let verified = slow()
+    const healthFetch = globalThis.fetch
+    globalThis.fetch = async (url, options) => /\/(verify|clean-build)\?/.test(url) ? (posts.push({ url, ...options }), verified.wait) : healthFetch(url, options)
+    backups = async () => reply({ backups: [newer, older, odd] })
+    view = await openHealth(healthNode)
+    const verifyButtons = () => all(view.draw()).filter(node => node.type === 'button' && text(node) === 'Verify')
+    const verifyOf = name => verifyButtons().find(node => node.props['aria-label'] === `Verify ${name}`)
+    const rowText = name => text(all(view.draw()).find(node => node.type === 'div' && node.props.key === name))
+    const CHECK_FAILED = 'That backup could not be checked. Try again in a moment.', summary = 'This backup is good: 212 tasks, 3 approvals, 4 goals, 2 projects and 5 routines.'
+    const otherBefore = rowText('board-1.json')
+    check('T-53 each backup has a Verify button named after its file', verifyButtons().length === 3 && [newer, older, odd].every(backup => verifyOf(backup.filename)))
+    const verifyPress = verifyOf('board-2.json').props.onClick
+    verifyPress(); verifyPress()
+    check('T-53 only the backup being checked is busy', verifyOf('board-2.json').props.disabled === true && verifyOf('board-1.json').props.disabled === false && backUpButton(view.draw()).props.disabled === false)
+    check('T-53 Verify sends one request for that file, with the owner header and no body', posts.length === 1 && posts[0].method === 'POST' && posts[0].url.startsWith('/crew/api/backups/board-2.json/verify?') && posts[0].headers['x-crew-request'] === '1' && posts[0].body === undefined, JSON.stringify(posts))
+    verified.answer(reply({ ok: true, summary })); await settle()
+    check('T-53 the result stands by that backup, and the other is unchanged', rowText('board-2.json').includes(summary) && rowText('board-1.json') === otherBefore && verifyOf('board-2.json').props.disabled === false, rowText('board-2.json'))
+    verified = slow(); verifyOf('board-1.json').props.onClick(); verified.answer(refused); await settle()
+    check('T-53 a failed check says so in plain words, and each backup keeps its own result', rowText('board-1.json').includes(CHECK_FAILED) && !/EACCES|500/.test(text(view.draw())) && rowText('board-2.json').includes(summary) && !text(view.draw()).includes(SAVE_FAILED), text(view.draw()))
+    verified = slow(); verifyOf(odd.filename).props.onClick(); verified.answer(reply({ ok: false, summary: 'This backup cannot be read.' })); await settle()
+    check('T-53 an odd filename stays one part of the path', posts.at(-1).url.startsWith('/crew/api/backups/board%204%3F.json/verify?'), posts.at(-1).url)
+    check('T-53 a bad backup shows its summary as a plain note', rowText(odd.filename).includes('This backup cannot be read.') && !all(view.draw()).some(node => node.props.className === 'crew-error' && text(node).includes('cannot be read')))
+
+    // T-53: cleaning idle build folders
+    const CLEAN = 'Clean idle build folders', cleanedWords = 'Cleaned 3 idle build folders and freed 1,240 MB.'
+    copies = async () => reply({ copies: [], measuredAt: '2026-12-23T14:59:00.000Z', scanning: false })
+    const cleanRender = mount(page.CopiesPop), cleanDraw = () => cleanRender(fromSettings.props), cleanButton = () => all(cleanDraw()).find(node => node.type === 'button' && text(node) === CLEAN)
+    effects = []; cleanDraw(); await run()
+    const copyCallsBefore = copyCalls()
+    posts.length = 0; verified = slow()
+    const cleanPress = cleanButton().props.onClick
+    cleanPress(); cleanPress()
+    check('T-53 the clean button is busy while it works', cleanButton().props.disabled === true)
+    check('T-53 cleaning sends one request, with the owner header and no body', posts.length === 1 && posts[0].method === 'POST' && posts[0].url.startsWith('/crew/api/copies/clean-build?') && posts[0].headers['x-crew-request'] === '1' && posts[0].body === undefined, JSON.stringify(posts))
+    verified.answer(reply({ summary: cleanedWords })); await settle()
+    check('T-53 the clean summary is shown and the button is ready again', text(cleanDraw()).includes(cleanedWords) && cleanButton().props.disabled === false && copyCalls() === copyCallsBefore, text(cleanDraw()))
+    verified = slow(); cleanButton().props.onClick(); verified.answer(refused); await settle()
+    seenWords = text(cleanDraw())
+    check('T-53 a failed clean says so in plain words', seenWords.includes('Idle build folders could not be cleaned. Try again in a moment.') && !/EACCES|500/.test(seenWords) && !seenWords.includes(cleanedWords) && seenWords.includes('There are no copies'), seenWords)
+    globalThis.fetch = healthFetch
+
+    // T-53: a running worker that has been quiet for a while
+    const pulseWith = (more, onOrg) => {
+      const worker = { id: 'w-1', name: 'Top', member: 'Top', taskId: 'T-7', status: 'running', startedAt: '2026-12-23T14:00:00.000Z', lastAt: '2026-12-23T14:59:50.000Z', phase: 'command', phaseAt: '2026-12-23T14:59:00.000Z', ...more }
+      // Home leaves finished runs out; the Org row hands any run it is given to the pulse line
+      return onOrg ? mount(page.OrgTab)({ state: { ...base, agents: [agent('Top', { running: [worker] })] }, nav: {}, go() {}, refresh() {} })
+        : mount(page.Home)({ state: { ...base, workers: [worker] }, go() {}, actions: { run() {} }, refresh() {}, change() {} })
+    }
+    const noisy = pulseWith({ quietMinutes: 15 })
+    check('T-53 fifteen quiet minutes are noted beside the pulse words, calmly', text(noisy).includes('waiting for a command to finish, 60 s') && text(noisy).includes('Quiet for 15 minutes.') && !text(noisy).includes('⚠'), text(noisy))
+    for (const [what, more] of [['fourteen minutes', { quietMinutes: 14 }], ['none', { quietMinutes: 0 }], ['no figure', { lastAt: '2026-12-23T14:20:00.000Z' }]]) {
+      check(`T-53 no quiet note for ${what}`, !text(pulseWith(more)).includes('Quiet for'), text(pulseWith(more)))
+    }
+    check('T-53 a finished run has no quiet note', text(pulseWith({ quietMinutes: 40 }, true)).includes('Quiet for 40 minutes.') && [true, false].every(onOrg => !text(pulseWith({ quietMinutes: 40, status: 'done' }, onOrg)).includes('Quiet for')))
+
     // T-47: "/" and Escape, sent to the page's own key listener
     let onKey, listeners = 0
     globalThis.window.addEventListener = (kind, fn) => { if (kind === 'keydown') { onKey = fn; listeners++ } }

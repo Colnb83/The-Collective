@@ -1536,6 +1536,145 @@ for (const name of ['Boss', 'W1', 'W2']) {
   ok('an agent and an unknown caller can neither take nor list snapshots, and no other request touches them')
 }
 
+{ // ---- the owner checks one snapshot, which changes nothing, and asks for the build folders of idle copies to be cleaned
+  const c = (await good('POST', 'companies', { as: 'page', body: { name: 'Verify check' } })).id
+  const home = join(dir, 'companies', c), folder = join(home, 'backups'), go = join(dir, 'verify-go'), ticket = join(dir, 'verify.ticket')
+  const { toolLimits } = Board.prototype
+  let board
+  Board.prototype.toolLimits = function () { board = this; return toolLimits.call(this) }
+  try { await good('GET', `health?c=${c}`, { as: 'page' }) } finally { Board.prototype.toolLimits = toolLimits }
+  await good('POST', `runners?c=${c}`, { as: 'page', body: { id: 'waiter', bin: 'sh', argv: ['-c', `echo "$CREW_TICKET" > "${ticket}"; while [ ! -e "${go}" ]; do sleep 0.05; done`, '{prompt}'] } })
+  await good('PUT', `team?c=${c}`, { as: 'page', body: { team: [{ name: 'Worker', cli: 'waiter' }] } })
+  const busy = await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'secret title', assignee: 'Worker', cwd: dir } })
+  await good('POST', `tasks/${busy.id}/comments?c=${c}`, { as: 'page', body: { text: 'secret thread words', quiet: true } })
+  await until(() => existsSync(ticket) && readFileSync(ticket, 'utf8').trim(), 'the worker to start')
+  const workerPass = readFileSync(ticket, 'utf8').trim()
+  const others = [{ as: workerPass }, {}, { as: workerPass, page: true }, { as: 'page', origin: 'http://elsewhere.example' }]
+  // Every file looked at or read while `work` runs. The built-in file calls are put back afterwards.
+  const fs = (await import('node:fs')).default, { syncBuiltinESMExports } = await import('node:module')
+  const watchFiles = async work => {
+    const names = ['readFileSync', 'openSync', 'lstatSync', 'realpathSync', 'readlinkSync', 'writeFileSync', 'renameSync', 'rmSync', 'mkdirSync'], real = Object.fromEntries(names.map(name => [name, fs[name]])), seen = []
+    for (const name of names) fs[name] = (path, ...rest) => { seen.push({ call: name, path: String(path) }); return real[name](path, ...rest) }
+    syncBuiltinESMExports()
+    try { await work() } finally { Object.assign(fs, real); syncBuiltinESMExports() }
+    return seen.filter(entry => entry.path.startsWith(dir)) // not what Node itself loads
+  }
+  const everything = () => readdirSync(home, { recursive: true }).sort().map(name => { const file = join(home, name); return statSync(file).isFile() ? [name, readFileSync(file, 'utf8'), statSync(file).mtimeMs] : [name] })
+
+  const made = await good('POST', `backups?c=${c}`, { as: 'page' }), saved = JSON.parse(readFileSync(join(folder, made.filename), 'utf8'))
+  const counts = Object.fromEntries(['tasks', 'approvals', 'goals', 'projects', 'routines'].map(part => [part, saved[part].length]))
+  const words = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`
+  await new Promise(resolve => setTimeout(resolve, 700)) // whatever the collective was still writing down by itself is on disk
+  const before = everything(), revision = board.revision
+  const checked = await good('POST', `backups/${made.filename}/verify?c=${c}`, { as: 'page' })
+  assert.equal(counts.tasks, 1)
+  assert.deepEqual(checked, { ok: true, filename: made.filename, sizeBytes: made.sizeBytes, counts,
+    summary: `This backup looks sound: 1 task, ${words(counts.approvals, 'approval')}, ${words(counts.goals, 'goal')}, ${words(counts.projects, 'project')}, ${words(counts.routines, 'routine')}.` })
+  assert.doesNotMatch(JSON.stringify(checked), /secret|thread/)
+  writeFileSync(join(folder, 'board-broken.json'), '{"tasks": [{"title": "secret title"')
+  assert.deepEqual(await good('POST', `backups/board-broken.json/verify?c=${c}`, { as: 'page' }),
+    { ok: false, filename: 'board-broken.json', sizeBytes: 35, counts: { tasks: 0, approvals: 0, goals: 0, projects: 0, routines: 0 }, summary: 'This backup could not be read as a board snapshot.' })
+  rmSync(join(folder, 'board-broken.json'))
+  assert.deepEqual(everything(), before, 'checking writes nothing'); assert.equal(board.revision, revision)
+  ok('the owner checks a snapshot and is told its counts and size in one sentence, or that it cannot be read, and nothing changes')
+
+  // names that would lead out of the folder: refused, and no file is looked at for them
+  const outside = join(dir, 'outside-the-backups'), snapshot = JSON.stringify({ tasks: [{ id: 'T-9', title: 'secret title' }], approvals: [], goals: [], projects: [], routines: [] })
+  mkdirSync(join(folder, 'inner'), { recursive: true }); mkdirSync(outside)
+  for (const file of [join(home, 'board-above.json'), join(folder, 'inner', 'board-in.json'), join(outside, 'board-out.json')]) writeFileSync(file, snapshot)
+  const bad = ['..', '%2e%2e', '%2E%2E', '.', '%2e', '..%2fboard-above.json', '..%2Fboard.json', '%2e%2e%2fboard-above.json', '..%5cboard-above.json', 'inner%2fboard-in.json', 'inner%5Cboard-in.json', `%2e%2f${made.filename}`,
+    `..%2fbackups%2f${made.filename}`, encodeURIComponent(join(outside, 'board-out.json')), encodeURIComponent(join(folder, made.filename)), 'board-..json', 'board-%2e%2e.json', 'board-a..b.json', `${made.filename}%00`, 'board-%00.json',
+    `..%2fboard-above.json%00${made.filename}`, 'board-notes.txt', 'board.json', `${made.filename}.tmp`, made.filename.replace('.json', '.JSON'), 'board-a%20b.json', 'board-%252e%252e.json', 'board-%E9.json', '%', '%ZZ', 'board-%.json']
+  const calm = everything()
+  for (const name of bad) {
+    let refused
+    const seen = await watchFiles(async () => { refused = await ask('POST', `backups/${name}/verify?c=${c}`, { as: 'page' }) })
+    assert.equal(refused.status, 400, name); assert.deepEqual(refused.value, { error: 'That backup name is not allowed.' }, name)
+    assert.deepEqual(seen, [], `nothing is read or written for ${name}`)
+  }
+  // a slash that is not encoded makes more parts, which is not this request at all; nothing is read for it either
+  for (const path of [`backups/../${made.filename}/verify`, `backups/inner/board-in.json/verify`, `backups/${made.filename}/verify/more`, `backups/${made.filename}/../../board.json/verify`, `backups//verify`, `backups/verify`]) {
+    let answer
+    const seen = await watchFiles(async () => { answer = await ask('POST', `${path}?c=${c}`, { as: 'page' }) })
+    assert.ok(answer.status === 404 || answer.status === 400, path); assert.equal(answer.value.ok, undefined); assert.deepEqual(seen, [], path)
+  }
+  const missing = await watchFiles(async () => {
+    for (const name of ['board-gone.json', 'board-20200101T000000000Z.json', 'board-above.json']) {
+      const answer = await ask('POST', `backups/${name}/verify?c=${c}`, { as: 'page' })
+      assert.equal(answer.status, 404, name); assert.deepEqual(answer.value, { error: 'There is no backup with that name.' })
+    }
+  })
+  assert.deepEqual(missing.map(entry => entry.call), ['lstatSync', 'lstatSync', 'lstatSync']); assert.ok(missing.every(entry => entry.path.startsWith(`${folder}/board-`)))
+  const read = await watchFiles(() => good('POST', `backups/${made.filename}/verify?c=${c}`, { as: 'page' }))
+  assert.ok(read.some(entry => entry.call === 'readFileSync')); assert.ok(read.every(entry => entry.path === folder || entry.path === join(folder, made.filename)), 'a good name reads its own file and no other')
+  assert.deepEqual(everything(), calm, 'nothing was written, inside the folder or outside it'); assert.equal(readFileSync(join(outside, 'board-out.json'), 'utf8'), snapshot)
+  ok('a name with a slash, "..", an encoded "..", a null byte or another ending is refused with 400 and no file is read or written; a safe name that is not there is 404')
+
+  // an agent and an unknown caller: refused before anything is looked at, whatever the name
+  for (const name of [made.filename, 'board-gone.json', '..', '%2e%2e']) for (const who of others) {
+    let refused
+    const seen = await watchFiles(async () => { refused = await ask('POST', `backups/${name}/verify?c=${c}`, who) })
+    assert.equal(refused.status, 403); assert.deepEqual(refused.value, { error: 'Only the owner can check a backup, from the Collective page.' }); assert.deepEqual(seen, [])
+  }
+  // no other method checks one, and the two requests there already were stay as they are
+  for (const method of ['GET', 'PUT', 'PATCH', 'DELETE']) {
+    const answer = await ask(method, `backups/${made.filename}/verify?c=${c}`, { as: 'page' })
+    assert.equal(answer.status, 404, method); assert.deepEqual(answer.value, { error: 'Not found' })
+    assert.equal((await ask(method, `backups/${made.filename}/verify?c=${c}`, { as: workerPass })).status, 403, method)
+  }
+  assert.deepEqual((await good('GET', `backups?c=${c}`, { as: 'page' })).backups, [made])
+  const second = await good('POST', `backups?c=${c}`, { as: 'page' })
+  assert.deepEqual(Object.keys(second).sort(), ['createdAt', 'filename', 'sizeBytes']); assert.equal((await good('GET', `backups?c=${c}`, { as: 'page' })).backups.length, 2)
+  ok('an agent and an unknown caller cannot check a snapshot, no other method checks one, and taking and listing them are as before')
+
+  // ---- cleaning the build folders of idle copies
+  const copyOf = id => join(home, 'copies', id), handed = []
+  const withCopy = async (status, { copy = true } = {}) => {
+    const task = board.tasks.get((await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: `${status} copy` } })).id)
+    task.status = status
+    if (copy) { task.copy = { dir: copyOf(task.id), branch: `b-${task.id}` }; mkdirSync(join(task.copy.dir, 'target'), { recursive: true }); writeFileSync(join(task.copy.dir, 'target', 'built'), 'x') }
+    return task
+  }
+  const idle = [await withCopy('in_review'), await withCopy('done'), await withCopy('cancelled')]
+  const left = [await withCopy('todo'), await withCopy('in_progress'), await withCopy('blocked'), await withCopy('done', { copy: false })]
+  const gone = await withCopy('done'); rmSync(gone.copy.dir, { recursive: true })
+  // handed in while its run is still going: not idle yet
+  const running = board.tasks.get(busy.id)
+  running.status = 'in_review'; running.copy = { dir: copyOf(busy.id), branch: 'b' }; mkdirSync(join(running.copy.dir, 'target'), { recursive: true })
+  assert.ok((await good('GET', `state?c=${c}`, { as: 'page' })).workers.some(worker => worker.taskId === busy.id && worker.status === 'running'))
+  board.cleanBuildOutput = task => { handed.push(task.id) }
+  try {
+    for (const who of others) {
+      const refused = await ask('POST', `copies/clean-build?c=${c}`, who)
+      assert.equal(refused.status, 403); assert.deepEqual(refused.value, { error: 'Only the owner can clean idle build folders, from the Collective page.' })
+    }
+    assert.deepEqual(handed, [], 'nothing is queued for them')
+    const cleaned = await good('POST', `copies/clean-build?c=${c}`, { as: 'page' })
+    assert.deepEqual(cleaned, { ok: true, queued: 3, summary: 'Queued a cleanup of build folders for 3 idle copies. Copies that are still running, blocked, in progress, or built in the last 10 minutes are left alone.' })
+    assert.deepEqual(handed, idle.map(task => task.id))
+    for (const task of [...left, gone, running]) assert.ok(!handed.includes(task.id), task.title)
+    for (const task of idle.slice(1)) task.status = 'blocked'
+    assert.equal((await good('POST', `copies/clean-build?c=${c}`, { as: 'page' })).summary, 'Queued a cleanup of build folders for 1 idle copy. Copies that are still running, blocked, in progress, or built in the last 10 minutes are left alone.')
+    idle[0].status = 'in_progress'; handed.length = 0
+    assert.deepEqual(await good('POST', `copies/clean-build?c=${c}`, { as: 'page' }), { ok: true, queued: 0, summary: 'There are no idle copies to clean right now. Copies that are still running, blocked, in progress, or built in the last 10 minutes are left alone.' })
+    assert.deepEqual(handed, [])
+    for (const method of ['GET', 'PUT', 'DELETE']) { await ask(method, `copies/clean-build?c=${c}`, { as: 'page' }); assert.deepEqual(handed, [], method) }
+    assert.equal((await ask('POST', `copies/clean-build/more?c=${c}`, { as: 'page' })).status, 404); assert.deepEqual(handed, [])
+  } finally { delete board.cleanBuildOutput }
+  // with the real cleaning the answer comes at once; a build written a moment ago is left alone, as is every copy that is not idle
+  idle[0].status = 'done'
+  assert.equal((await good('POST', `copies/clean-build?c=${c}`, { as: 'page' })).queued, 1)
+  await board.buildCleaning
+  for (const task of [idle[0], left[1], left[2], running]) assert.ok(existsSync(join(task.copy.dir, 'target')), task.title)
+  const usage = await good('GET', `copies?c=${c}`, { as: 'page' })
+  assert.equal(usage.ok, undefined); assert.equal(usage.queued, undefined); assert.equal(typeof usage, 'object')
+  assert.equal((await ask('GET', `copies?c=${c}`, { as: workerPass })).status, 403)
+  assert.deepEqual((await ask('GET', `copies?c=${c}`, {})).value, { error: 'Only the owner can see how much disk the copies use, from the Collective page.' })
+  for (const task of [...idle, ...left, gone, running]) { rmSync(copyOf(task.id), { recursive: true, force: true }); delete task.copy }
+  writeFileSync(go, '')
+  ok('the owner queues a cleanup for idle in_review, done and cancelled copies only, an agent and an unknown caller queue nothing, and the copies view still works')
+}
+
 { // ---- the agents' command says in one plain sentence why a request did not work
   const bin = fileURLToPath(new URL('../bin/collective', import.meta.url)), scratch = mkdtempSync(join(tmpdir(), 'command-check-'))
   const stub = createServer((req, res) => {

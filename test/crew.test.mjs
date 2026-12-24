@@ -32,6 +32,23 @@ assert.match(refused?.message ?? '', /\{prompt\}/)
 assert.ok(!crew.runnerIds().includes('broken'), 'a refused runner is not stored')
 console.log('ok   a runner that would never receive the task is refused, and not stored')
 
+{ // ---- a running worker's summary says how many minutes it has been quiet; a finished one does not
+  const ago = ms => new Date(Date.now() - ms).toISOString()
+  const quiet = worker => crew.summary({ id: 'w-quiet', name: 'Builder', task: 'build it', ...worker })
+  const minutes = lastAt => Math.max(0, Math.round((Date.now() - Date.parse(lastAt)) / 60000))
+  const long = ago(15 * 60000), justNow = ago(4000), ahead = ago(-120000)
+  assert.equal(quiet({ status: 'running', lastAt: long }).quietMinutes, minutes(long)); assert.equal(minutes(long), 15)
+  assert.equal(quiet({ status: 'running', lastAt: ago(15 * 60000 + 5000) }).quietMinutes, 15, 'a few seconds past 15 is still 15')
+  assert.equal(quiet({ status: 'running', lastAt: justNow }).quietMinutes, 0)
+  assert.equal(quiet({ status: 'running', lastAt: ahead }).quietMinutes, 0, 'never below 0')
+  for (const lastAt of [undefined, '', 'not a time']) assert.ok(!('quietMinutes' in quiet({ status: 'running', lastAt })), 'no real time, no minutes')
+  for (const status of ['done', 'failed', 'stopped']) assert.ok(!('quietMinutes' in quiet({ status, lastAt: ago(3600000), endedAt: ago(3500000) })), 'a finished worker carries none')
+  const done = { status: 'done', lastAt: ago(3600000), endedAt: ago(3500000) }
+  assert.deepEqual(quiet(done), quiet({ ...done }), 'a finished summary does not move with the clock')
+  assert.deepEqual(Object.keys(quiet({ status: 'running', lastAt: long })).slice(0, 25), ['id', 'name', 'role', 'member', 'cli', 'model', 'parent', 'root', 'status', 'startedAt', 'endedAt', 'lastAt', 'lastLine', 'exitCode', 'cwd', 'taskId', 'costUsd', 'tokens', 'usage', 'phase', 'phaseAt', 'steps', 'same', 'circling', 'task'])
+  console.log(`ok   a running summary carries quietMinutes: ${JSON.stringify(JSON.parse(JSON.stringify(quiet({ status: 'running', lastAt: long }))))}`)
+}
+
 // The rule loop, reached the way the host reaches it: through a team member.
 crew.setTeam([{ name: 'Builder', role: 'builds things' }, { name: 'Reviewer' }])
 assert.equal(crew.rulesOf('Builder').sections.length, 0)
