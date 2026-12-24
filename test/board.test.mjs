@@ -810,6 +810,74 @@ const WRITES = 'date +%N >> "$CREW_AGENT.txt"; echo report'
   board.stop()
 }
 
+{ // ---- a keep or a drop whose choice cannot be written merges nothing and removes no copy
+  const { crew, board, project, git, repo } = attemptSetup({ argv: ['-c', 'sleep 0.05; echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report', '{prompt}'] })
+  const logged = []; crew.log = text => logged.push(String(text))
+  // a folder where the board's write wants its own file: every write at once fails until it is taken away
+  const inTheWay = `${board.boardFile}.tmp`
+  const block = () => mkdirSync(inTheWay), unblock = () => rmSync(inTheWay, { recursive: true, force: true })
+  const group = async title => {
+    const start = board.create({ title, project: project.id, attempts: ['W1', 'W2', 'W3'], by: 'you' })
+    await until(() => board.groupState(start) === 'ended', `the attempts at ${start.id} to end`); await quiet(crew)
+    return { start, attempts: board.attemptsOf(start) }
+  }
+  const untouched = (attempts, head) => {
+    assert.equal(git('rev-parse', 'HEAD'), head, 'nothing was merged'); assert.equal(git('status', '--porcelain'), '')
+    assert.equal(existsSync(join(repo, 'W1.txt')), false)
+    assert.equal(attempts.every(task => existsSync(join(task.copy.dir, `${task.assignee}.txt`))), true, 'every copy is still there')
+    assert.equal(attempts.some(task => task.status === 'cancelled'), false)
+  }
+  const head = git('rev-parse', 'HEAD')
+  const first = await group('the board cannot be saved')
+  const onDisk = () => JSON.parse(readFileSync(board.boardFile, 'utf8')).tasks.find(task => task.id === first.start.id).group
+  board.saveNow(); const revision = board.revision
+  block()
+  assert.throws(() => board.keepAttempt(first.start.id, first.attempts[0].id), /EISDIR|EEXIST|directory/i)
+  assert.equal(first.start.group.keeping, undefined, 'the mark is taken back'); assert.equal(first.start.group.closed, undefined)
+  assert.equal(board.revision, revision + 1, 'the same count of a write as saveNow')
+  untouched(first.attempts, head)
+  assert.throws(() => board.dropAttempts(first.start.id), /EISDIR|EEXIST|directory/i)
+  assert.equal(first.start.group.closed, undefined, 'the group is not dropped'); assert.equal(first.start.group.closedAt, undefined)
+  assert.notEqual(first.start.status, 'cancelled')
+  untouched(first.attempts, head)
+  assert.equal(onDisk().closed, undefined); assert.equal(onDisk().keeping, undefined)
+  ok('a keep and a drop whose choice cannot be written are thrown to the caller, merge nothing and leave every copy in place')
+  logged.length = 0
+  board.saveNow()
+  assert.equal(logged.filter(line => /could not save the board/.test(line)).length, 1, 'saveNow says it in the log and carries on')
+  ok('saveNow still swallows a write that fails')
+  unblock()
+  board.dropAttempts(first.start.id)
+  assert.equal(first.start.status, 'cancelled'); assert.equal(onDisk().closed, 'dropped')
+  assert.equal(first.attempts.every(task => task.status === 'cancelled' && !existsSync(task.copy.dir)), true)
+  assert.equal(git('rev-parse', 'HEAD'), head); assert.equal(git('show', `${first.attempts[0].copy.branch}:W1.txt`), 'by W1')
+  const second = await group('kept once the board can be saved')
+  block(); assert.throws(() => board.keepAttempt(second.start.id, second.attempts[0].id), /EISDIR|EEXIST|directory/i); untouched(second.attempts, head); unblock()
+  board.keepAttempt(second.start.id, second.attempts[0].id)
+  assert.equal(second.start.status, 'done'); assert.equal(second.start.group.kept, second.attempts[0].id)
+  assert.equal(readFileSync(join(repo, 'W1.txt'), 'utf8'), 'by W1\n')
+  assert.equal(second.attempts.every(task => !existsSync(task.copy.dir)), true)
+  ok('once the board can be written again, a drop and a keep work as before')
+  // the write that records "kept" fails, after the merge: the other copies stay, and the group is still "being kept"
+  const third = await group('kept, but not recorded'), merged = git('rev-parse', 'HEAD')
+  const chosen = third.attempts[1], others = third.attempts.filter(task => task !== chosen)
+  const merge = board.merge
+  board.merge = function (...args) { const result = merge.apply(this, args); block(); return result }
+  try { assert.throws(() => board.keepAttempt(third.start.id, chosen.id), /EISDIR|EEXIST|directory/i) } finally { board.merge = merge }
+  assert.notEqual(git('rev-parse', 'HEAD'), merged, 'the merge itself was made')
+  assert.deepEqual({ keeping: third.start.group.keeping, closed: third.start.group.closed, kept: third.start.group.kept, closedAt: third.start.group.closedAt }, { keeping: chosen.id, closed: undefined, kept: undefined, closedAt: undefined }, 'the group is as it was before that write')
+  assert.equal(others.every(task => existsSync(task.copy.dir) && task.status !== 'cancelled'), true, 'no other copy was removed')
+  assert.notEqual(third.start.status, 'done')
+  unblock()
+  board.finishInterruptedKeep(third.start) // what the next start does with a group still marked as being kept
+  assert.equal(third.start.group.closed, 'kept'); assert.equal(third.start.group.kept, chosen.id); assert.equal(third.start.group.keeping, undefined)
+  assert.equal(third.start.status, 'done'); assert.equal(others.every(task => task.status === 'cancelled' && !existsSync(task.copy.dir)), true)
+  board.finishKeep(third.start, chosen)
+  assert.equal(third.start.status, 'done'); assert.equal(git('status', '--porcelain'), '')
+  ok('a keep whose "kept" cannot be written removes no other copy, stays marked as being kept, and is finished safely afterwards')
+  board.stop()
+}
+
 { // ---- choose agents for me: fixed readiness rules, team order, nothing started
   const { crew, board } = make({ seconds: 0.05 })
   crew.addRunner({ id: 'other', bin: 'sh', argv: ['-c', 'sleep 0.05; echo report', '{prompt}'] })
@@ -1878,14 +1946,15 @@ await regression('T-83 F6: no status change on a settled attempt or a part under
 // ---- T-85: finding 9 finished. A Keep or Drop cut off after it was recorded, before the statuses and copies were done.
 /** Watch the board's immediate saves and keep the first file on disk that shows this group settled as `closed`. */
 const firstSettledSave = (board, file, startId, closed) => {
-  const seen = {}, realSave = board.saveNow.bind(board)
-  board.saveNow = () => {
-    realSave()
+  const seen = {}, realSave = board.saveNow.bind(board), realStrict = board.saveNowStrict.bind(board)
+  const look = () => {
     if (seen.snapshot) return
     const text = readFileSync(file, 'utf8')
     if (JSON.parse(text).tasks.find(task => task.id === startId)?.group?.closed === closed) seen.snapshot = text
   }
-  seen.restore = () => { board.saveNow = realSave }
+  board.saveNow = () => { realSave(); look() }
+  board.saveNowStrict = () => { realStrict(); look() } // the choice itself is written by the strict save
+  seen.restore = () => { board.saveNow = realSave; board.saveNowStrict = realStrict }
   return seen
 }
 const threadSizes = (board) => Object.fromEntries(board.list().map(task => [task.id, task.thread.length]))

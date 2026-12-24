@@ -4964,6 +4964,22 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
       ['neither kind known', { workRatio24h: { ...ratio, done: 1, docOrTestOnly: 0, productCode: 0 } }, 'In the last 24 hours: 1 done, 2 cancelled, 1 blocked, and 3 waiting for you to check.'],
     ]) { const lines = linesOf(await drawerWith({ workHealth })); check(`T-60 the 24 hour summary with ${what}`, lines.includes(line), lines.join('|')) }
 
+    // T-67: a calm note when most of the last day's sorted work was only notes or tests
+    const DRIFT = 'Most of the last day\'s sorted work only changed notes or tests.'
+    for (const [what, workHealth, shows] of [
+      ['4 of 5', { workRatio24h: { ...ratio, docOrTestOnly: 4, productCode: 1 } }, true],
+      ['5 and no product number', { workRatio24h: { ...ratio, docOrTestOnly: 5, productCode: undefined } }, true],
+      ['exactly 60%', { workRatio24h: { ...ratio, docOrTestOnly: 3, productCode: 2 } }, false],
+      ['only 4 sorted tasks', { workRatio24h: { ...ratio, docOrTestOnly: 4, productCode: 0 } }, false],
+      ['4 and 8', { workRatio24h: ratio }, false],
+      ['no 24 hour object', {}, false],
+      ['no work health', undefined, false],
+    ]) {
+      const tree = await drawerWith({ workHealth }), notes = all(tree).filter(node => node.type === 'p' && text(node) === DRIFT), lines = linesOf(tree)
+      check(`T-67 the paperwork note with ${what} ${shows ? 'shows once' : 'does not show'}`, notes.length === (shows ? 1 : 0) && text(tree).includes(DRIFT) === shows, lines.join('|'))
+      if (shows) check(`T-67 the paperwork note with ${what} is a calm amber line right after the summary`, lines[lines.indexOf(DRIFT) - 1].startsWith('In the last 24 hours: ') && notes[0].props.style.color.includes('--warn') && !notes[0].props.role && !notes[0].props.className && warningsOf(tree).length === 0, JSON.stringify(notes[0].props))
+    }
+
     // T-60: what the page asks the server after a refresh, and after a change of collective
     const stateAsks = () => asked.filter(url => /\/state\?/.test(url)), lastAsk = () => new URL(stateAsks().at(-1), 'http://box/').searchParams
     const linked = await openPage({ tag: 'tag-one' })
@@ -4991,6 +5007,49 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
     all(linked.draw()).find(node => node.type === page.BuilderTab).props.change('main')
     linked.draw(); await run()
     check('T-60 opening a collective the Queen made sends no old tag either', lastAsk().get('c') === 'main' && !lastAsk().has('since'), stateAsks().at(-1))
+
+    // T-67: an action stays with the collective that was open when it started, whatever is opened while it waits
+    {
+      const fetchBefore = globalThis.fetch, sent = [], held = {}
+      globalThis.fetch = async (url, options = {}) => {
+        const at = new URL(url, 'http://box/'), path = at.pathname.replace('/crew/api/', ''), method = options.method ?? 'GET'
+        if (path === 'state') { served = { ...base, company: at.searchParams.get('c'), tag: '' }; return fetchBefore(url, options) }
+        const call = `${method} ${path}`
+        sent.push(`${call} ${at.searchParams.get('c')}`)
+        if (held[call]) await held[call]
+        return { ok: true, json: async () => path === 'import' ? { id: 'loaded', name: 'Loaded' } : path === 'backups' && method === 'GET' ? { backups: [] } : { filename: 'board-9.json', summary: 'Done.' } }
+      }
+      const gate = () => { let open; const wait = new Promise(resolve => { open = resolve }); return { wait, open } }
+      const turns = async () => { for (let turn = 0; turn < 3; turn++) await settle() }
+      const switchTo = async id => { homeOf(linked.draw()).props.change(id); linked.draw(); await run() }
+      const settingsOf = more => { const render = mount(page.SettingsPop); return render({ state: { ...base, ...more }, refresh() {}, change() {}, close() {}, openCopies() {}, openHealth() {} }) }
+      const press = (tree, words) => all(tree).find(node => node.type === 'button' && text(node) === words).props.onClick()
+      try {
+        const file = gate(), picker = all(settingsOf()).find(node => node.type === 'input' && node.props.type === 'file')
+        picker.props.onChange({ target: { files: [{ text: () => file.wait }], value: 'x' } })
+        await switchTo('second')
+        check('T-67 nothing is loaded while the file is still being read', sent.length === 0, sent.join())
+        file.open('{"name":"Loaded"}'); await turns()
+        check('T-67 a file goes to the collective that was open when it was chosen', sent.join() === 'POST import main', sent.join())
+        homeOf(linked.draw()).props.refresh(); linked.draw(); await run()
+        check('T-67 a refresh after the switch asks for the new collective', lastAsk().get('c') === 'second', stateAsks().at(-1))
+        await poll()
+        check('T-67 and so does the usual look after it', lastAsk().get('c') === 'second', stateAsks().at(-1))
+
+        await switchTo('main'); sent.length = 0
+        const saved = gate(); held['PUT settings'] = saved.wait
+        press(settingsOf({ settings: { notifyUrl: 'https://ntfy.sh/x' } }), 'Send a test')
+        await switchTo('second'); saved.open(); await turns()
+        check('T-67 a test message saves and sends in the collective it was pressed in', sent.join() === 'PUT settings main,POST settings/notify-test main', sent.join())
+
+        await switchTo('main')
+        const drawn = await openHealth({ props: { close() {} } }), made = gate(); held['POST backups'] = made.wait; sent.length = 0
+        press(drawn.tree, 'Back up board now')
+        await switchTo('second'); made.open(); await turns()
+        check('T-67 a backup and the list after it stay with the collective it was pressed in', sent.join() === 'POST backups main,GET backups main', sent.join())
+        await switchTo('main')
+      } finally { globalThis.fetch = fetchBefore }
+    }
 
     // T-47: the backups in the health drawer
     const reply = value => ({ ok: true, json: async () => value }), refused = { ok: false, status: 500, json: async () => ({ error: '{"code":"EACCES"}' }) }

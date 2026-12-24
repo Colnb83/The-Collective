@@ -558,5 +558,202 @@ const megabytes = 'x'.repeat(4 << 20)
   ok('workHealth names the stalled workers and counts the last day\'s work by kind, in one quick look at memory')
 }
 
+{ // ---- the tidy of old copies, from the clock: everything else gets its turn, and only one is ever under way
+  const dir = mkdtempSync(join(tmpdir(), 'scale-tidy-')), repo = mkdtempSync(join(tmpdir(), 'scale-tidy-repo-'))
+  const git = (...args) => childProcess.execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'main'); writeFileSync(join(repo, 'a.txt'), 'one\n'); git('add', '-A'); git('commit', '-q', '-m', 'start')
+  // the clock of this board is caught, not waited for
+  const setTimer = globalThis.setInterval, clocks = []
+  globalThis.setInterval = (callback, ms, ...rest) => { if (ms === 20000) clocks.push(callback); return setTimer(callback, ms, ...rest) }
+  const logged = [], crew = new Crew({ stateDir: dir, log: text => logged.push(String(text)) })
+  let board
+  try { board = new Board(crew) } finally { globalThis.setInterval = setTimer }
+  crew.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', 'echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report', '{prompt}'] })
+  crew.setTeam([{ name: 'W1', cli: 'fake' }, { name: 'W2', cli: 'fake' }, { name: 'W3', cli: 'fake' }, { name: 'W4', cli: 'fake' }])
+  const project = board.saveProject({ name: 'p', cwd: repo, isolate: true })
+  const tasks = ['W1', 'W2', 'W3', 'W4'].map(name => board.create({ title: `by ${name}`, assignee: name, by: 'you', project: project.id }))
+  await until('the work to be handed in', () => tasks.every(task => task.status === 'in_review') && !crew.running().length)
+  for (const task of tasks) { board.update(task.id, { by: 'you', status: 'cancelled' }); task.updatedAt = new Date(Date.now() - 8 * 86400000).toISOString() }
+  const [one, two, bad, last] = tasks
+  assert.equal(tasks.every(task => existsSync(join(task.copy.dir, `${task.assignee}.txt`))), true)
+  childProcess.execFileSync('git', ['-C', bad.copy.dir, 'config', 'core.sshCommand', 'true']) // a copy git is refused in
+  const head = git('rev-parse', 'HEAD')
+
+  const real = { tidyGroupsAsync: board.tidyGroupsAsync, collectAsync: board.collectAsync, collect: board.collect, drain: board.drain }
+  let sweeps = 0
+  board.tidyGroupsAsync = function (...args) { sweeps++; return real.tidyGroupsAsync.apply(this, args) }
+  const exec = childProcess.execFileSync; let blocking = 0
+  childProcess.execFileSync = (...args) => { if (args[0] === 'git') blocking++; return exec(...args) }; syncBuiltinESMExports()
+  let turned = false, first, second, secondDone = false, stillThere
+  try {
+    board.collectedAt = 0
+    setImmediate(() => { turned = true })
+    first = board.collectAsync()
+    assert.equal(board.collecting, true, 'the guard is up before the first wait')
+    const startedAt = board.collectedAt
+    assert.ok(startedAt > 0)
+    board.collectedAt = 0 // even with the ten minutes long past, a second one does not start while one is under way
+    second = board.collectAsync().then(() => { secondDone = true; stillThere = existsSync(one.copy.dir) })
+    assert.equal(sweeps, 1, 'one sweep, not two'); assert.equal(board.collectedAt, 0, 'the second did not move the time of the last tidy')
+    board.collectedAt = startedAt
+    assert.equal(turned, false); assert.equal(existsSync(one.copy.dir), true, 'nothing is removed before the first wait')
+    await first
+  } finally { childProcess.execFileSync = exec; syncBuiltinESMExports() }
+  await second
+  assert.equal(turned, true, 'what was waiting for its turn ran before the sweep was done')
+  assert.equal(secondDone, true); assert.equal(stillThere, true, 'the second one came back at once, while the first was still at work')
+  assert.equal(sweeps, 1); assert.equal(board.collecting, false)
+  assert.equal(blocking, 0, 'no git that stops everything else')
+  for (const task of [one, two, last]) {
+    assert.equal(existsSync(task.copy.dir), false, `${task.id}: its copy is gone`)
+    assert.equal(git('show', `${task.copy.branch}:${task.assignee}.txt`), `by ${task.assignee}`, 'its work is kept on its branch')
+    assert.match(task.thread.at(-1).text, /its copy of the project was removed: the task was cancelled more than a week ago\. Its work is kept, unmerged, on the branch/)
+  }
+  assert.equal(existsSync(bad.copy.dir), true, 'the copy git was refused in stays')
+  assert.equal(logged.filter(line => line.startsWith(`${bad.id}: `) && /no longer a plain git copy/.test(line)).length > 0, true, 'and the log says why')
+  assert.equal(git('rev-parse', 'HEAD'), head, 'nothing was merged'); assert.equal(git('status', '--porcelain'), '')
+  ok('collectAsync: no blocking git, a turn for everything else, one sweep at a time, and one refused copy does not stop the rest')
+
+  // not more often than every ten minutes, and a sweep that fails does not leave the guard up
+  await board.collectAsync(); assert.equal(sweeps, 1, 'ten minutes have not passed')
+  board.tidyGroupsAsync = async () => { throw new Error('the tidy broke') }
+  board.collectedAt = 0
+  await assert.rejects(board.collectAsync(), /the tidy broke/)
+  assert.equal(board.collecting, false, 'the guard is down again')
+  board.tidyGroupsAsync = function (...args) { sweeps++; return real.tidyGroupsAsync.apply(this, args) }
+  board.collectedAt = 0; await board.collectAsync(); assert.equal(sweeps, 2, 'the next one runs')
+  ok('collectAsync keeps the ten minutes between sweeps, and a failed sweep does not block the next')
+
+  // the clock starts the async tidy, does not wait for it, and never the blocking one
+  assert.equal(clocks.length, 1)
+  let asked = 0, drained = 0
+  board.collectAsync = () => { asked++; return new Promise((resolve, reject) => setImmediate(() => reject(new Error('the tidy broke')))) }
+  board.collect = () => { throw new Error('the clock must not run the blocking tidy') }
+  board.drain = function (...args) { drained++; return real.drain.apply(this, args) }
+  logged.length = 0
+  clocks[0]()
+  assert.equal(asked, 1); assert.equal(drained, 1, 'the rest of the tick did not wait for the tidy')
+  assert.deepEqual(logged.filter(line => line.startsWith('routines: ')), [])
+  await until('the failed tidy to be logged', () => logged.some(line => line.startsWith('routines: ') && /the tidy broke/.test(line)))
+  Object.assign(board, real)
+  ok('the clock starts collectAsync without waiting for it, logs its failure, and does not call collect()')
+
+  // collect() itself is as it was: its sweep is done when it returns
+  childProcess.execFileSync('git', ['-C', bad.copy.dir, 'config', '--unset', 'core.sshCommand'])
+  board.collectedAt = 0; board.collect()
+  assert.equal(existsSync(bad.copy.dir), false, 'the sweep is finished when collect() returns')
+  assert.equal(git('show', `${bad.copy.branch}:W3.txt`), 'by W3')
+  board.stop(); crew.close?.(); rmSync(dir, { recursive: true, force: true }); rmSync(repo, { recursive: true, force: true })
+  ok('collect() still finishes its sweep before it returns')
+}
+
+{ // ---- the other copies the async tidy takes: work that is already in, an attempt that was not kept, a copy nobody recorded
+  const dir = mkdtempSync(join(tmpdir(), 'scale-tidy-kinds-')), repo = mkdtempSync(join(tmpdir(), 'scale-tidy-kinds-repo-'))
+  const git = (...args) => childProcess.execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'main'); writeFileSync(join(repo, 'a.txt'), 'one\n'); git('add', '-A'); git('commit', '-q', '-m', 'start')
+  const crew = new Crew({ stateDir: dir }), board = new Board(crew)
+  crew.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', 'echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report', '{prompt}'] })
+  crew.setTeam([{ name: 'W1', cli: 'fake' }, { name: 'W2', cli: 'fake' }, { name: 'W3', cli: 'fake' }, { name: 'W4', cli: 'fake' }])
+  const project = board.saveProject({ name: 'p', cwd: repo, isolate: true })
+  const isIn = board.create({ title: 'already in', assignee: 'W1', by: 'you', project: project.id })
+  const unrecorded = board.create({ title: 'not recorded', assignee: 'W2', by: 'you', project: project.id })
+  const start = board.create({ title: 'two attempts', project: project.id, attempts: ['W3', 'W4'], by: 'you' })
+  const attempts = board.attemptsOf(start)
+  await until('the work to be handed in', () => isIn.status === 'in_review' && unrecorded.status === 'in_review' && board.groupState(start) === 'ended' && !crew.running().length)
+  board.update(isIn.id, { by: 'you', status: 'cancelled' }); board.update(unrecorded.id, { by: 'you', status: 'cancelled' })
+  assert.equal(existsSync(isIn.copy.dir), true, 'cancelled just now, and not merged: it stays')
+  git('fetch', '-q', isIn.copy.dir, 'HEAD:refs/heads/brought') // its work went into the project another way
+  const lost = unrecorded.copy; delete unrecorded.copy; unrecorded.updatedAt = new Date(Date.now() - 40 * 60000).toISOString()
+  start.group.closed = 'dropped' // settled, and DSH stopped before the copies went
+  const head = git('rev-parse', 'HEAD')
+  board.spaceOf = () => ({ free: 50, total: 1000 })
+  const exec = childProcess.execFileSync; let blocking = 0
+  childProcess.execFileSync = (...args) => { if (args[0] === 'git') blocking++; return exec(...args) }; syncBuiltinESMExports()
+  try { board.collectedAt = 0; await board.collectAsync() } finally { childProcess.execFileSync = exec; syncBuiltinESMExports() }
+  assert.equal(blocking, 0, 'no git that stops everything else')
+  assert.equal(existsSync(isIn.copy.dir), false, 'a copy whose work is all in the project goes'); assert.equal(isIn.copy.merged, true)
+  assert.equal(git('show', 'brought:W1.txt'), 'by W1')
+  for (const task of attempts) {
+    assert.equal(existsSync(task.copy.dir), false, `${task.id}: the copy of an attempt that was not kept goes`)
+    assert.equal(git('show', `${task.copy.branch}:${task.assignee}.txt`), `by ${task.assignee}`)
+    assert.match(task.thread.at(-1).text, /its copy of the project was removed\. Its work is saved separately in the project folder/)
+  }
+  assert.equal(existsSync(lost.dir), false, 'on a nearly full disk the copy nobody recorded goes')
+  assert.equal(git('show', `${lost.branch}:W2.txt`), 'by W2')
+  assert.match(unrecorded.thread.at(-1).text, /a copy of the project left from before a restart was removed/)
+  assert.equal(git('rev-parse', 'HEAD'), head, 'nothing was merged'); assert.equal(git('status', '--porcelain'), '')
+  board.stop(); crew.close?.(); rmSync(dir, { recursive: true, force: true }); rmSync(repo, { recursive: true, force: true })
+  ok('collectAsync also takes a copy whose work is already in, an unkept attempt\'s copy and an unrecorded copy, each with its work kept')
+}
+
+{ // ---- the async tidy and what goes on meanwhile: a save made in a copy while it is being stored, and a board that is stopped
+  const dir = mkdtempSync(join(tmpdir(), 'scale-tidy-meanwhile-')), repo = mkdtempSync(join(tmpdir(), 'scale-tidy-meanwhile-repo-'))
+  const gitIn = (where, ...args) => childProcess.execFileSync('git', ['-C', where, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim()
+  const git = (...args) => gitIn(repo, ...args)
+  git('init', '-q', '-b', 'main'); writeFileSync(join(repo, 'a.txt'), 'one\n'); git('add', '-A'); git('commit', '-q', '-m', 'start')
+  const logged = [], crew = new Crew({ stateDir: dir, log: text => logged.push(String(text)) }), board = new Board(crew)
+  crew.addRunner({ id: 'fake', bin: 'sh', argv: ['-c', 'echo "by $CREW_AGENT" > "$CREW_AGENT.txt"; echo report', '{prompt}'] })
+  crew.setTeam(['W1', 'W2', 'W3', 'W4', 'W5'].map(name => ({ name, cli: 'fake' })))
+  const project = board.saveProject({ name: 'p', cwd: repo, isolate: true })
+  const [early, late, isIn] = ['W1', 'W2', 'W3'].map(name => board.create({ title: `by ${name}`, assignee: name, by: 'you', project: project.id }))
+  const start = board.create({ title: 'two attempts', project: project.id, attempts: ['W4', 'W5'], by: 'you' })
+  const attempts = board.attemptsOf(start)
+  await until('the work to be handed in', () => [early, late, isIn].every(task => task.status === 'in_review') && board.groupState(start) === 'ended' && !crew.running().length)
+  for (const task of [early, late, isIn]) board.update(task.id, { by: 'you', status: 'cancelled' })
+  const sweep = () => { board.collectedAt = 0; return board.collectAsync() }
+  const old = task => { task.updatedAt = new Date(Date.now() - 8 * 86400000).toISOString() }
+  // once, just before the first git step of the tidy that matches, a file is saved in the copy
+  const run = childProcess.execFile
+  const saveDuring = async (task, match) => {
+    let saved = false
+    childProcess.execFile = (file, args, ...rest) => {
+      if (!saved && match(args)) { saved = true; writeFileSync(join(task.copy.dir, 'late.txt'), 'late\n'); gitIn(task.copy.dir, 'add', '-A'); gitIn(task.copy.dir, 'commit', '-q', '-m', 'saved meanwhile') }
+      return run(file, args, ...rest)
+    }
+    syncBuiltinESMExports()
+    try { await sweep() } finally { childProcess.execFile = run; syncBuiltinESMExports() }
+    assert.equal(saved, true, 'the save was made during the tidy')
+  }
+  const ontoBranch = task => args => args.includes('update-ref') && args.includes(`refs/heads/${task.copy.branch}`) // its tip is fetched, and not on its branch yet
+  const afterStoring = args => args.includes('update-ref') && args.includes('-d') // its branch is written and looked at; the copy is about to go
+  const kept = task => {
+    assert.equal(existsSync(join(task.copy.dir, 'late.txt')), true, `${task.id}: its copy stays, with the save in it`)
+    assert.equal(task.thread.some(entry => /its copy of the project was removed/.test(entry.text)), false)
+    assert.throws(() => childProcess.execFileSync('git', ['-C', repo, 'show', `${task.copy.branch}:late.txt`], { stdio: 'ignore' }), 'the save is not on its branch')
+  }
+
+  // a board that is stopped while the first unkept attempt is being stored removes neither that copy nor the next
+  start.group.closed = 'dropped'
+  const stopped = sweep(); board.closed = true; await stopped
+  assert.equal(attempts.every(task => existsSync(join(task.copy.dir, `${task.assignee}.txt`))), true, 'no copy is removed once the board is stopped')
+  assert.equal(attempts.some(task => task.thread.some(entry => /its copy of the project/.test(entry.text))), false)
+  board.closed = true; await board.tidyGroupsAsync(); assert.equal(await board.tidyCopyAsync(attempts[1]), false)
+  assert.equal(attempts.every(task => existsSync(task.copy.dir)), true, 'nor by a pass that starts after the stop')
+  board.closed = false; await sweep()
+  assert.equal(attempts.every(task => !existsSync(task.copy.dir) && git('show', `${task.copy.branch}:${task.assignee}.txt`) === `by ${task.assignee}`), true, 'a board that is running takes them')
+  ok('collectAsync: a board stopped during the first unkept attempt removes no copy')
+
+  // a save that lands after the copy's tip was fetched and before it is written onto the branch
+  old(early); logged.length = 0
+  await saveDuring(early, ontoBranch(early)); kept(early)
+  assert.equal(logged.some(line => line.startsWith(`${early.id}: kept its copy: `) && /saved again while its work was being stored/.test(line)), true, 'the log says why')
+  await sweep()
+  assert.equal(existsSync(early.copy.dir), false); assert.equal(git('show', `${early.copy.branch}:late.txt`), 'late', 'the next tidy stores all of it, and only then the copy goes')
+  // a save that lands after the branch was written and looked at: the last look before the removal finds it
+  old(late)
+  await saveDuring(late, afterStoring); kept(late)
+  await sweep()
+  assert.equal(existsSync(late.copy.dir), false); assert.equal(git('show', `${late.copy.branch}:late.txt`), 'late')
+  // the same in a copy whose work was all in the project: the tip that was not stored is never written down as merged
+  git('fetch', '-q', isIn.copy.dir, 'HEAD:refs/heads/brought')
+  await saveDuring(isIn, ontoBranch(isIn)); kept(isIn)
+  assert.notEqual(isIn.copy.merged, true); assert.equal(isIn.copy.mergedHead, undefined, 'a tip its branch does not hold is not recorded as merged')
+  await sweep()
+  assert.equal(existsSync(join(isIn.copy.dir, 'late.txt')), true, 'and a later tidy does not take it for merged')
+  assert.equal(git('status', '--porcelain'), '')
+  board.stop(); crew.close?.(); rmSync(dir, { recursive: true, force: true }); rmSync(repo, { recursive: true, force: true })
+  ok('collectAsync: a save made in a copy while it is being stored keeps the copy, is never recorded as merged, and is on the branch before the copy goes')
+}
+
 console.log(`\n${passed} checks passed`)
 process.exit(0)

@@ -1134,4 +1134,63 @@ for (;;) Atomics.wait(wait, 0, 0, 60000)
   } finally { await gate.close(); rmSync(dir, { recursive: true, force: true }) }
 }
 
+{ // ---- Wave 10: a new shared ladder also reaches the other collectives that follow it, and not one with its own
+  const dir = mkdtempSync(join(tmpdir(), 'ladder-siblings-'))
+  const gate = await startGate({ stateDir: join(dir, 'state') })
+  // each collective's live board, caught as its ladder is read
+  const boards = new Map(), { escalationView } = Board.prototype
+  Board.prototype.escalationView = function () { boards.set(this.crew.stateDir, this); return escalationView.call(this) }
+  try {
+    const ids = {}
+    for (const name of ['Follows', 'Also follows', 'Own way']) ids[name] = (await gate.good('POST', 'companies', { body: { name } })).id
+    const all = ['main', ...Object.values(ids)]
+    for (const c of all) for (const id of ['rung-a', 'rung-b', 'rung-c']) await gate.good('POST', `runners?c=${c}`, { body: { id, bin: 'sh', argv: ['-c', 'sleep 1', '{prompt}'] } })
+    const old = ladderOf(['rung-a', 'rung-b'], 'old'), fresh = ladderOf(['rung-b', 'rung-c'], 'new'), own = ladderOf(['rung-a', 'rung-c'], 'own')
+    await gate.good('PUT', 'escalation?c=main', { body: { scope: 'hive', ladder: old } })
+    await gate.good('PUT', `escalation?c=${ids['Own way']}`, { body: { scope: 'collective', ladder: own } })
+    // a proposal made for the old ladder waits on a task in every collective, with the counts that led to it
+    const proposal = () => ({ id: 'E-1', from: 0, to: 1, fromStep: { ...old[0] }, toStep: { ...old[1] }, reason: 'Sent back twice.', kind: 'send-back', automatic: false })
+    const waiting = {}
+    for (const c of all) {
+      const made = await gate.good('POST', `tasks?c=${c}`, { body: { title: `waits in ${c}` } })
+      assert.deepEqual((await gate.good('GET', `escalation?c=${c}`, {})).escalation.effective, c === ids['Own way'] ? own : old)
+      const board = boards.get(c === 'main' ? join(dir, 'state') : join(dir, 'state', 'companies', c)), task = board.get(made.id)
+      task.escalationProposal = proposal()
+      Object.assign(board.escalationState(task), { sendBacks: 2, outcomes: 1, awaitingRun: true, lastOutcomeKind: 'failed' })
+      waiting[c] = { board, task, revision: board.revision }
+    }
+    // every collective read the shared file a moment ago; the change is made at once, within that same second
+    const saved = await gate.good('PUT', 'escalation?c=main', { body: { scope: 'hive', ladder: fresh } })
+    assert.deepEqual(saved.escalation.hive, fresh)
+    const SKIP = 'The ladder changed, so the earlier proposal was not applied.'
+    for (const c of ['main', ids.Follows, ids['Also follows']]) {
+      const { board, task, revision } = waiting[c], state = task.escalation
+      assert.equal(task.escalationProposal, undefined, `${c}: the stale proposal is gone`)
+      assert.deepEqual([state.skipped.at(-1).kind, state.skipped.at(-1).reason], ['ladder', SKIP], c); assert.equal(state.skipped.length, 1, `${c}: said once`)
+      assert.deepEqual([state.sendBacks, state.outcomes, state.awaitingRun, 'lastOutcomeKind' in state], [0, 0, false, false], `${c}: the counts start again`)
+      assert.ok(board.revision > revision, `${c}: and it is saved`)
+      const seen = (await gate.good('GET', `escalation?c=${c}`, {})).escalation
+      assert.deepEqual(seen.hive, fresh, `${c}: reads the new shared ladder at once`); assert.deepEqual(seen.effective, fresh, c); assert.equal(seen.override, null, c)
+      assert.equal((await gate.good('GET', `state?c=${c}`, {})).tasks.find(entry => entry.id === task.id).escalationProposal, undefined, `${c}: the page no longer offers it`)
+    }
+    { // the one with a ladder of its own keeps its proposal, its counts and its ladder
+      const { board, task, revision } = waiting[ids['Own way']], state = task.escalation
+      assert.deepEqual(task.escalationProposal, proposal())
+      assert.deepEqual([state.sendBacks, state.outcomes, state.awaitingRun, state.lastOutcomeKind, state.skipped.length], [2, 1, true, 'failed', 0])
+      assert.equal(board.revision, revision, 'nothing of it was saved again')
+      assert.deepEqual((await gate.good('GET', `escalation?c=${ids['Own way']}`, {})).escalation.effective, own)
+      assert.equal((await gate.good('GET', `state?c=${ids['Own way']}`, {})).tasks.find(entry => entry.id === task.id).escalationProposal.id, 'E-1')
+    }
+    // a change to one collective's own ladder is that collective's alone, and a follower with nothing to clear is not saved
+    const quiet = waiting[ids.Follows].board.revision
+    await gate.good('PUT', `escalation?c=${ids['Own way']}`, { body: { scope: 'collective', ladder: ladderOf(['rung-c', 'rung-a'], 'own') } })
+    assert.equal(waiting[ids['Own way']].task.escalationProposal, undefined, 'its own change clears its own proposal')
+    await gate.good('PUT', 'escalation?c=main', { body: { scope: 'hive', ladder: old } })
+    assert.equal(waiting[ids.Follows].board.revision, quiet, 'a follower with no proposal and no counts is left unsaved')
+    assert.deepEqual((await gate.good('GET', `escalation?c=${ids.Follows}`, {})).escalation.effective, old, 'and still reads the newest shared ladder')
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'state', 'escalation.json'), 'utf8')).hive, old, 'the shared file holds what was last saved, once')
+    ok('Wave 10: a new shared ladder clears stale proposals in every collective that follows it and is read there at once; one with its own ladder is untouched')
+  } finally { Board.prototype.escalationView = escalationView; await gate.close(); rmSync(dir, { recursive: true, force: true }) }
+}
+
 console.log(`\n${passed} checks passed`)

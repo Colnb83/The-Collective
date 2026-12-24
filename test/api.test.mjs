@@ -12,6 +12,7 @@ import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { Board } from '../lib/board.js'
 import { Crew } from '../lib/crew.js'
+import { Queen } from '../lib/queen.js'
 import { apply, pageVersion } from '../lib/index.js'
 
 let passed = 0
@@ -413,6 +414,8 @@ for (const name of ['Boss', 'W1', 'W2']) {
     assert.equal(c.tickets.size, 0, 'a tool check gets no live board pass') // U1
     assert.equal((await checking).code, 'answered')
     ok('a running tool check has no board pass')
+    assert.equal(c.workers.size, 0, 'the check was never one of this crew\'s runs')
+    c.saveNow() // the check itself writes nothing here any more: the list as this crew would save it now
     const saved = JSON.parse(readFileSync(join(c.stateDir, 'workers.json'), 'utf8'))
     assert.equal(saved.some(worker => worker.name.startsWith('Tool check')), false) // U8
     ok('a forgotten tool check is absent from the saved workers')
@@ -422,6 +425,43 @@ for (const name of ['Boss', 'W1', 'W2']) {
     assert.equal((await checkTool(c, 'probe-timeout', { timeoutMs: 300 })).code, 'silent') // U7 timeout
     ok('READY from a crashed or timed-out tool does not make it ready')
   } finally { c.close() }
+}
+
+{ // ---- Wave 10: a tool check runs on a crew of its own, so a full collective is still checked and keeps nothing of it
+  const { checkTool } = await import('../lib/toolcheck.js')
+  const liveDir = mkdtempSync(join(tmpdir(), 'tool-live-')), started = join(liveDir, 'started'), go = join(liveDir, 'go')
+  const live = new Crew({ stateDir: liveDir, maxRunning: 0 }), board = new Board(live) // no place free at all
+  const checkCrews = () => readdirSync(tmpdir()).filter(name => name.startsWith('collective-check-crew-'))
+  try {
+    live.addRunner({ id: 'probe-busy', bin: 'sh', argv: ['-c', `touch "${started}"; while [ ! -e "${go}" ]; do sleep 0.05; done; printf READY`, '{prompt}'] })
+    live.addRunner({ id: 'probe-other', bin: 'sh', argv: ['-c', 'printf READY', '{prompt}'] })
+    live.saveNow()
+    const file = join(liveDir, 'workers.json'), savedBefore = readFileSync(file, 'utf8'), writtenBefore = statSync(file).mtimeMs, spentBefore = board.spendAll()
+    const untouched = when => {
+      assert.equal(live.running().length, 0, `${when}: nothing runs in the collective`); assert.equal(live.workers.size, 0, `${when}: no run was added`)
+      assert.equal(live.tickets.size, 0, `${when}: no pass`); assert.equal(board.spendAll(), spentBefore, `${when}: the spend is as it was`)
+      assert.equal(readFileSync(file, 'utf8'), savedBefore, `${when}: the saved runs are as they were`); assert.equal(statSync(file).mtimeMs, writtenBefore, `${when}: and were not written again`)
+    }
+    assert.deepEqual(checkCrews(), [])
+    assert.throws(() => live.start({ cli: 'probe-busy', prompt: 'x', cwd: liveDir }, { kind: 'page', id: 'p' }), /already running/, 'the collective itself has no place free')
+    const checking = checkTool(live, 'probe-busy')
+    await until(() => existsSync(started), 'the check to start although the collective is full')
+    untouched('during the check')
+    const [home] = checkCrews()
+    assert.equal(checkCrews().length, 1, 'the check has a crew folder of its own'); assert.notEqual(join(tmpdir(), home), liveDir)
+    assert.deepEqual(JSON.parse(readFileSync(join(liveDir, 'runners.json'), 'utf8')).map(runner => runner.id), ['probe-busy', 'probe-other'], 'the collective keeps its own tools')
+    writeFileSync(go, '')
+    assert.equal((await checking).code, 'answered')
+    untouched('after the check')
+    assert.deepEqual(checkCrews(), [], 'the crew folder of the check is gone')
+    // ... also after a check that timed out, and one whose tool is not there
+    rmSync(go); rmSync(started)
+    assert.equal((await checkTool(live, 'probe-busy', { timeoutMs: 200 })).code, 'silent')
+    assert.equal((await checkTool(live, 'no-such-probe')).code, 'missing')
+    untouched('after a check that timed out'); assert.deepEqual(checkCrews(), [])
+    assert.deepEqual(readdirSync(tmpdir()).filter(name => name.startsWith('collective-check-')), [], 'nor is the empty folder it ran in')
+    ok('Wave 10: a tool check runs beside a full collective, adds no run, pass, spend or saved row to it, and removes its own crew folder')
+  } finally { writeFileSync(go, ''); board.stop(); live.close() }
 }
 
 { // ---- the page version is steady until the file on disk changes
@@ -1840,6 +1880,109 @@ for (const name of ['Boss', 'W1', 'W2']) {
 
   for (const task of tasks) await good('PATCH', `tasks/${task.id}?c=${c}`, { as: 'page', body: { status: 'cancelled' } })
   for (const worker of (await good('GET', `state?c=${c}`, { as: 'page' })).workers) if (worker.status === 'running') await ask('POST', `workers/${worker.id}/stop?c=${c}`, { as: 'page' })
+}
+
+{ // ---- Wave 10: a collective whose team is refused is not left behind, and a file never chooses a working folder
+  const listed = async () => (await good('GET', 'state', { as: 'page' })).companies.map(entry => entry.name)
+  const onDisk = () => readdirSync(join(dir, 'companies')).sort(), inFile = () => readFileSync(join(dir, 'companies.json'), 'utf8')
+  const before = { listed: await listed(), onDisk: onDisk(), inFile: inFile() }
+  const plan = team => ({ format: 'the-collective/1', agents: team, goals: [{ title: 'A goal' }], projects: [{ name: 'Site', goal: 'A goal' }] })
+  for (const [name, team, why] of [
+    ['W10 twins', [{ name: 'Twin', runsOn: 'fake' }, { name: 'twin', runsOn: 'fake' }], /Two team members are called/],
+    ['W10 circle', [{ name: 'A', runsOn: 'fake', reportsTo: 'B' }, { name: 'B', runsOn: 'fake', reportsTo: 'A' }], /reporting to themself/],
+  ]) {
+    const refused = await ask('POST', 'import', { as: 'page', body: { plan: plan(team), name } })
+    assert.notEqual(refused.status, 200, name); assert.match(refused.value.error, why)
+    assert.deepEqual(await listed(), before.listed, `${name}: not in the list`); assert.equal(inFile(), before.inFile, `${name}: not in the saved list`)
+    assert.deepEqual(onDisk(), before.onDisk, `${name}: no folder left on disk`)
+  }
+  // the name of a refused one is free again, and a good file still makes a whole collective
+  const elsewhere = join(dir, 'w10-not-chosen-by-a-file')
+  const made = await good('POST', 'import', { as: 'page', body: { name: 'W10 circle', plan: { ...plan([{ name: 'Lead', runsOn: 'fake' }, { name: 'Hand', runsOn: 'fake', reportsTo: 'Lead' }]),
+    projects: [{ name: 'Site', goal: 'A goal', folder: elsewhere, cwd: elsewhere }, { name: 'Plain' }] } } })
+  assert.equal(made.name, 'W10 circle'); assert.deepEqual(made.skipped, [])
+  const copy = await good('GET', `state?c=${made.id}`, { as: 'page' })
+  assert.deepEqual(copy.team.map(member => [member.name, member.reportsTo]), [['Lead', undefined], ['Hand', 'Lead']])
+  assert.deepEqual(copy.projects.map(project => project.name), ['Site', 'Plain']); assert.equal(copy.projects[0].goal, copy.goals[0].id)
+  for (const project of copy.projects) { assert.equal(project.cwd, undefined, 'no working folder from the file'); assert.equal('folder' in project, false) }
+  const kept = join(dir, 'companies', made.id, 'board.json')
+  await until(() => existsSync(kept) && /"Plain"/.test(readFileSync(kept, 'utf8')), 'the new board to be saved')
+  assert.doesNotMatch(readFileSync(kept, 'utf8').concat(JSON.stringify(copy.projects)), /w10-not-chosen-by-a-file/)
+  assert.ok((await listed()).includes('W10 circle')); assert.ok(onDisk().includes(made.id)); assert.match(inFile(), /W10 circle/)
+  ok('Wave 10: an import with a bad team leaves no collective anywhere, a good one works, and a folder named in the file is ignored')
+}
+
+{ // ---- Wave 10: the collective builder's own plan may still say where a project lives
+  const home = mkdtempSync(join(tmpdir(), 'api-builder-')), folder = join(home, 'the-work')
+  mkdirSync(folder)
+  writeFileSync(join(home, 'queen.json'), JSON.stringify({ settings: { cli: 'claude', model: 'm' } }))
+  writeFileSync(join(home, 'builder.json'), JSON.stringify({ cli: 'claude', model: 'm', messages: [], plan: { name: 'Built', agents: [{ name: 'Solo', role: 'does it', runsOn: 'claude' }], projects: [{ name: 'Site', folder }] } }))
+  let door, stop
+  await apply({ ...ctx, webServer: { getOrigin: () => 'http://127.0.0.1:3080', register: entry => { door = entry.handler; return () => {} } }, effect: make => { stop = make() } }, { stateDir: home })
+  const call = async (method, path, body) => {
+    const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), { method, url: `/crew/api/${path}`, headers: { host: '127.0.0.1:3080', 'x-crew-request': '1' }, socket: { remoteAddress: '127.0.0.1' } })
+    let status, text = ''
+    await door(req, { writeHead: code => { status = code }, end: chunk => { text += chunk ?? '' } })
+    assert.equal(status, 200, text)
+    return JSON.parse(text)
+  }
+  try {
+    const { builder } = await call('POST', 'builder/create', {})
+    assert.equal(builder.created.name, 'Built')
+    assert.deepEqual((await call('GET', `state?c=${builder.created.id}`)).projects.map(project => [project.name, project.cwd]), [['Site', folder]])
+    ok('Wave 10: a project in the builder\'s plan keeps its folder')
+  } finally { await stop() }
+}
+
+{ // ---- Wave 10: the owner's page hears of what moves without a save: a hold, an emergency stop, a step, the Queen's stop
+  const c = (await good('POST', 'companies', { as: 'page', body: { name: 'W10 stamp' } })).id
+  await good('POST', `runners?c=${c}`, { as: 'page', body: { id: 'rung', bin: 'sh', argv: ['-c', 'sleep 20', '{prompt}'] } })
+  await good('PUT', `team?c=${c}`, { as: 'page', body: { team: [{ name: 'Held', cli: 'rung', paused: true, pausedWhy: 'by you' }] } })
+  await good('PUT', `escalation?c=${c}`, { as: 'page', body: { scope: 'collective', ladder: [{ cli: 'rung', model: 'low' }, { cli: 'rung', model: 'high' }] } })
+  const made = []
+  for (const title of ['one', 'two']) made.push(await good('POST', `tasks?c=${c}`, { as: 'page', body: { title, assignee: 'Held', cwd: dir } }))
+  // The board of this collective and the Queen, caught as the owner's state reads them.
+  const { toolLimits } = Board.prototype, { view } = Queen.prototype
+  let board, queen
+  Board.prototype.toolLimits = function () { board = this; return toolLimits.call(this) }
+  Queen.prototype.view = function () { queen = this; return view.call(this) }
+  let first
+  try { first = await good('GET', `state?c=${c}`, { as: 'page' }) } finally { Board.prototype.toolLimits = toolLimits; Queen.prototype.view = view }
+  const [one, two] = made.map(task => board.get(task.id))
+  assert.match(String(one.waiting), /is paused$/); assert.equal(first.bulkStart.paused, 2); assert.equal(queen.stopped, false)
+  // how often the state is put together: not at all while the stamp says nothing has changed
+  const { agents } = Board.prototype
+  let tag, built = 0
+  Board.prototype.agents = function () { built++; return agents.call(this) }
+  const quiet = async what => {
+    tag = (await good('GET', `state?c=${c}`, { as: 'page' })).tag; built = 0
+    assert.deepEqual(await good('GET', `state?c=${c}&since=${tag}`, { as: 'page' }), { same: true, tag }, what); assert.equal(built, 0, `${what}: the state was not built`)
+  }
+  // each change is made straight on the live board or the Queen: no save, no new line on the task, nothing else moves
+  const news = async (what, change, check) => {
+    await quiet(`before ${what}`)
+    const revision = board.revision, stamps = [one, two].map(task => task.updatedAt)
+    change()
+    assert.equal(board.revision, revision, `${what}: no save`); assert.deepEqual([one, two].map(task => task.updatedAt), stamps, `${what}: no task was touched otherwise`)
+    const next = await good('GET', `state?c=${c}&since=${tag}`, { as: 'page' })
+    assert.ok(built > 0, `${what}: the stamp moved, so the state was built again`)
+    if (check) { assert.equal(next.same, undefined, `${what}: a new state is sent`); assert.notEqual(next.tag, tag, what); check(next) }
+    await quiet(`after ${what}`)
+  }
+  try {
+  await news('a hold for the owner', () => { two.ownerHold = true }, next => assert.equal(next.bulkStart.paused, 1))
+  await news('an emergency stop', () => { one.emergency = true }, next => { assert.equal(next.bulkStart.held, 1); assert.equal(next.bulkStart.paused, 0) })
+  await news('a step up the ladder', () => { one.level = { Held: 1 } }, next => { assert.equal(next.tasks.find(task => task.id === one.id).on, 'rung · high'); assert.equal(next.bulkStart.aboveStart, 1) })
+  // the Queen's own view does not say whether she is stopped, so there the stamp alone tells: the state is looked at again
+  await news('the Queen stopped', () => { queen.stopped = true })
+  await news('the Queen let go', () => { queen.stopped = false })
+  const { bulkStartView } = Board.prototype
+  try {
+    await news('what starts together', () => { Board.prototype.bulkStartView = function () { return { ...bulkStartView.call(this), words: 'Other words.' } } }, next => assert.equal(next.bulkStart.words, 'Other words.'))
+  } finally { Board.prototype.bulkStartView = bulkStartView }
+  } finally { Board.prototype.agents = agents; queen.stopped = false }
+  for (const task of made) await good('PATCH', `tasks/${task.id}?c=${c}`, { as: 'page', body: { status: 'cancelled' } })
+  ok('Wave 10: the state stamp follows a hold, an emergency stop, a task\'s step, the Queen\'s stop and what would start together, and is steady otherwise')
 }
 
 shutDown()

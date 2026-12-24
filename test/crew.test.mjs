@@ -4,7 +4,7 @@
 import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -635,7 +635,7 @@ console.log('\ncrew wiring ok')
       return JSON.parse(readFileSync(saw, 'utf8'))
     }
     // every argument in its place; the last one is the prompt, with the board's own words around it
-    const patch = join(state, 'dsh-agent-default.patch.yml'), start = ['--profile', 'headless', '--patch', patch]
+    const patch = join(state, 'dsh-agent-default-37a8eec1ce19.patch.yml'), start = ['--profile', 'headless', '--patch', patch]
     const routine = ['--permission-mode', 'workspace-write', '--approval-policy', 'never'], full = ['--permission-mode', 'danger-full-access', '--approval-policy', 'never']
     const resumed = ['--session-id', 'session-1']
     for (const [how, request, want] of [
@@ -651,8 +651,28 @@ console.log('\ncrew wiring ok')
       const { argv } = await seen(request)
       assert.deepEqual(argv.slice(0, -1), want, how); assert.match(argv.at(-1), /- hello/, how)
     }
-    assert.deepEqual(readdirSync(state).filter(name => name.endsWith('.patch.yml')), ['dsh-agent-default.patch.yml'], 'no access patch is written')
+    assert.deepEqual(readdirSync(state).filter(name => name.endsWith('.patch.yml')), ['dsh-agent-default-37a8eec1ce19.patch.yml'], 'no access patch is written')
     console.log('ok   a DSH run gets its access level as flags, fresh or resumed, and none without a level')
+
+    { // two models that read the same once their marks are replaced each get a file of their own
+      const patches = mkdtempSync(join(dir, 'patches-'))
+      const dash = dshPatch(patches, 'p:a-b'), under = dshPatch(patches, 'p:a_b')
+      assert.notEqual(dash, under, 'one file would be written over by the other')
+      for (const file of [dash, under]) assert.match(file, /dsh-agent-p_a_b-[0-9a-f]{12}\.patch\.yml$/, 'a readable name, then a short hash of the model')
+      assert.match(readFileSync(dash, 'utf8'), /^    model: "a-b"$/m); assert.match(readFileSync(under, 'utf8'), /^    model: "a_b"$/m)
+      assert.equal(dshPatch(patches), join(patches, 'dsh-agent-default-37a8eec1ce19.patch.yml'), 'no model: the same name every time')
+      for (const file of readdirSync(patches)) assert.equal(statSync(join(patches, file)).mode & 0o777, 0o600, `${file} is the owner's alone`)
+      // the same model and the same words again: the file is left exactly as it is
+      const long = new Date(Date.now() - 3_600_000)
+      utimesSync(dash, long, long)
+      const before = statSync(dash).mtimeMs
+      assert.equal(dshPatch(patches, 'p:a-b'), dash); assert.equal(statSync(dash).mtimeMs, before, 'nothing was written')
+      // other words are put in its place whole, and still the owner's alone
+      writeFileSync(dash, 'stale\n')
+      assert.equal(dshPatch(patches, 'p:a-b'), dash); assert.match(readFileSync(dash, 'utf8'), /^    model: "a-b"$/m); assert.equal(statSync(dash).mode & 0o777, 0o600)
+      assert.deepEqual(readdirSync(patches).sort(), [dash, under, dshPatch(patches)].map(file => file.slice(patches.length + 1)).sort(), 'no half-written file is left beside them')
+      console.log('ok   a DSH patch file is named by its model exactly, written whole, private, and left alone when nothing changed')
+    }
 
     const signIns = '- id: credentials\n  disabled: false\n- id: authorization\n  disabled: false\n- id: deepseek-account\n  disabled: false\n'
     const written = model => readFileSync(dshPatch(state, model), 'utf8')
