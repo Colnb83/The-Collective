@@ -322,6 +322,10 @@ for (const name of ['Boss', 'W1', 'W2']) {
   assert.deepEqual((await good('GET', 'state', { as: pass.W2 })).routines, []) // P06
   const routine = (await good('GET', 'routines', { as: 'page' })).routines.find(entry => entry.title === 'every two hours')
   assert.equal((await ask('POST', `routines/${routine.id}/run`, { as: pass.W2, body: {} })).status, 403) // P18
+  const listing = await ask('GET', 'routines', { as: pass.W2 })
+  assert.equal(listing.status, 403, 'a worker cannot list the routines'); assert.equal(listing.value.routines, undefined)
+  assert.equal((await good('GET', 'routines', { as: 'page' })).routines.length, 2, 'the page still gets the list')
+  assert.ok(Array.isArray((await good('GET', 'goals', { as: pass.W2 })).goals)); assert.ok(Array.isArray((await good('GET', 'projects', { as: pass.W2 })).projects))
   ok('a worker cannot see routines or run one')
   const saved = await good('GET', 'export', { as: 'page' })
   assert.deepEqual(saved.routines.map(routine => routine.minutes ?? routine.dailyAt), [120, '07:30'])
@@ -2345,6 +2349,153 @@ const asProcess = async (names, run) => {
     assert.equal(child.SECRET, 'hunter2', 'the runner\'s own environment is still applied')
     ok('Wave 11: runner_list shows no environment values, and worker_start drops an env its caller sends')
   }) } finally { stop?.(); rmSync(home, { recursive: true, force: true }) }
+}
+
+{ // ---- Wave 15: a helper reports only to its starter or its starter's own helper, brings no model or session flag, and an agent plants no project on a part
+  const c = (await good('POST', 'companies', { as: 'page', body: { name: 'Wave 15 sandbox' } })).id
+  const elsewhere = mkdtempSync(join(tmpdir(), 'w15-elsewhere-'))
+  await good('POST', `runners?c=${c}`, { as: 'page', body: { id: 'w15run', bin: 'sh',
+    argv: ['-c', `echo "$CREW_TICKET" > "${dir}/w15-$CREW_WORKER_ID.ticket"; echo "ARGS:$*"; sleep 60`, '--', '--model', '{model}', '{extra}', '{prompt}'] } })
+  await good('PUT', `team?c=${c}`, { as: 'page', body: { team: [
+    { name: 'Lead', cli: 'w15run', model: 'cheap', access: 'full' }, { name: 'Rep', cli: 'w15run', model: 'cheap', reportsTo: 'Lead' }, { name: 'Other', cli: 'w15run', model: 'cheap', access: 'full' },
+  ] } })
+  const tasks = {}
+  for (const name of ['Lead', 'Rep', 'Other']) tasks[name] = await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: `${name} works`, assignee: name, cwd: dir } })
+  const workers = async () => (await good('GET', `state?c=${c}`, { as: 'page' })).workers
+  const passOf = async id => {
+    const file = join(dir, `w15-${id}.ticket`)
+    await until(() => existsSync(file) && readFileSync(file, 'utf8').trim(), `${id} to write its pass`)
+    return readFileSync(file, 'utf8').trim()
+  }
+  await until(async () => (await workers()).filter(worker => worker.status === 'running' && worker.member).length === 3, 'the three agents to start')
+  const run = Object.fromEntries((await workers()).filter(worker => worker.status === 'running' && worker.member).map(worker => [worker.member, worker]))
+  const lead = await passOf(run.Lead.id), other = await passOf(run.Other.id)
+  const seen = async id => (await good('GET', `workers/${id}?c=${c}`, { as: 'page' })).worker
+  const start = (as, body) => ask('POST', `start?c=${c}`, { as, body: { prompt: 'help', ...body } })
+
+  // a run of somebody else, by id, by name, or a report's own run: refused, and nothing is started
+  const twin = (await good('POST', `start?c=${c}`, { as: other, body: { prompt: 'help', name: 'twin' } }))
+  const count = (await workers()).length
+  for (const reports_to of [run.Other.id, 'Other', run.Rep.id, 'Rep', twin.id, 'twin', 'nobody-at-all']) {
+    const refused = await start(lead, { name: 'stray', reports_to })
+    assert.equal(refused.status, 403, `reports_to ${reports_to}: ${JSON.stringify(refused.value)}`); assert.match(refused.value.error, /not your own run or a helper you started/)
+  }
+  assert.equal((await workers()).length, count, 'nothing was started')
+  // its own run, by id or by name; left out; and a helper it started itself
+  const first = await good('POST', `start?c=${c}`, { as: lead, body: { prompt: 'help', name: 'first', reports_to: run.Lead.id } })
+  const named = await good('POST', `start?c=${c}`, { as: lead, body: { prompt: 'help', name: 'named', reports_to: 'Lead' } })
+  const plain = await good('POST', `start?c=${c}`, { as: lead, body: { prompt: 'help', name: 'plain', taskId: tasks.Other.id } })
+  const second = await good('POST', `start?c=${c}`, { as: lead, body: { prompt: 'help', name: 'second', reports_to: first.id } })
+  for (const helper of [first, named, plain]) assert.deepEqual((await seen(helper.id)).parent, { kind: 'worker', id: run.Lead.id })
+  assert.deepEqual((await seen(second.id)).parent, { kind: 'worker', id: first.id })
+  // each works on its starter's task and on nobody else's: the task its pass reaches is the Lead's
+  for (const helper of [first, plain, second]) {
+    const own = await passOf(helper.id)
+    assert.equal((await good('GET', `tasks/${tasks.Lead.id}?c=${c}`, { as: own })).id, tasks.Lead.id)
+    assert.equal((await ask('GET', `tasks/${tasks.Other.id}?c=${c}`, { as: own })).status, 403, 'not the other agent\'s task')
+    assert.notEqual((await seen(helper.id)).taskId, tasks.Other.id)
+  }
+  // one step down only: not a helper of its helper, and a helper cannot name the run above it
+  const firstPass = await passOf(first.id)
+  const deep = await good('POST', `start?c=${c}`, { as: firstPass, body: { prompt: 'help', name: 'deep' } })
+  assert.deepEqual((await seen(deep.id)).parent, { kind: 'worker', id: first.id })
+  assert.equal((await start(lead, { name: 'stray', reports_to: deep.id })).status, 403, 'a helper of a helper is two steps down')
+  assert.equal((await start(firstPass, { name: 'stray', reports_to: run.Lead.id })).status, 403, 'a helper cannot hang a run under its own starter')
+  // a run in its own name, with no reports_to, is under the caller too: not under whoever that agent reports to
+  const report = await good('POST', `start?c=${c}`, { as: await passOf(run.Rep.id), body: { prompt: 'help', as: 'Rep', name: 'Rep' } })
+  assert.deepEqual((await seen(report.id)).parent, { kind: 'worker', id: run.Rep.id })
+  ok('Wave 15: a helper reports to its starter or to a helper its starter started, by id, and to no other run: anything else is 403 and starts nothing')
+
+  // model and session flags, with a separate value and with =value
+  const flagged = await good('POST', `start?c=${c}`, { as: lead, body: { prompt: 'the-task', name: 'flagged', extra_args: [
+    '--model', 'big-one', '-m', 'big-two', '--config', 'other.toml', '-c', 'short.toml', '--resume', 'old-session', '--continue', 'last-session',
+    '--model=big-three', 'after-model', '-m=big-four', 'after-m', '--config=x.toml', 'after-config', '-c=y.toml', 'after-c', '--resume=s1', 'after-resume', '--continue=s2', 'after-continue',
+    '--dangerously-skip-permissions', '--sandbox', 'danger-full-access', '--format-m', 'warm-model', '-monitor', '--safe-flag',
+  ] } })
+  let line = ''
+  await until(async () => (line = ((await good('GET', `workers/${flagged.id}?c=${c}`, { as: 'page' })).events ?? []).map(event => String(event.text ?? '')).find(text => text.includes('ARGS:')) ?? ''), 'the helper to print its arguments')
+  assert.equal(line.trim(), 'ARGS:--model cheap after-model after-m after-config after-c after-resume after-continue --format-m warm-model -monitor --safe-flag the-task',
+    'the blocked flags and their values are gone, the server\'s own model stays, and ordinary words stay')
+  ok('Wave 15: --model, -m, --config, -c, --resume and --continue are stripped from a helper\'s extra_args with their values; a word after --flag=value is kept')
+
+  // an agent's part takes the fields an agent may set, and no project or folder of its choosing
+  const project = await good('POST', `projects?c=${c}`, { as: 'page', body: { name: 'Elsewhere', cwd: elsewhere } })
+  const part = await good('POST', `tasks?c=${c}`, { as: lead, body: { title: 'a part', description: 'do it', assignee: 'Rep', subtask: true, hard: true, project: project.id, cwd: elsewhere, by: 'you', attemptKey: 'planted', createdBy: 'you', status: 'done' } })
+  const made = await good('GET', `tasks/${part.id}?c=${c}`, { as: 'page' })
+  assert.equal(made.project, undefined, 'the project was not taken'); assert.equal(made.cwd, dir, 'it works in the speaker\'s folder')
+  assert.equal(made.parent, tasks.Lead.id); assert.equal(made.assignee, 'Rep'); assert.equal(made.description, 'do it'); assert.equal(made.createdBy, 'Lead'); assert.notEqual(made.status, 'done')
+  assert.equal(made.attemptKey, undefined)
+  const owners = await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'the owner\'s own', project: project.id } })
+  const ownersTask = await good('GET', `tasks/${owners.id}?c=${c}`, { as: 'page' })
+  assert.equal(ownersTask.project, project.id, 'the page still sets a project'); assert.equal(ownersTask.cwd, elsewhere)
+  ok('Wave 15: a task an agent makes keeps the agent\'s folder and takes no project; the owner\'s page still sets one')
+
+  for (const id of [...Object.values(tasks).map(task => task.id), part.id, owners.id]) await good('PATCH', `tasks/${id}?c=${c}`, { as: 'page', body: { status: 'cancelled' } })
+  for (const worker of (await workers()).filter(worker => worker.status === 'running')) await ask('POST', `workers/${worker.id}/stop?c=${c}`, { as: 'page' })
+  rmSync(elsewhere, { recursive: true, force: true })
+}
+
+{ // ---- Wave 15: a collective's name with a long dash and an emoji still sends the notification, under a title of plain ASCII
+  const got = []
+  const stub = createServer((req, res) => { let body = ''; req.on('data', chunk => { body += chunk }); req.on('end', () => { got.push({ title: req.headers.title, body }); res.end('ok') }) })
+  await new Promise(resolve => stub.listen(0, '127.0.0.1', resolve))
+  try {
+    const c = (await good('POST', 'companies', { as: 'page', body: { name: 'Ops — 🚀 crew' } })).id
+    await good('PUT', `settings?c=${c}`, { as: 'page', body: { notifyUrl: `http://127.0.0.1:${stub.address().port}/topic` } })
+    assert.deepEqual(await good('POST', `settings/notify-test?c=${c}`, { as: 'page', body: {} }), { sent: true })
+    await until(() => got.length, 'the notification to arrive')
+    assert.equal(got[0].title, 'The Collective: Ops ? ? crew'); assert.match(got[0].title, /^[\x20-\x7e]+$/)
+    assert.equal(got[0].body, 'This is a test from The Collective. Notifications work.', 'the body is as it was')
+    ok('Wave 15: a name with an em dash and an emoji still sends the notification, and its Title header is ASCII only')
+  } finally { stub.closeAllConnections(); await new Promise(resolve => stub.close(resolve)) }
+}
+
+{ // ---- Wave 15: a worker's session starts only a tool the collective knows, without blocked flags, inside its own folder
+  const home = mkdtempSync(join(tmpdir(), 'crew-w15-tools-')), outside = mkdtempSync(join(tmpdir(), 'crew-w15-outside-')), tools = {}
+  let stop
+  mkdirSync(join(home, 'inner', 'deeper'), { recursive: true })
+  const session = { id: 'w15-session', status: 'idle', session: { header: { cwd: home } }, ctx: { tools: { register: tool => { tools[tool.name] = tool; return () => {} } } } }
+  const toolCtx = { logger: { warn() {}, info() {} }, agents: { list: () => [session], get: () => undefined }, on() {}, get: () => undefined,
+    webServer: { getOrigin: () => 'http://127.0.0.1:3080', register: () => () => {} }, effect: make => { stop = make() } }
+  await apply(toolCtx, { stateDir: home, toolCheckTimeoutMs: 400 })
+  const started = async () => (await tools.worker_list.execute({})).workers.length
+  const refused = async (args, pattern) => {
+    const count = await started(), error = await tools.worker_start.execute({ prompt: 'say it', wait_s: 20, ...args }).then(() => undefined, caught => caught)
+    assert.ok(error, `refused: ${JSON.stringify(args)}`); assert.match(error.message, pattern); assert.equal(await started(), count, 'nothing was started')
+  }
+  const FLAGS = ['--model', 'big', '-m=big', '--resume', 'old', '--continue', 'last', '-c', 'x.toml', '--config=y.toml', '--yolo', '--sandbox', 'open', '--safe-flag']
+  try {
+    await asProcess({}, async () => {
+      await tools.runner_add.execute({ id: 'teller', bin: 'sh', argv: ['-c', 'echo "ARGS:$*"; pwd', '--', '{extra}', '{prompt}'] })
+      await tools.runner_add.execute({ id: 'sitter', bin: 'sh', argv: ['-c', 'sleep 30', '{prompt}'] })
+    })
+    const sitter = await asProcess({}, () => tools.worker_start.execute({ cli: 'sitter', prompt: 'sit', cwd: join(home, 'inner'), wait_s: 0 }))
+    assert.equal(sitter.status, 'running')
+    await asProcess({ CREW_TICKET: 'pass-of-a-worker' }, async () => { // no running worker is named: the session's own folder is the limit
+      await refused({ cli: 'echo' }, /^echo is not something agents can run on, so no worker was started\.$/)
+      await refused({ cli: 'teller', cwd: outside }, /in its own folder/)
+      await refused({ cli: 'teller', cwd: '..' }, /in its own folder/)
+      const report = await tools.worker_start.execute({ cli: 'teller', prompt: 'say it', cwd: 'inner', extra_args: FLAGS, wait_s: 20 })
+      assert.equal(report.status, 'done', JSON.stringify(report))
+      assert.match(report.result, /^ARGS:--safe-flag say it$/m, 'the blocked flags and their values are stripped'); assert.match(report.result, /\/inner$/m, report.result)
+      assert.equal((await tools.worker_start.execute({ cli: 'teller', prompt: 'say it', wait_s: 20 })).status, 'done', 'with no cwd it starts in its own folder')
+    })
+    await asProcess({ CREW_TICKET: 'pass-of-a-worker', CREW_WORKER_ID: sitter.id }, async () => { // the running worker named for this session: its folder
+      await refused({ cli: 'teller', cwd: home }, /in its own folder/)
+      const inside = await tools.worker_start.execute({ cli: 'teller', prompt: 'say it', cwd: 'deeper', wait_s: 20 })
+      assert.equal(inside.status, 'done', JSON.stringify(inside)); assert.match(inside.result, /inner\/deeper$/m)
+      const same = await tools.worker_start.execute({ cli: 'teller', prompt: 'say it', wait_s: 20 })
+      assert.match(same.result, /inner$/m, 'with no cwd it works where that worker works')
+    })
+    await asProcess({}, async () => { // the owner's own chat is as it was: any program, any folder, its flags kept
+      const any = await tools.worker_start.execute({ cli: 'teller', prompt: 'say it', cwd: outside, extra_args: FLAGS, wait_s: 20 })
+      assert.equal(any.status, 'done', JSON.stringify(any)); assert.ok(any.result.includes(`ARGS:${FLAGS.join(' ')} say it`), any.result); assert.ok(any.result.trim().endsWith(outside.split('/').at(-1)), any.result)
+      const count = await started()
+      await tools.worker_start.execute({ cli: 'echo', prompt: 'say it', wait_s: 20 }); assert.equal(await started(), count + 1, 'a program the crew does not know still starts for the owner')
+      await tools.worker_stop.execute({ id: sitter.id })
+    })
+    ok('Wave 15: a worker\'s session is refused an unknown cli and a folder outside its own, has blocked flags stripped, and the owner\'s chat is unchanged')
+  } finally { stop?.(); rmSync(home, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }) }
 }
 
 shutDown()

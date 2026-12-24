@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Crew, readLine } from '../lib/crew.js'
-import { Board } from '../lib/board.js'
+import { Board, MODEL_SESSION_FLAGS, MODEL_SESSION_VALUE_FLAGS, PERMISSION_FLAGS, PERMISSION_VALUE_FLAGS } from '../lib/board.js'
 import { readJson, writeJson } from '../lib/store.js'
 
 let passed = 0
@@ -1013,6 +1013,23 @@ esac
   } finally {
     crew.stopAll(); try { await quiet(crew) } catch { /* it is stopping */ }; board.stop()
   }
+}
+
+{ // ---- Wave 15: model and session flags are told from ordinary words, and a flag written alone takes its value with it
+  const flags = ['--model', '-m', '--config', '-c', '--resume', '--continue']
+  for (const flag of flags) {
+    assert.ok(MODEL_SESSION_FLAGS.test(flag), flag); assert.ok(MODEL_SESSION_VALUE_FLAGS.test(flag), `${flag} takes the next argument`)
+    assert.ok(MODEL_SESSION_FLAGS.test(`${flag}=value`), `${flag}=value`); assert.equal(MODEL_SESSION_VALUE_FLAGS.test(`${flag}=value`), false, `${flag}=value holds its own value`)
+  }
+  for (const word of ['-monitor', '--models', '--modelx', '--format-m', 'warm-model', 'a-m', '-mc', '--configure', '-check', '--resumed', '--continued', 'resume', 'x--model', '-C', '-M', '--Model', '', 'm', '-'])
+    assert.equal(MODEL_SESSION_FLAGS.test(word) || MODEL_SESSION_VALUE_FLAGS.test(word), false, `"${word}" is an ordinary word`)
+  // the permission flags beside them are as they were
+  for (const flag of ['--dangerously-skip-permissions', '--allowedTools', '--sandbox', '-s', '--sandbox=open', '--yolo', '-y', '--add-dir', '-C']) assert.ok(PERMISSION_FLAGS.test(flag), flag)
+  for (const flag of ['--allowedTools', '--permission-mode', '--sandbox', '-s', '--add-dir', '-C']) assert.ok(PERMISSION_VALUE_FLAGS.test(flag), flag)
+  for (const word of ['--sandbox=open', '--yolo', '--dangerously-skip-permissions']) assert.equal(PERMISSION_VALUE_FLAGS.test(word), false, word)
+  for (const word of ['--safe-flag', '-monitor', 'words']) assert.equal(PERMISSION_FLAGS.test(word), false, word)
+  for (const flag of flags) assert.equal(PERMISSION_FLAGS.test(flag), false, `${flag} is not a permission flag: it has its own test`)
+  ok('Wave 15: --model, -m, --config, -c, --resume and --continue count only as a whole argument or as --flag=value, and the permission flags are unchanged')
 }
 
 console.log(`${passed} checks passed`)

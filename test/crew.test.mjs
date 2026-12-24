@@ -290,6 +290,40 @@ console.log('ok   a run that is not on the team cannot propose one')
   console.log('ok   a started run is on disk at once, with its pid')
 }
 
+// ---- a run that ends is saved by the timer, not by a rewrite of every run on the spot; close() writes the last word
+{
+  const dir = mkdtempSync(join(tmpdir(), 'crew-save-')), file = join(dir, 'workers.json')
+  const c = new Crew({ stateDir: dir })
+  const onDisk = id => JSON.parse(readFileSync(file, 'utf8')).find(worker => worker.id === id)
+  try {
+    const first = c.start({ command: 'sleep 5' }, { kind: 'session', id: 's' }), started = readFileSync(file, 'utf8')
+    c.finish(first, 'stopped')
+    assert.equal(readFileSync(file, 'utf8'), started, 'finish() does not rewrite the file before it returns')
+    assert.ok(c.saveTimer, 'it leaves the write to the timer')
+    for (let turn = 0; turn < 100 && onDisk(first.id).status === 'running'; turn++) await new Promise(done => setTimeout(done, 50))
+    assert.equal(onDisk(first.id).status, 'stopped', 'the ended run reaches the disk without anyone asking')
+
+    const run = c.start({ command: 'sleep 5' }, { kind: 'session', id: 's' })
+    const early = c.start({ command: 'sleep 5' }, { kind: 'session', id: 's' })
+    c.finish(early, 'stopped') // ended a moment before the shutdown: only the timer knows
+    c.close()
+    const last = readFileSync(file, 'utf8')
+    assert.equal(onDisk(early.id).status, 'stopped', 'close() writes what the timer had not yet written')
+    assert.ok(onDisk(run.id), 'the file close() wrote still holds the run')
+    assert.equal(onDisk(run.id).cutByRestart, true)
+    assert.ok(!c.saveTimer && !c.saveMaxTimer, 'no timer is left set')
+    c.finish(c.get(run.id), 'failed', { exitCode: 1 }) // the run ends after the shutdown has let go of the files
+    assert.equal(c.get(run.id).status, 'failed', 'memory is still updated')
+    assert.ok(!c.saveTimer && !c.saveMaxTimer, 'a late finish sets no timer')
+    c.save(); c.saveNow(); await c.saveInBackground()
+    await new Promise(done => setTimeout(done, 500))
+    assert.equal(readFileSync(file, 'utf8'), last, 'a late finish and a late save leave workers.json as close() wrote it')
+    assert.equal(readFileSync(join(dir, 'team.json'), 'utf8'), JSON.stringify(c.team, null, 1), 'and team.json too')
+    assert.ok(!c.saving)
+  } finally { c.close() }
+  console.log('ok   a finish is saved by the timer, and after close() a late finish or save does not change workers.json')
+}
+
 // ---- a thought is marked as thinking at the source, and ordinary messages still come through
 {
   // Claude says a thought in a "thinking" part, and a newer build calls the same part "reasoning".
