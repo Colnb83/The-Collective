@@ -4,7 +4,7 @@
 import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Crew } from '../lib/crew.js'
@@ -3576,6 +3576,90 @@ await regression('toolLimits lists the usage limits of the last two hours by too
     crew.start({ cli: 'spent', prompt: 'x' }, { kind: 'session', id: 's' }); await quiet(crew)
     crew.events.clear() // a finished run's activity is dropped after ten minutes
     assert.equal(board.toolLimits().spent.count, 1, 'the limit is still known then')
+  } finally { await done() }
+})
+
+const TOO_LONG = "Making this task's own copy of the project took too long and was stopped. Nothing half-made was left behind. Comment on the task to let it try again."
+/** Puts a git on PATH that starts making a copy and then hangs, with a helper of its own; any other git command is the real one. */
+const hangingGit = () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-git-')), path = process.env.PATH, pids = join(dir, 'pids')
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+  writeFileSync(join(dir, 'git'), `#!/bin/sh
+case " $* " in *" clone "*) for last; do :; done; mkdir -p "$last"; sleep 60 & echo "$$ $!" >> "${pids}"; wait;; *) exec "${real}" "$@";; esac
+`, { mode: 0o755 })
+  process.env.PATH = `${dir}:${path}`
+  const started = () => existsSync(pids) ? readFileSync(pids, 'utf8').trim().split(/\s+/).map(Number) : []
+  const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
+  return { started, running: () => started().filter(alive), restore: () => { process.env.PATH = path }, done: () => { process.env.PATH = path; for (const pid of started().filter(alive)) process.kill(pid, 'SIGKILL'); rmSync(dir, { recursive: true, force: true }) } }
+}
+
+await regression('a background copy that hangs is stopped at its deadline, says so plainly and leaves nothing behind', async () => {
+  const { makeCopyLater } = await import('../lib/workspace.js')
+  const { repo } = newRepo(), copies = mkdtempSync(join(tmpdir(), 'board-copies-')), git = hangingGit()
+  try {
+    await assert.rejects(makeCopyLater({ repo, dir: join(copies, 'T-1'), branch: 'collective/test/T-1', timeoutMs: 600 }), error => { assert.equal(error.message, TOO_LONG); return true })
+    assert.equal(git.started().length, 2, 'the git that hangs was really started')
+    await until(() => !git.running().length, 'the git that hung, and its helper, to be gone')
+    assert.deepEqual(readdirSync(copies), [], 'no half-made folder is left')
+  } finally { git.done(); rmSync(copies, { recursive: true, force: true }) }
+})
+
+await regression('a small repository is still copied in the background with the usual deadline, and other failures keep their message', async () => {
+  const { makeCopyLater } = await import('../lib/workspace.js')
+  const { repo, git } = newRepo(), copies = mkdtempSync(join(tmpdir(), 'board-copies-'))
+  try {
+    const dir = join(copies, 'T-1'), copy = await makeCopyLater({ repo, dir, branch: 'collective/test/T-1' })
+    assert.deepEqual(copy, { dir, branch: 'collective/test/T-1', base: git('rev-parse', 'HEAD') })
+    assert.equal(readFileSync(join(dir, 'a.txt'), 'utf8'), 'one\n')
+    await assert.rejects(makeCopyLater({ repo, dir: join(copies, 'T-2'), branch: 'not a branch' }), /^Error: Could not make a separate copy of the project: .*not a branch/)
+    assert.deepEqual(readdirSync(copies), ['T-1'])
+  } finally { rmSync(copies, { recursive: true, force: true }) }
+})
+
+await regression('copyTimeoutMinutes is honoured: a copy that hangs marks its task stuck, and a comment tries again in the background', async () => {
+  const before = process.env.COLLECTIVE_BIG_REPO_BYTES
+  process.env.COLLECTIVE_BIG_REPO_BYTES = '-1' // every project counts as big here
+  const { repo } = newRepo(), { crew, board } = make(), git = hangingGit()
+  try {
+    board.settings.copyTimeoutMinutes = 0.01
+    const project = board.saveProject({ name: 'p', cwd: repo, isolate: true })
+    const task = board.create({ title: 'top', assignee: 'W1', by: 'you', project: project.id })
+    assert.match(task.waiting, /copy of the project is being made/)
+    await until(() => !board.making.has(task.id), 'the copy to be given up')
+    assert.equal(task.status, 'blocked'); assert.equal(task.waiting, undefined); assert.equal(task.copyFailed, TOO_LONG)
+    assert.ok(task.thread.at(-1).text.endsWith(`It could not start. ${TOO_LONG}`), task.thread.at(-1).text)
+    assert.equal(git.started().length, 2, 'the copy was not tried a second time the usual way')
+    assert.deepEqual([task.copy, task.runs.length], [undefined, 0])
+    git.restore(); delete board.settings.copyTimeoutMinutes
+    board.comment(task.id, { by: 'you', text: 'try again' })
+    assert.ok(board.making.has(task.id), 'the new try is made in the background too')
+    await until(() => task.status === 'in_review', 'the task to run after the comment')
+    assert.equal(task.copyFailed, undefined); assert.ok(existsSync(task.copy.dir))
+  } finally {
+    git.done(); board.stop(); crew.stopAll(); await quiet(crew)
+    if (before === undefined) delete process.env.COLLECTIVE_BIG_REPO_BYTES; else process.env.COLLECTIVE_BIG_REPO_BYTES = before
+  }
+})
+
+await regression('recentStats counts the runs that ended lately, in all and by tool, from memory only', async () => {
+  const { dir, crew, board, done } = switchSetup()
+  try {
+    const none = { runs: 0, done: 0, failed: 0, stopped: 0 }
+    assert.deepEqual(board.recentStats(), { windowMs: 86400000, ...none, byTool: {} })
+    const ago = hours => new Date(Date.now() - hours * 3600000).toISOString()
+    const add = (id, cli, status, endedAt) => crew.workers.set(id, { id, name: id, cli, status, startedAt: ago(30), endedAt, parent: {} })
+    add('a', 'claude', 'done', ago(0.5)); add('b', 'claude', 'failed', ago(5)); add('c', 'kimi', 'stopped', ago(23)); add('d', undefined, 'lost', ago(2))
+    add('e', 'claude', 'done', ago(25)); add('f', 'grok', 'running'); add('g', 'grok', 'running', ago(1)); add('h', 'grok', 'done'); add('i', 'grok', 'done', 'no time')
+    const files = () => readdirSync(dir, { recursive: true }).sort()
+    board.saveNow(); crew.saveNow()
+    const before = files(), save = board.save, crewSave = crew.save
+    board.save = crew.save = () => assert.fail('nothing is saved')
+    assert.deepEqual(board.recentStats(), { windowMs: 86400000, runs: 4, done: 1, failed: 1, stopped: 1, byTool: {
+      claude: { runs: 2, done: 1, failed: 1, stopped: 0 }, kimi: { ...none, runs: 1, stopped: 1 }, '(none)': { ...none, runs: 1 } } })
+    assert.deepEqual(board.recentStats(3600000), { windowMs: 3600000, ...none, runs: 1, done: 1, byTool: { claude: { ...none, runs: 1, done: 1 } } })
+    board.save = save; crew.save = crewSave
+    assert.deepEqual(files(), before, 'no file is written')
+    crew.workers.clear()
   } finally { await done() }
 })
 

@@ -26,10 +26,14 @@ if (!verb || verb === '-h' || verb === '--help') {
   process.exit(0)
 }
 if (!url || !token || !parent) fail('this command only works inside a worker started by the DSH crew add-on')
+const unreachable = () => fail('The collective could not be reached. It may be stopped or still starting.')
+const refusals = { 400: 'That request was not accepted.', 403: 'That is not allowed.' }
+/** An error worth showing as it is: one short line of words, not raw data or a stack trace. */
+const isPlain = text => typeof text === 'string' && text.trim() !== '' && text.length <= 500 && !/[\r\n{}]|Unhandled/.test(text)
 const call = async (path, method = 'GET', body) => {
-  const response = await fetch(`${url}/crew/api/${path}`, { method, headers: { 'x-crew-ticket': token, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined })
-  const value = await response.json().catch(() => ({}))
-  if (!response.ok) fail(value.error || `request failed (${response.status})`)
+  const response = await fetch(`${url}/crew/api/${path}`, { method, headers: { 'x-crew-ticket': token, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined }).catch(unreachable)
+  const value = await response.json().catch(error => error instanceof SyntaxError ? {} : unreachable())
+  if (!response.ok) fail(isPlain(value?.error) ? value.error : refusals[response.status] ?? `The request failed (${response.status}).`)
   return value
 }
 const wait = async id => {

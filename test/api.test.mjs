@@ -3,11 +3,13 @@
 // Run with: node test/api.test.mjs
 import './tidy.mjs'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
 import { apply, pageVersion } from '../lib/index.js'
 
 let passed = 0
@@ -1447,13 +1449,15 @@ for (const name of ['Boss', 'W1', 'W2']) {
   await good('PUT', `settings?c=${c}`, { as: 'page', body: { maxRunning: 1 } })
   await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'waits for a place', assignee: 'Idle', cwd: dir } })
   for (const status of ['blocked', 'cancelled']) await good('PATCH', `tasks/${(await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: status } })).id}?c=${c}`, { as: 'page', body: { status } })
-  const { stateFiles, uptimeSeconds, ...counts } = await good('GET', `health?c=${c}`, { as: 'page' })
+  const { stateFiles, uptimeSeconds, recent24h, ...counts } = await good('GET', `health?c=${c}`, { as: 'page' })
   const shown = await good('GET', `state?c=${c}`, { as: 'page' }), having = status => shown.tasks.filter(entry => entry.status === status).length
   assert.deepEqual(counts, { tasksByStatus: { todo: having('todo'), in_progress: having('in_progress'), in_review: having('in_review'), blocked: having('blocked'), done: having('done'), cancelled: 1 },
     running: 1, queued: 1, blocked: having('blocked'), maxRunning: 1, toolLimits: shown.toolLimits })
   assert.ok(counts.blocked >= 1); assert.equal(counts.toolLimits.spent.count, 1)
   assert.ok(Number.isInteger(uptimeSeconds) && uptimeSeconds >= 0 && uptimeSeconds <= process.uptime())
-  for (const key of ['tasksByStatus', 'stateFiles', 'uptimeSeconds']) assert.equal(key in shown, false, 'the state itself stays as it was')
+  for (const key of ['runs', 'done', 'failed', 'stopped']) assert.equal(typeof recent24h[key], 'number', key)
+  assert.ok(recent24h.byTool && typeof recent24h.byTool === 'object')
+  for (const key of ['tasksByStatus', 'stateFiles', 'uptimeSeconds', 'recent24h']) assert.equal(key in shown, false, 'the state itself stays as it was')
   // the collective saves these files by itself now and then, so each look comes straight after they are put in place
   const files = ['board.json', 'workers.json'].map(name => join(dir, 'companies', c, name))
   const sizes = async (...expected) => { const got = (await good('GET', `health?c=${c}`, { as: 'page' })).stateFiles; return JSON.stringify(got) === JSON.stringify({ 'board.json': expected[0], 'workers.json': expected[1] }) }
@@ -1473,6 +1477,43 @@ for (const name of ['Boss', 'W1', 'W2']) {
   await until(async () => (await good('GET', `state?c=${c}`, { as: 'page' })).workers.every(run => run.member !== 'Busy' || run.status !== 'running'), 'the run to end')
   assert.deepEqual(await member('Busy'), moved)
   ok('a run that ends after its switch was cancelled leaves the agent on its tool')
+}
+
+{ // ---- the agents' command says in one plain sentence why a request did not work
+  const bin = fileURLToPath(new URL('../bin/collective', import.meta.url)), scratch = mkdtempSync(join(tmpdir(), 'command-check-'))
+  const stub = createServer((req, res) => {
+    const { status, body, cut } = answers[Number(req.url.split('/')[4])]
+    res.writeHead(status, cut ? { 'content-length': 100 } : {})
+    if (cut) res.write(body, () => res.destroy()); else res.end(body)
+  })
+  const allowed = 'That is not allowed.', accepted = 'That request was not accepted.', unreachable = 'The collective could not be reached. It may be stopped or still starting.'
+  const answers = [
+    { status: 400, body: '{"error":"Say which agent"}', says: 'Say which agent' },
+    { status: 403, body: '{"error":"That task is not yours to change"}', says: 'That task is not yours to change' },
+    { status: 400, body: '{"detail":"raw"}', says: accepted },
+    { status: 403, body: '{"error":{"code":7}}', says: allowed },
+    { status: 403, body: 'null', says: allowed },
+    { status: 400, body: JSON.stringify({ error: 'Unhandled: x\n    at run (file.js:1:2)' }), says: accepted },
+    { status: 400, body: JSON.stringify({ error: 'x'.repeat(5000) }), says: accepted },
+    { status: 400, body: '<h1>{Bad}</h1>', says: accepted },
+    { status: 403, body: '<h1>{No}</h1>', says: allowed },
+    { status: 500, body: 'Error: {boom}\n    at run (file.js:1:2)', says: 'The request failed (500).' },
+    { status: 200, body: '{"id":', cut: true, says: unreachable },
+  ]
+  await new Promise(resolve => stub.listen(0, '127.0.0.1', resolve))
+  const origin = `http://127.0.0.1:${stub.address().port}`
+  const command = (...args) => new Promise(resolve => execFile(process.execPath, [bin, ...args], { cwd: scratch, timeout: 15_000, env: { ...process.env, NO_COLOR: undefined, FORCE_COLOR: undefined /* Node warns on stderr when both are set */, CREW_URL: origin, CREW_TICKET: 'pass', CREW_WORKER_ID: 'w1' } },
+    (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr })))
+  const says = async (id, sentence) => {
+    const { code, stdout, stderr } = await command('task', 'show', String(id))
+    assert.equal(stderr, `collective: ${sentence}\n`); assert.equal(code, 2); assert.equal(stdout, '')
+    assert.doesNotMatch(stderr, /\{|Unhandled|^\s+at /m)
+  }
+  try { await Promise.all(answers.map((answer, id) => says(id, answer.says))) }
+  finally { stub.closeAllConnections(); await new Promise(resolve => stub.close(resolve)) }
+  await says(0, unreachable) // nothing listens there any more
+  rmSync(scratch, { recursive: true, force: true })
+  ok('the agents\' command prints one plain sentence for a refused request, an answer it cannot read and a collective it cannot reach')
 }
 
 shutDown()

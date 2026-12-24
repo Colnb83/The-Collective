@@ -4902,6 +4902,46 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
     copies = async () => ({ ok: false, status: 500, json: async () => ({ error: 'EACCES' }) })
     shown = await openDrawer(fromSettings)
     check('T-26 a failed call says so in plain words', text(shown.tree).includes('The list of copies could not be loaded.') && !text(shown.tree).includes('EACCES'), text(shown.tree))
+
+    // T-40: the health figures, asked for only when their drawer opens
+    const stateFetch = globalThis.fetch, healthCalls = () => asked.filter(url => /\/health\?/.test(url)).length
+    const figures = { tasksByStatus: {}, running: 3, queued: 5, blocked: 2, maxRunning: 12, toolLimits: {}, stateFiles: { 'board.json': 2621440, 'workers.json': 41984 }, uptimeSeconds: 97200, recent24h: { byTool: { claude: { runs: 9, done: 7 }, grok: { runs: 1, done: 0 } } } }
+    let health = async () => ({ ok: true, json: async () => figures })
+    globalThis.fetch = async url => /\/health\?/.test(url) ? (asked.push(url), health()) : stateFetch(url)
+    const healthButton = tree => all(tree).find(node => node.type === 'button' && text(node) === 'Collective health')
+    const healthDrawer = tree => all(tree).find(node => node.type === page.HealthPop)
+    const openHealth = async node => { const render = mount(page.HealthPop), draw = () => render(node.props); const first = draw(); await run(); const tree = draw(); await run(); return { first, tree, draw } }
+    const well = await openPage({})
+    all(well.tree).find(node => node.type === 'button' && text(node) === 'Settings').props.onClick()
+    const wellSettings = mount(page.SettingsPop)(all(well.draw()).find(node => node.type === page.SettingsPop).props); effects = []
+    check('T-40 Settings shows the Collective health button beside Copies & disk', Boolean(healthButton(wellSettings)) && buttonsOf(wellSettings).length === 1)
+    const looksBefore = asked.length
+    await poll(); well.draw(); await run()
+    check('T-40 the ordinary refresh and Settings never ask for health', asked.length > looksBefore && healthCalls() === 0, asked.join())
+    healthButton(wellSettings).props.onClick()
+    const healthNode = healthDrawer(well.draw())
+    check('T-40 the button opens the health drawer', Boolean(healthNode))
+    const healthy = await openHealth(healthNode), told = text(healthy.tree)
+    check('T-40 the drawer is a dialog titled Collective health', healthy.tree.props.role === 'dialog' && healthy.tree.props['aria-label'] === 'Collective health' && told.startsWith('Collective health'))
+    check('T-40 opening the drawer asks for health once', healthCalls() === 1 && text(healthy.first).includes('Loading'), String(healthCalls()))
+    check('T-40 the drawer shows the size of both state files', told.includes('board.json: 2.5 MB') && told.includes('workers.json: 41 KB'), told)
+    check('T-40 the drawer shows how long the collective has been up', told.includes('Up for: 1 day 3 hours'), told)
+    check('T-40 the drawer shows what is working, queued and blocked', ['Working: 3', 'Queued: 5', 'Blocked: 2'].every(words => told.includes(words)), told)
+    check('T-40 the drawer shows each tool\'s successes out of its runs', told.includes('claude: 7 of 9 runs succeeded') && told.includes('grok: 0 of 1 run succeeded'), told)
+    await poll(); well.draw(); await run(); healthy.draw(); await run()
+    check('T-40 an open drawer does not ask again at the next refresh', healthCalls() === 1, String(healthCalls()))
+    healthNode.props.close()
+    const shut = well.draw(); await run()
+    check('T-40 closing the drawer takes it away and asks for nothing', !healthDrawer(shut) && healthCalls() === 1)
+    health = async () => ({ ok: true, json: async () => ({ ...figures, recent24h: undefined, uptimeSeconds: 40 }) })
+    const partial = text((await openHealth(healthNode)).tree)
+    check('T-40 opening it again asks again', healthCalls() === 2)
+    check('T-40 without the 24 hour figures the others still show, with one plain line', ['board.json: 2.5 MB', 'Up for: less than a minute', 'Working: 3', 'Queued: 5', 'Blocked: 2'].every(words => partial.includes(words)) && partial.split('The 24 hour figures are not in this answer.').length === 2, partial)
+    health = async () => ({ ok: true, json: async () => ({ ...figures, recent24h: { byTool: {} } }) })
+    check('T-40 a day without runs says so', text((await openHealth(healthNode)).tree).includes('No runs in the last 24 hours.'))
+    health = async () => ({ ok: false, status: 500, json: async () => ({ error: '{"code":"EACCES"}' }) })
+    const broken = text((await openHealth(healthNode)).tree)
+    check('T-40 a failed call says so in plain words', broken.includes('The health figures could not be loaded.') && !broken.includes('EACCES') && !broken.includes('Loading'), broken)
   } finally { globalThis.fetch = realFetch; globalThis.setTimeout = realTimer; globalThis.clearTimeout = realClear; globalThis.document = documentBefore; globalThis.window.addEventListener = listenerBefore }
 }
 
@@ -5002,6 +5042,53 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
     await press(moved.panel, 'Save')
     const kept = calls[0].body.team[0]
     check('T-33 Save after a switch keeps the new tool and model, without the old flags', kept.cli === 'grok' && kept.model === 'grok-4.7' && kept.extraArgs === '', JSON.stringify(kept))
+
+    // T-40: several agents moved to one tool in a single request
+    const team = stateOf(agent('Ann'), agent('Bob & Co'), agent('Cat'), agent('Dan')), label = 'Switch several agents...'
+    let bulkRefreshed = 0
+    const orgView = mount(page.OrgTab), drawOrg = () => orgView({ state: team, nav: {}, go() {}, refresh: () => { bulkRefreshed++ } })
+    const formIn = tree => all(tree).find(node => node.type?.name === 'SwitchSeveral')
+    check('T-40 the Org list has the button beside Add agent, with the form closed', Boolean(button(drawOrg(), label)) && Boolean(button(drawOrg(), 'Add agent')) && !formIn(drawOrg()))
+    button(drawOrg(), label).props.onClick()
+    const formNode = formIn(drawOrg()), form = mount(formNode.type), drawForm = (state = team) => form({ ...formNode.props, state })
+    const tickBox = name => all(all(drawForm()).find(node => node.type === 'label' && text(node).startsWith(`${name} · `))).find(node => node.type === 'input')
+    const tick = (name, checked = true) => tickBox(name).props.onChange({ target: { checked } })
+    const APPLY = 'Switch ticked agents', off = () => button(drawForm(), APPLY).props.disabled === true
+    check('T-40 the form offers the tools a single switch offers', listed(drawForm()) === 'claude,grok,dsh', listed(drawForm()))
+    await press(drawForm(), APPLY)
+    check('T-40 with nothing chosen the button is off and sends nothing', off() && calls.length === 0)
+    tick('Ann')
+    await press(drawForm(), APPLY)
+    check('T-40 with a tick but no tool the button is off and sends nothing', off() && calls.length === 0)
+    tick('Ann', false)
+    fieldOf(drawForm(), 'Runs on').props.onChange({ target: { value: 'grok' } })
+    await press(drawForm(), APPLY)
+    check('T-40 with a tool but no tick the button is off and sends nothing', off() && calls.length === 0)
+    fieldOf(drawForm(), 'Model').props.onChange({ target: { value: 'grok-4.7' } })
+    tick('Cat'); tick('Bob & Co')
+    check('T-40 a tool and a tick turn the button on', !off() && tickBox('Cat').props.checked && !tickBox('Ann').props.checked)
+    answer = { results: [{ agent: agent('Bob & Co'), applied: true }, { agent: agent('Cat'), pending: true }] }
+    await press(drawForm(), APPLY)
+    check('T-40 one press sends one request with the ticked names, the tool and the model, and nothing else', JSON.stringify(calls) === JSON.stringify([{ path: 'agents/switch', method: 'POST', body: { names: ['Bob & Co', 'Cat'], cli: 'grok', model: 'grok-4.7' } }]), JSON.stringify(calls))
+    check('T-40 the page refreshes after the press', bulkRefreshed === 1)
+    tick('Dan')
+    answer = { results: [{ agent: agent('Bob & Co'), applied: true }, { agent: agent('Cat'), pending: true }, { agent: 'Dan', error: 'No agent called Dan' }] }
+    await press(drawForm(), APPLY)
+    const lines = all(all(drawForm()).find(node => node.props.role === 'status')).filter(node => node.type === 'p').map(text)
+    check('T-40 each agent gets its own line: switched, waiting, or why not', lines.join('|') === 'Bob & Co: switched now|Cat: will switch after the current run|Dan: No agent called Dan', lines.join('|'))
+    calls = []
+    const twice = button(drawForm(), APPLY).props.onClick
+    twice(); const during = button(drawForm(), 'Switching…')
+    during?.props.onClick(); await settle()
+    check('T-40 a second press while the first is on its way sends nothing', during?.props.disabled === true && calls.length === 1, JSON.stringify(calls))
+    calls = []
+    button(drawForm({ ...team, agents: team.agents.filter(one => one.name !== 'Dan') }), APPLY).props.onClick(); await settle()
+    check('T-40 an agent removed meanwhile is not sent', calls[0].body.names.join() === 'Bob & Co,Cat', JSON.stringify(calls))
+    answer = { error: 'No tool called grok' }
+    await press(drawForm(), APPLY)
+    check('T-40 a refused request shows why and leaves the button usable', text(drawForm()).includes('No tool called grok') && !text(drawForm()).includes('switched now') && !off())
+    button(drawOrg(), label).props.onClick()
+    check('T-40 the same button closes the form', !formIn(drawOrg()))
   } finally { globalThis.fetch = realFetch }
 }
 

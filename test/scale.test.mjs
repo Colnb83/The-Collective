@@ -234,9 +234,15 @@ const save = (dir, file, value) => writeFileSync(join(dir, file), JSON.stringify
   T('T-11').status = 'blocked'; T('T-12').queued = true; built = summed = 0
   const health = await ask('GET', 'health')
   assert.equal(built + summed, 0, 'health builds no summaries')
-  const { uptimeSeconds, stateFiles, ...counts } = health
+  const { uptimeSeconds, stateFiles, recent24h, ...counts } = health
   assert.deepEqual(counts, { tasksByStatus: Object.fromEntries(STATUSES.map(status => [status, board.list().filter(task => task.status === status).length])), running: 1, queued: 1, blocked: 1, maxRunning: crew.maxRunning, toolLimits: {} })
   assert.ok(counts.tasksByStatus.done > 5900 && Number.isInteger(uptimeSeconds)); assert.deepEqual(Object.keys(stateFiles), ['board.json', 'workers.json'])
+  for (const key of ['runs', 'done', 'failed', 'stopped']) assert.equal(typeof recent24h[key], 'number', key)
+  assert.ok(recent24h.byTool && typeof recent24h.byTool === 'object')
+  const stats = { windowMs: 86400000, runs: 4, done: 2, failed: 1, stopped: 1, byTool: { claude: { runs: 4, done: 2, failed: 1, stopped: 1 } } }
+  board.recentStats = () => stats; built = summed = 0
+  assert.deepEqual((await ask('GET', 'health')).recent24h, stats, 'health passes on what the board counted')
+  assert.equal(built + summed, 0, 'the last day is not counted from summaries'); delete board.recentStats
   T('T-11').status = 'done'; delete T('T-12').queued
   crew.get('w2').status = 'done'
   const unmeasured = await ask('GET', 'state'); tag = unmeasured.tag
