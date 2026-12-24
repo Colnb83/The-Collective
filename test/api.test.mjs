@@ -4,12 +4,13 @@
 import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
+import { Board } from '../lib/board.js'
 import { apply, pageVersion } from '../lib/index.js'
 
 let passed = 0
@@ -1477,6 +1478,62 @@ for (const name of ['Boss', 'W1', 'W2']) {
   await until(async () => (await good('GET', `state?c=${c}`, { as: 'page' })).workers.every(run => run.member !== 'Busy' || run.status !== 'running'), 'the run to end')
   assert.deepEqual(await member('Busy'), moved)
   ok('a run that ends after its switch was cancelled leaves the agent on its tool')
+}
+
+{ // ---- the owner takes a snapshot of the board and sees the ones kept; nobody else does
+  const c = (await good('POST', 'companies', { as: 'page', body: { name: 'Backup check' } })).id
+  const folder = join(dir, 'companies', c, 'backups'), go = join(dir, 'backup-go'), ticket = join(dir, 'backup.ticket')
+  // The board of this collective, caught as the health view reads it.
+  const { toolLimits } = Board.prototype
+  let board
+  Board.prototype.toolLimits = function () { board = this; return toolLimits.call(this) }
+  try { await good('GET', `health?c=${c}`, { as: 'page' }) } finally { Board.prototype.toolLimits = toolLimits }
+  // A board that cannot take snapshots yet gets a stand-in that keeps the same promises; a board that can is used as it is.
+  if (typeof board.takeBackup !== 'function') {
+    const about = filename => { const { size, mtime } = statSync(join(folder, filename)); return { filename, sizeBytes: size, createdAt: mtime.toISOString() } }
+    const names = () => existsSync(folder) ? readdirSync(folder).filter(name => /^board-.*\.json$/.test(name)).sort().reverse() : []
+    board.listBackups = () => names().map(about)
+    board.takeBackup = () => {
+      const filename = `board-${new Date().toISOString().replace(/[:.]/g, '-')}.json`, file = join(folder, filename)
+      mkdirSync(folder, { recursive: true })
+      writeFileSync(`${file}.tmp`, JSON.stringify({ tasks: [...board.tasks.values()] })); renameSync(`${file}.tmp`, file)
+      for (const old of names().slice(5)) rmSync(join(folder, old))
+      return about(filename)
+    }
+    console.log('     (the board has no snapshots of its own yet: a stand-in is used)')
+  }
+  await good('POST', `runners?c=${c}`, { as: 'page', body: { id: 'waiter', bin: 'sh', argv: ['-c', `echo "$CREW_TICKET" > "${ticket}"; while [ ! -e "${go}" ]; do sleep 0.05; done`, '{prompt}'] } })
+  await good('PUT', `team?c=${c}`, { as: 'page', body: { team: [{ name: 'Worker', cli: 'waiter' }] } })
+  const task = await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'secret title', assignee: 'Worker', cwd: dir } })
+  await good('POST', `tasks/${task.id}/comments?c=${c}`, { as: 'page', body: { text: 'secret thread words', quiet: true } })
+  await until(() => existsSync(ticket) && readFileSync(ticket, 'utf8').trim(), 'the worker to start')
+  const workerPass = readFileSync(ticket, 'utf8').trim()
+  const list = async () => (await good('GET', `backups?c=${c}`, { as: 'page' })).backups
+
+  const taken = []
+  for (let n = 1; n <= 6; n++) {
+    const made = await good('POST', `backups?c=${c}`, { as: 'page' })
+    assert.deepEqual(Object.keys(made).sort(), ['createdAt', 'filename', 'sizeBytes'])
+    assert.match(made.filename, /^board-[^/]+\.json$/); assert.ok(Date.parse(made.createdAt) > 0)
+    assert.equal(made.sizeBytes, statSync(join(folder, made.filename)).size); assert.ok(made.sizeBytes > 0)
+    taken.unshift(made)
+    assert.deepEqual(await list(), taken.slice(0, 5), 'newest first, and no more than five')
+    await new Promise(resolve => setTimeout(resolve, 20)) // the names carry the time
+  }
+  assert.equal(readdirSync(folder).length, 5, 'the oldest is gone from the disk too')
+  const answer = await good('GET', `backups?c=${c}`, { as: 'page' })
+  assert.deepEqual(Object.keys(answer), ['backups']); assert.doesNotMatch(JSON.stringify(answer), /secret|thread/)
+  ok('the owner takes a snapshot of the board and sees the newest five, newest first, without what is in them')
+
+  for (const method of ['GET', 'POST']) for (const who of [{ as: workerPass }, {}, { as: workerPass, page: true }, { as: 'page', origin: 'http://elsewhere.example' }]) {
+    const refused = await ask(method, `backups?c=${c}`, who)
+    assert.equal(refused.status, 403); assert.deepEqual(refused.value, { error: 'Only the owner can back up the board, from the Collective page.' })
+  }
+  for (const method of ['PUT', 'PATCH', 'DELETE']) assert.equal((await ask(method, `backups?c=${c}`, { as: 'page' })).status, 404)
+  for (const method of ['GET', 'POST', 'DELETE']) assert.equal((await ask(method, `backups/${taken[0].filename}?c=${c}`, { as: 'page' })).status, 404)
+  assert.deepEqual(await list(), taken.slice(0, 5), 'none of these took or removed one')
+  writeFileSync(go, '')
+  ok('an agent and an unknown caller can neither take nor list snapshots, and no other request touches them')
 }
 
 { // ---- the agents' command says in one plain sentence why a request did not work

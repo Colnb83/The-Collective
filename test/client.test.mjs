@@ -4906,8 +4906,9 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
     // T-40: the health figures, asked for only when their drawer opens
     const stateFetch = globalThis.fetch, healthCalls = () => asked.filter(url => /\/health\?/.test(url)).length
     const figures = { tasksByStatus: {}, running: 3, queued: 5, blocked: 2, maxRunning: 12, toolLimits: {}, stateFiles: { 'board.json': 2621440, 'workers.json': 41984 }, uptimeSeconds: 97200, recent24h: { byTool: { claude: { runs: 9, done: 7 }, grok: { runs: 1, done: 0 } } } }
-    let health = async () => ({ ok: true, json: async () => figures })
-    globalThis.fetch = async url => /\/health\?/.test(url) ? (asked.push(url), health()) : stateFetch(url)
+    let health = async () => ({ ok: true, json: async () => figures }), backups = async () => ({ ok: true, json: async () => ({ backups: [] }) })
+    const backupCalls = []
+    globalThis.fetch = async (url, options) => /\/health\?/.test(url) ? (asked.push(url), health()) : /\/backups\?/.test(url) ? (backupCalls.push(options), backups(options.method)) : stateFetch(url)
     const healthButton = tree => all(tree).find(node => node.type === 'button' && text(node) === 'Collective health')
     const healthDrawer = tree => all(tree).find(node => node.type === page.HealthPop)
     const openHealth = async node => { const render = mount(page.HealthPop), draw = () => render(node.props); const first = draw(); await run(); const tree = draw(); await run(); return { first, tree, draw } }
@@ -4942,6 +4943,90 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
     health = async () => ({ ok: false, status: 500, json: async () => ({ error: '{"code":"EACCES"}' }) })
     const broken = text((await openHealth(healthNode)).tree)
     check('T-40 a failed call says so in plain words', broken.includes('The health figures could not be loaded.') && !broken.includes('EACCES') && !broken.includes('Loading'), broken)
+
+    // T-47: the backups in the health drawer
+    const reply = value => ({ ok: true, json: async () => value }), refused = { ok: false, status: 500, json: async () => ({ error: '{"code":"EACCES"}' }) }
+    const older = { filename: 'board-1.json', sizeBytes: 41984, createdAt: '2026-12-22T09:05:00.000Z' }, newer = { filename: 'board-2.json', sizeBytes: 2621440, createdAt: '2026-12-23T09:05:00.000Z' }, fresh = { filename: 'board-3.json', sizeBytes: 900, createdAt: '2026-12-24T09:05:00.000Z' }
+    const BACK_UP = 'Back up board now', backUpButton = (tree, words = BACK_UP) => all(tree).find(node => node.type === 'button' && text(node) === words)
+    const methods = () => backupCalls.map(call => call.method).join(), figuresShown = words => ['Up for: 1 day 3 hours', 'Working: 3', 'board.json: 2.5 MB'].every(part => words.includes(part))
+    const inOrder = (words, ...names) => names.every((name, at) => words.includes(name) && (!at || words.indexOf(names[at - 1]) < words.indexOf(name)))
+    health = async () => reply(figures)
+    backupCalls.length = 0
+    await poll(); well.draw(); await run()
+    check('T-47 the ordinary refresh never asks for backups', backupCalls.length === 0)
+    let kept = [older, newer]
+    backups = async method => { if (method === 'POST') { kept = [...kept, fresh]; return reply(fresh) } return reply({ backups: kept }) }
+    let view = await openHealth(healthNode), seenWords = text(view.tree)
+    check('T-47 opening health asks once for the backups, with the owner header', methods() === 'GET' && backupCalls[0].headers['x-crew-request'] === '1', methods())
+    check('T-47 the backups show newest first, each with its size and time', inOrder(seenWords, 'board-2.json: 2.5 MB, ', 'board-1.json: 41 KB, ') && /board-1\.json: 41 KB, .*\d:\d\d/.test(seenWords) && !seenWords.includes('2026-12-22T'), seenWords)
+    const press = backUpButton(view.tree).props.onClick
+    press(); press()
+    const busy = backUpButton(view.draw(), 'Backing up…')
+    check('T-47 the button is busy while a backup is made', busy?.props.disabled === true && !backUpButton(view.draw()))
+    busy?.props.onClick(); await settle()
+    check('T-47 pressing it several times makes one backup, sent with no body, and then asks for the list again', methods() === 'GET,POST,GET' && backupCalls[1].body === undefined, methods())
+    seenWords = text(view.draw())
+    check('T-47 the new backup leads the list and the button is ready again', inOrder(seenWords, 'board-3.json: 900 bytes, ', 'board-2.json', 'board-1.json') && seenWords.split('board-3.json').length === 2 && backUpButton(view.draw()).props.disabled === false, seenWords)
+    backups = async method => method === 'POST' ? refused : reply({ backups: [older] })
+    view = await openHealth(healthNode); backUpButton(view.tree).props.onClick(); await settle()
+    seenWords = text(view.draw())
+    check('T-47 a failed backup says so in plain words and keeps the figures and the list', seenWords.includes('The board could not be backed up.') && figuresShown(seenWords) && seenWords.includes('board-1.json') && !/EACCES|500/.test(seenWords) && backUpButton(view.draw()).props.disabled === false, seenWords)
+    backups = async () => refused
+    seenWords = text((await openHealth(healthNode)).tree)
+    check('T-47 a failed list says so in plain words and keeps the figures', seenWords.includes('The list of backups could not be loaded.') && figuresShown(seenWords) && !/EACCES|500|no backups yet/.test(seenWords), seenWords)
+    let late
+    backups = method => method === 'POST' ? Promise.resolve(refused) : new Promise(resolve => { late = resolve })
+    view = await openHealth(healthNode)
+    backups = async method => reply(method === 'POST' ? fresh : { backups: [fresh, older] })
+    backUpButton(view.tree).props.onClick(); await settle(); late(reply({ backups: [older] })); await settle()
+    check('T-47 a slow first list does not hide the new backup', text(view.draw()).includes('board-3.json'), text(view.draw()))
+
+    // T-47: "/" and Escape, sent to the page's own key listener
+    let onKey, listeners = 0
+    globalThis.window.addEventListener = (kind, fn) => { if (kind === 'keydown') { onKey = fn; listeners++ } }
+    const desk = await openPage({})
+    let screen = desk.tree, focused = 0, blurred = 0
+    const redraw = async () => { screen = desk.draw(); await run(); screen = desk.draw() }
+    const tabIs = () => all(screen).some(node => node.type === page.TasksTab) ? 'tasks' : 'other'
+    const searchField = { focus: () => { focused++ } }
+    // the field is on the page only while the tasks screen is drawn, as in a browser
+    screen.props.ref.current = { offsetParent: {}, contains: () => true, querySelectorAll: () => [], querySelector: selector => {
+      const tasks = all(screen).find(node => node.type === page.TasksTab)
+      const label = tasks && all(mount(page.TasksTab)(tasks.props)).find(node => node.type === 'input' && selector === `input[aria-label="${node.props['aria-label']}"]`)
+      return label ? searchField : null } }
+    const key = async (name, target = { tagName: 'BODY' }) => { let stopped = false; onKey({ key: name, target, preventDefault: () => { stopped = true } }); await redraw(); return stopped }
+    const field = tagName => ({ tagName, blur: () => { blurred++ } }), editable = { ...field('DIV'), isContentEditable: true }
+    check('T-47 the page has one key listener', listeners === 1, String(listeners))
+    for (const target of [field('INPUT'), field('TEXTAREA'), field('SELECT'), editable]) {
+      const stopped = await key('/', target)
+      check(`T-47 "/" in a text field (${target.tagName}) is typed there: no focus moved, no change of screen`, !stopped && focused === 0 && tabIs() === 'other')
+    }
+    const stopped = await key('/')
+    check('T-47 "/" on another screen opens Tasks and focuses the search field, without typing the slash', stopped && focused === 1 && tabIs() === 'tasks', `${focused} ${tabIs()}`)
+    await redraw()
+    check('T-47 a later draw does not take the focus again', focused === 1)
+    check('T-47 "/" on the tasks screen focuses the search field', await key('/') && focused === 2, String(focused))
+
+    const popOf = () => all(screen).find(node => [page.SettingsPop, page.HealthPop, page.CopiesPop].includes(node.type) || node.type?.name === 'HelpPop')
+    const openPop = async kind => {
+      if (kind === 'help') return key('?')
+      all(screen).find(node => node.type === 'button' && text(node) === 'Settings').props.onClick(); await redraw()
+      if (kind !== 'settings') { popOf().props[kind === 'health' ? 'openHealth' : 'openCopies'](); await redraw() }
+    }
+    for (const kind of ['settings', 'health', 'copies', 'help']) {
+      await openPop(kind)
+      const was = popOf()
+      await key('Escape'); const closed = !popOf()
+      await redraw()
+      check(`T-47 one Escape closes the ${kind} drawer and it stays closed`, Boolean(was) && closed && !popOf())
+    }
+    await openPop('health')
+    await key('Escape', field('INPUT'))
+    check('T-47 Escape in a text field leaves the field and not the drawer', blurred === 1 && Boolean(popOf()))
+    await key('Escape')
+    await key('?')
+    const help = text(popOf().type(popOf().props))
+    check('T-47 Help says "/" jumps to search', help.includes('/jump to search') && !help.includes('jump to the command line'), help)
   } finally { globalThis.fetch = realFetch; globalThis.setTimeout = realTimer; globalThis.clearTimeout = realClear; globalThis.document = documentBefore; globalThis.window.addEventListener = listenerBefore }
 }
 

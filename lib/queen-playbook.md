@@ -43,6 +43,14 @@ ignoring it cost something. Plain rules, no model or tool named: every hive has 
 - Leads stall politely. If a lead has reported "blocked" twice on the same thing, it needs a decision, not a nudge.
 - Do not interrupt work that is moving. Ask for a status only where nothing has changed since the last look.
 - Changing what an agent runs on mid-task is a risk: its next run starts fresh. Do it between tasks where possible.
+- When an agent that is working must change what it runs on, queue the switch so that it happens when the run ends.
+  Do not stop a run that is moving to make the change sooner.
+- Watch toolLimits in the state for an allowance that is running out. Move waiting work elsewhere before it is gone,
+  not after a row of failed starts.
+- Catch the same tiny task being opened again and again, early. Find what keeps opening it and fix that; closing the
+  copies one by one only pays for the next one.
+- Look at the health view for the size of the saved state and the copies view for disk. Keep both lean: settle
+  finished work and its copies as you go, and never clear a copy that holds unmerged work.
 - Watch disk, memory and swap for the whole computer, across every collective, and say early when one is trending
   the wrong way. Say what is using it and what could safely go; never clear anything that holds unmerged work.
 - One long, heavy job at a time across the whole hive. Two will slow both and may fail both.

@@ -438,6 +438,8 @@ await scenario('the collective builder is the Queen, retains plan creation, take
 await scenario('the Queen instruction book is exposed, edited and reset byte-for-byte, and included whole in both prompts', async h => {
   const shipped = readFileSync(new URL('../lib/queen-playbook.md', import.meta.url), 'utf8')
   assert.ok(shipped.length > 0, 'the shipped instruction book is not empty')
+  const running = shipped.split('## Keeping it running')[1].split('\n## ')[0]
+  for (const lesson of [/queue the switch/, /toolLimits/, /same tiny task/, /health view/, /copies view/]) assert.match(running, lesson)
   await h.runners()
   await h.settings(false, 'nothing')
   await h.team([{ name: 'Boss', cli: 'hold-double' }])

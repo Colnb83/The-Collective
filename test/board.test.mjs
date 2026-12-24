@@ -4,7 +4,7 @@
 import './tidy.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Crew } from '../lib/crew.js'
@@ -3661,6 +3661,48 @@ await regression('recentStats counts the runs that ended lately, in all and by t
     assert.deepEqual(files(), before, 'no file is written')
     crew.workers.clear()
   } finally { await done() }
+})
+
+await regression('takeBackup writes a small snapshot without the logs of the tasks, and listBackups tells the same about it', () => {
+  const { dir, crew, board } = make()
+  try {
+    assert.deepEqual(board.listBackups(), [])
+    const task = board.create({ title: 'kept', by: 'you' })
+    board.comment(task.id, { by: 'you', text: 'a long story' }); board.escalationState(task)
+    const made = board.takeBackup(), file = join(dir, 'backups', made.filename), text = readFileSync(file, 'utf8'), saved = JSON.parse(text)
+    assert.match(made.filename, /^board-\d{8}T\d{9}Z\.json$/)
+    assert.deepEqual(made, { filename: made.filename, sizeBytes: statSync(file).size, createdAt: saved.takenAt })
+    assert.equal(new Date(made.createdAt).toISOString(), made.createdAt); assert.equal(made.filename, `board-${made.createdAt.replace(/[-:.]/g, '')}.json`)
+    assert.deepEqual(Object.keys(saved), ['takenAt', ...Object.keys(board.toSave())])
+    assert.equal(saved.tasks.length, 1); assert.ok(!text.includes('a long story'))
+    for (const key of ['thread', 'runs', 'escalation']) assert.ok(!(key in saved.tasks[0]), key)
+    for (const key of ['id', 'title', 'status', 'assignee', 'createdAt', 'updatedAt']) assert.equal(saved.tasks[0][key], task[key], key)
+    assert.ok(task.thread.length && task.runs, 'the board itself keeps everything')
+    assert.deepEqual(board.listBackups(), [made]); assert.deepEqual(readdirSync(join(dir, 'backups')), [made.filename], 'no temporary file is left')
+  } finally { board.stop(); crew.stopAll() }
+})
+
+await regression('only the newest five snapshots are kept, and nothing that is not a snapshot is ever removed', () => {
+  const { dir, crew, board } = make()
+  try {
+    const backups = join(dir, 'backups'), outside = mkdtempSync(join(tmpdir(), 'board-outside-')), old = 'board-20200101T000000000Z.json'
+    mkdirSync(backups); board.saveNow(); crew.saveNow()
+    const foreign = [join(backups, 'notes.txt'), join(backups, 'board-mine.json'), join(dir, old), join(outside, old)]
+    for (const file of foreign) writeFileSync(file, 'mine')
+    symlinkSync(join(outside, old), join(backups, old)); mkdirSync(join(backups, 'board-20200102T000000000Z.json'))
+    const made = Array.from({ length: 6 }, () => board.takeBackup())
+    assert.equal(new Set(made.map(entry => entry.filename)).size, 6, 'two in the same moment have their own names')
+    assert.deepEqual(board.listBackups(), made.slice(1).reverse())
+    assert.equal(existsSync(join(backups, made[0].filename)), false)
+    for (const file of foreign) assert.equal(readFileSync(file, 'utf8'), 'mine', file)
+    assert.ok(lstatSync(join(backups, old)).isSymbolicLink()); assert.ok(existsSync(join(backups, 'board-20200102T000000000Z.json')))
+    for (const name of ['board.json', 'workers.json']) assert.ok(existsSync(join(dir, name)), name)
+    // the removing goes wrong: the new snapshot is there all the same
+    const list = board.listBackups, said = []; let asked = 0
+    board.listBackups = () => { if (asked++) throw new Error('disk trouble'); return list.call(board) }; crew.log = line => said.push(line)
+    const last = board.takeBackup(); delete board.listBackups
+    assert.equal(board.listBackups()[0].filename, last.filename); assert.match(said.join(), /could not remove an old backup: Error: disk trouble/)
+  } finally { board.stop(); crew.stopAll() }
 })
 
 console.log(`\n${passed} checks passed${failures.length ? `, ${failures.length} failed: ${failures.join('; ')}` : ''}`)

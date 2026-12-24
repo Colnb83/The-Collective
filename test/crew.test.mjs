@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlink
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Crew, dshHome, dshModels, dshPatch, keepImportant, readLine } from '../lib/crew.js'
+import { Crew, dshHome, dshModels, dshPatch, keepImportant, readLine, startOf } from '../lib/crew.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'crew-check-'))
 const crew = new Crew({ stateDir: dir })
@@ -49,6 +49,25 @@ let offTeam
 try { crew.proposeRule('Nobody', { summary: 'x', edits: [{ op: 'add', id: 'a', text: 'b' }] }) } catch (error) { offTeam = error }
 assert.match(offTeam?.message ?? '', /on the team/)
 console.log('ok   a run that is not on the team cannot propose one')
+
+{ // ---- a bad process number is no process: nothing is looked up, so ps never complains about it on the terminal
+  const bad = [0, -1, 1.5, '', 'abc', '1 2', null, undefined, true]
+  for (const pid of [...bad, NaN, Infinity, '0', '-1', '1.5', ' 1', '1\n', '1e3', '0x1', 'self', [1], {}]) assert.equal(startOf(pid), undefined, `${JSON.stringify(pid)} is not a process number`)
+  assert.doesNotThrow(() => startOf(process.pid)); assert.ok(startOf(process.pid)); assert.equal(startOf(String(process.pid)), startOf(process.pid))
+  // in a program of its own, with a ps that writes down each call and complains as the real one does
+  const bin = mkdtempSync(join(tmpdir(), 'crew-ps-')), calls = join(bin, 'calls')
+  writeFileSync(join(bin, 'ps'), `#!/bin/sh\necho "$*" >> '${calls}'\necho 'error: process ID list syntax error' >&2\nexit 1\n`, { mode: 0o755 })
+  const look = (list, PATH) => spawnSync(process.execPath, ['--input-type=module', '-e', `import { startOf } from ${JSON.stringify(new URL('../lib/crew.js', import.meta.url).href)}; for (const pid of [${list}]) startOf(pid)`], { encoding: 'utf8', env: { ...process.env, PATH } })
+  const list = bad.map(pid => pid === undefined ? 'undefined' : JSON.stringify(pid)).join(', ')
+  for (const PATH of [process.env.PATH, `${bin}:${process.env.PATH}`]) {
+    const looked = look(list, PATH)
+    assert.equal(looked.status, 0, looked.stderr); assert.doesNotMatch(looked.stderr, /process ID list syntax error/)
+  }
+  assert.equal(existsSync(calls), false, 'ps is not started for any of them')
+  assert.equal(look('2147483647', `${bin}:${process.env.PATH}`).status, 0)
+  assert.match(readFileSync(calls, 'utf8'), /-p 2147483647/, 'a well-formed number of a program that is gone is still looked up')
+  console.log('ok   a bad process number is refused without starting ps')
+}
 
 { // ---- a switch waiting for a run to end is the server's own note: a save of the team keeps it unless the save is itself a switch
   const c = new Crew({ stateDir: mkdtempSync(join(tmpdir(), 'crew-switch-')) }), to = { cli: 'kimi', model: 'new' }

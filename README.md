@@ -122,7 +122,7 @@ Switch any time with **Show more / Show less** at the bottom of the list on the 
 
 **Carry on.** Type `resume` or `resume work` to let the Queen answer again after a stop. If **Stop everything** held any work, she first says how many held tasks would start again and waits for your yes. Saying no leaves all of it held. Saying yes lets work held by **Stop everything** or by a pause you made start again; a task you stopped on its own, work held by a spending limit, or work stopped with all its attempts stays held until you say something on it. Saving the Queen's settings does not lift her stop either; only an explicit resume does.
 
-**Keys** (when you are not typing in a box): `/` jumps to the command line, `1`–`9` switch screen, `n` starts a new task, `m` starts or stops the microphone, `?` shows help, `Esc` closes.
+**Keys** (when you are not typing in a box): `/` jumps to search on the tasks screen, `1`–`9` switch screen, `n` starts a new task, `m` starts or stops the microphone, `?` shows help, `Esc` closes or leaves a text box.
 
 **Settings** (top right) are kept in your browser: simple or full view, the look (Ice, which it starts with, Borg, Amber, Red alert, Neon, Midnight, Paper, High contrast, or Plain, which follows your DSH colours), movement on or off, and spoken updates.
 
