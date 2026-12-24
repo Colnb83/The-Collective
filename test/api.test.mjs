@@ -217,6 +217,30 @@ for (const name of ['Boss', 'W1', 'W2']) {
       ok('with neither admit nor requestRejection, only this computer may ask')
     } finally { ctx.get = plainGet }
   }
+  { // DSH 0.3 Cordis inject guard: connection.admit() reads connection.authentication via optional ctx.inject sub-scope
+    let handler, injectedNames, disposed = false
+    const fakeConn = { admit: () => ({ peer: {} }) }
+    const fakeCtx = {
+      agents: { list: () => [] },
+      tools: { register: () => () => {} },
+      webServer: { register: r => { handler = r.handler; return () => {} } },
+      on: () => () => {},
+      effect: () => () => {},
+      get: name => name === 'connection' ? { admit() { throw new Error('cannot get property "connection.authentication" without inject') } } : undefined,
+      inject: (names, fn) => { injectedNames = names; fn({ connection: fakeConn, effect: cb => { const stop = cb(); disposed = typeof stop === 'function' } }) },
+    }
+    const tmpDir = mkdtempSync(join(tmpdir(), 'crew-inject-'))
+    try {
+      await apply(fakeCtx, { stateDir: tmpDir })
+      assert.deepEqual(injectedNames, ['connection', 'connection.authentication'])
+      assert.equal(disposed, true)
+      let status, body = ''
+      const res = { writeHead(s) { status = s }, end(chunk = '') { body += chunk } }
+      await handler({ method: 'GET', url: '/crew/api/health', headers: { host: '127.0.0.1:3084', 'x-crew-request': '1' }, socket: { remoteAddress: '127.0.0.1' } }, res)
+      assert.equal(status, 200, `expected 200 with injected connection.authentication, got ${status}: ${body}`)
+      ok('DSH 0.3: connection.admit uses the optional connection.authentication inject sub-scope without Cordis errors')
+    } finally { rmSync(tmpDir, { recursive: true, force: true }) }
+  }
   const stale = await ask('POST', 'tasks?c=gone', { as: 'page', body: { title: 'lost?' } })
   assert.equal(stale.status, 404); assert.match(stale.value.error, /no longer exists/)
   assert.equal((await good('GET', 'state?c=gone')).company, 'main')
