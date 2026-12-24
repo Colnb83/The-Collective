@@ -5006,6 +5006,74 @@ setPrefs({ mode: 'full' }); check('full name', interpret('open inbox', state)?.s
       if (shows) check(`T-67 the paperwork note with ${what} is a calm amber line right after the summary`, lines[lines.indexOf(DRIFT) - 1].startsWith('In the last 24 hours: ') && notes[0].props.style.color.includes('--warn') && !notes[0].props.role && !notes[0].props.className && warningsOf(tree).length === 0, JSON.stringify(notes[0].props))
     }
 
+    // T-94: a stalled worker's task, the last day's cost and failures, and the report to keep
+    {
+      const moves = [], rowNode = { props: { close: () => moves.push('close'), go: next => moves.push(next) } }
+      health = async () => ({ ok: true, json: async () => ({ ...figures, stalled: [{ member: 'Ada', taskId: 'T-12', runMinutes: 95, quietMinutes: 40 }, { member: 'Bob', runMinutes: 95, quietMinutes: 40 }] }) })
+      const rows = all((await openHealth(rowNode)).tree).filter(node => node.type === 'p' && text(node).includes('has been running for')), controls = rows.map(row => all(row).filter(node => node.type === 'button' || node.props?.onClick))
+      check('T-94 a stalled worker with a task is one button holding the whole sentence', controls[0].length === 1 && controls[0][0].type === 'button' && text(controls[0][0]) === 'Ada on T-12 has been running for 95 minutes and quiet for 40 minutes.')
+      check('T-94 a stalled worker without a task is plain text', controls[1].length === 0 && text(rows[1]) === 'Bob has been running for 95 minutes and quiet for 40 minutes.')
+      check('T-94 drawing the rows moves nothing', moves.length === 0)
+      controls[0][0].props.onClick()
+      check('T-94 pressing the row opens that task and closes the drawer', JSON.stringify(moves) === JSON.stringify([{ tab: 'tasks', task: 'T-12' }, 'close']), JSON.stringify(moves))
+
+      const { draw: drawPage, tree: before } = await openPage({ tasks: [{ id: 'T-12', title: 'Stuck', status: 'in_progress' }] })
+      all(before).find(node => node.type === 'button' && text(node) === 'Health').props.onClick()
+      const inPage = healthDrawer(drawPage())
+      all((await openHealth(inPage)).tree).find(node => node.type === 'button' && text(node).startsWith('Ada on T-12')).props.onClick()
+      const after = drawPage(), tasksTab = all(after).find(node => node.type === page.TasksTab)
+      check('T-94 on the page itself the drawer shuts and the tasks screen has that task open', !healthDrawer(after) && tasksTab?.props.nav?.task === 'T-12')
+      effects = []
+
+      const dayOf = async recent24h => underHeading(await drawerWith({ recent24h }), 'Last 24 hours, by tool')
+      const byTool = figures.recent24h.byTool, PLAIN = 'claude: 7 of 9 runs succeeded|grok: 0 of 1 run succeeded'
+      for (const [what, recent24h, lines] of [
+        ['cost and reasons', { costUsd: 1.25, byReason: { limit: 2, 'sign-in': 1, disk: 0 }, byTool: { claude: { runs: 9, done: 7, costUsd: 1.25, byReason: { limit: 2, model: 0 } }, grok: { runs: 1, done: 0, costUsd: 0, byReason: { 'sign-in': 1 } } } },
+          'claude: 7 of 9 runs succeeded. Spent $1.25. Failures: 2 usage limit.|grok: 0 of 1 run succeeded. Failures: 1 sign-in.|Spent $1.25 in the last 24 hours.|Failures in the last 24 hours: 2 usage limit, 1 sign-in.'],
+        ['every reason in plain words', { byTool, byReason: { limit: 1, 'sign-in': 2, session: 3, other: 4, disk: 5, 'not-found': 6, model: 7, connection: 8, unknown: 9, 'some-new-kind': 10 } },
+          `${PLAIN}|Failures in the last 24 hours: 1 usage limit, 2 sign-in, 3 saved session, 4 another reason, 5 disk full, 6 tool not found, 7 model name, 8 connection, 9 unrecognised error, 10 some new kind.`],
+        ['neither', { byTool }, PLAIN],
+        ['zeros', { costUsd: 0, byReason: { limit: 0 }, byTool: { claude: { ...byTool.claude, costUsd: 0, byReason: { limit: 0 } }, grok: { ...byTool.grok, byReason: {} } } }, PLAIN],
+        ['a cost that is not a number', { costUsd: '1.25', byTool: { claude: { ...byTool.claude, costUsd: null }, grok: { ...byTool.grok, costUsd: '2' } } }, PLAIN],
+        ['no runs', { costUsd: 0, byReason: {}, byTool: {} }, 'No runs in the last 24 hours.'],
+        ['no figures', undefined, 'The 24 hour figures are not in this answer.'],
+      ]) { const shown = await dayOf(recent24h); check(`T-94 the last day by tool with ${what}`, shown === lines, shown) }
+
+      const drawerFetch = globalThis.fetch, urlBefore = { create: URL.createObjectURL, revoke: URL.revokeObjectURL }, saved = [], exports = []
+      const control = tree => all(tree).filter(node => text(node) === 'Download health report' && node.props.onClick)
+      let answerExport
+      globalThis.fetch = async (url, options) => /health\/export/.test(url) ? (exports.push({ url, options }), answerExport()) : drawerFetch(url, options)
+      globalThis.document.createElement = () => { const link = { click: () => saved.push({ href: link.href, name: link.download }) }; return link }
+      URL.createObjectURL = blob => `blob:${blob}`; URL.revokeObjectURL = () => {}
+      const file = disposition => async () => ({ ok: true, headers: new Headers(disposition ? { 'content-disposition': disposition } : {}), blob: async () => 'report' })
+      try {
+        const opened = await openHealth(rowNode)
+        health = async () => ({ ok: false, status: 500, json: async () => ({}) })
+        const failing = await openHealth(rowNode)
+        check('T-94 the download shows while the figures load, when they show and when they fail', [opened.first, opened.tree, failing.tree].every(tree => control(tree).length === 1) && text(failing.tree).includes('The health figures could not be loaded.'))
+        check('T-94 its address is the export of the open collective', control(opened.tree)[0].props.href === '/crew/api/health/export?c=main', control(opened.tree)[0].props.href)
+        check('T-94 opening the drawer never asks for the export', exports.length === 0)
+        moves.length = 0
+        const press = async view => { let stopped = false; control(view.draw())[0].props.onClick({ preventDefault: () => { stopped = true } }); await settle(); return stopped }
+        answerExport = file('attachment; filename="health-main.json"')
+        const stopped = await press(opened)
+        check('T-94 pressing it asks once for that address with the page header, and the browser does not go there', stopped && exports.length === 1 && exports[0].url === '/crew/api/health/export?c=main' && exports[0].options.headers['x-crew-request'] === '1', JSON.stringify(exports))
+        check('T-94 the file is saved under the name the server gave', JSON.stringify(saved) === JSON.stringify([{ href: 'blob:report', name: 'health-main.json' }]), JSON.stringify(saved))
+        answerExport = file(''); await press(opened)
+        check('T-94 without a name from the server it is saved under a plain one', saved[1]?.name === 'collective-health.json', saved[1]?.name)
+        const FAILED = 'The health report could not be downloaded.'
+        for (const [what, reply] of [['refused', async () => ({ ok: false, status: 403, headers: new Headers() })], ['lost', async () => { throw new TypeError('Failed to fetch') }]]) {
+          answerExport = reply; await press(opened)
+          const told = text(opened.draw())
+          check(`T-94 a ${what} download says so in one plain sentence and the drawer stays open`, told.split(FAILED).length === 2 && !told.includes('Failed to fetch') && saved.length === 2 && moves.length === 0, told)
+        }
+        answerExport = file(''); await press(opened)
+        check('T-94 a later download that works takes the sentence away', saved.length === 3 && !text(opened.draw()).includes(FAILED))
+        globalThis.document.baseURI = 'http://box/ui/'
+        check('T-94 a page under a prefix keeps it in the address', control(opened.draw())[0].props.href === '/ui/crew/api/health/export?c=main')
+      } finally { globalThis.document.baseURI = 'http://box/'; globalThis.fetch = drawerFetch; delete globalThis.document.createElement; URL.createObjectURL = urlBefore.create; URL.revokeObjectURL = urlBefore.revoke }
+    }
+
     // T-76: the Health button in the top bar, marked from the state alone
     const topHealth = tree => all(all(tree).find(node => node.props?.className === 'crew-top')).filter(node => node.type === 'button' && text(node) === 'Health')
     const marksOf = node => all(node).filter(part => part.type === 'span')

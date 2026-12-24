@@ -30,9 +30,10 @@ await apply(ctx, { stateDir: dir, toolCheckTimeoutMs: 400 })
 const ask = async (method, path, { as, body, host = '127.0.0.1:3080', address = '127.0.0.1', origin, page = false } = {}) => {
   const headers = { host, ...(origin ? { origin } : {}), ...(as === 'page' || page ? { 'x-crew-request': '1' } : {}), ...(as && as !== 'page' ? { 'x-crew-ticket': as } : {}) }
   const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), { method, url: `/crew/api/${path}`, headers, socket: { remoteAddress: address } })
-  let status, text = ''
-  await handler(req, { writeHead: code => { status = code }, end: chunk => { text += chunk ?? '' } })
-  return { status, value: text ? JSON.parse(text) : {} }
+  let status, sent = {}, text = ''
+  await handler(req, { writeHead: (code, given = {}) => { status = code; sent = given }, end: chunk => { text += chunk ?? '' } })
+  // the headers ride along unseen, so a check that compares a whole answer still sees the status and the value only
+  return Object.defineProperty({ status, value: text ? JSON.parse(text) : {} }, 'headers', { value: sent })
 }
 const good = async (...args) => { const got = await ask(...args); assert.equal(got.status, 200, JSON.stringify(got.value)); return got.value }
 const until = async (check, what, ms = 8000) => {
@@ -2064,6 +2065,57 @@ for (const name of ['Boss', 'W1', 'W2']) {
     }
   } finally { delete board.tasks.get(gone.id).copy; delete board.tasks.get(there.id).copy }
   ok('Wave 12: health gives the owner the seats per tool and the count of recorded copies, and a worker is still refused')
+}
+
+{ // ---- Wave 13: the owner, and nobody else, downloads the health figures as a file
+  const c = (await good('POST', 'companies', { as: 'page', body: { name: 'W13 report' } })).id
+  const ticket = join(dir, 'w13.ticket')
+  await good('POST', `runners?c=${c}`, { as: 'page', body: { id: 'w13hold', bin: 'sh', argv: ['-c', `echo "$CREW_TICKET" > "${ticket}"; sleep 20`, '{prompt}'] } })
+  await good('PUT', `team?c=${c}`, { as: 'page', body: { team: [{ name: 'Reader', cli: 'w13hold', access: 'full' }] } })
+  await good('POST', `tasks?c=${c}`, { as: 'page', body: { title: 'read', assignee: 'Reader', cwd: dir } })
+  await until(() => existsSync(ticket) && readFileSync(ticket, 'utf8').trim(), 'the run to start')
+  const worker = readFileSync(ticket, 'utf8').trim()
+  const healthKeys = ['tasksByStatus', 'running', 'queued', 'blocked', 'maxRunning', 'toolLimits', 'stateFiles', 'uptimeSeconds', 'recent24h', 'stalled', 'workHealth', 'teamBalance', 'activeCopies']
+  const jsonHeaders = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }
+  // One pair, asked in the same moment: the files are saved now and then and the seconds tick, so a pair that straddles either is asked again.
+  const pair = async query => {
+    for (let tries = 0; ; tries++) {
+      const [health, report] = await Promise.all([ask('GET', `health${query}`, { as: 'page' }), ask('GET', `health/export${query}`, { as: 'page' })])
+      assert.equal(health.status, 200); assert.equal(report.status, 200)
+      const { exportedAt, company, ...figures } = report.value
+      if (tries < 20 && JSON.stringify(figures) !== JSON.stringify(health.value)) continue
+      return { health, report, exportedAt, company, figures }
+    }
+  }
+  const { health, report, exportedAt, company, figures } = await pair(`?c=${c}`)
+  assert.deepEqual(figures, health.value, 'the report is the health figures themselves')
+  assert.deepEqual(report.value, { ...health.value, exportedAt, company: c })
+  assert.deepEqual(Object.keys(report.value), [...healthKeys, 'exportedAt', 'company'], 'the two new fields come after the health keys, and nothing else comes with them')
+  assert.equal(company, c); assert.equal(new Date(exportedAt).toISOString(), exportedAt, 'an ISO time')
+  const { 'content-disposition': disposition, ...rest } = report.headers
+  assert.deepEqual(rest, jsonHeaders)
+  assert.equal(disposition, `attachment; filename="collective-health-${c}-${exportedAt.replace(/[-:.]/g, '')}.json"`)
+  assert.match(disposition, /^attachment; filename="collective-health-[\w.-]+-\d{8}T\d{9}Z\.json"$/, 'a name that is safe in a header and on a disk')
+  console.log(`  ${disposition}`)
+  // health itself is as it was
+  assert.deepEqual(Object.keys(health.value), healthKeys); assert.deepEqual(health.headers, jsonHeaders)
+  for (const key of ['exportedAt', 'company']) assert.equal(key in health.value, false, `health has no ${key}`)
+  assert.equal(health.value.running, 1)
+  // nobody but the owner's page
+  for (const who of [{ as: worker }, { as: worker, page: true }, {}, { as: 'page', origin: 'http://elsewhere.example' }]) for (const path of ['health/export', 'health']) {
+    const refused = await ask('GET', `${path}?c=${c}`, who)
+    assert.equal(refused.status, 403, path); assert.deepEqual(Object.keys(refused.value), ['error'], path); assert.equal(typeof refused.value.error, 'string')
+    assert.equal('content-disposition' in refused.headers, false, 'a refusal names no file')
+    for (const key of healthKeys) assert.equal(key in refused.value, false)
+  }
+  // with no collective named it is Main's
+  const main = await pair('')
+  assert.equal(main.company, 'main'); assert.deepEqual(main.figures, main.health.value)
+  assert.equal(main.report.headers['content-disposition'], `attachment; filename="collective-health-main-${main.exportedAt.replace(/[-:.]/g, '')}.json"`)
+  // only a GET, and only that path
+  assert.notEqual((await ask('POST', `health/export?c=${c}`, { as: 'page', body: {} })).status, 200)
+  for (const path of ['health/export/more', 'health/other']) { const got = await ask('GET', `${path}?c=${c}`, { as: 'page' }); assert.notEqual(got.status, 200, path); for (const key of healthKeys) assert.equal(key in got.value, false) }
+  ok('Wave 13: the owner downloads the health figures as a named file; a worker, another program and another origin are refused, and health is unchanged')
 }
 
 // The session tools judge their own process: these three names are set as given for one check, and put back after it.

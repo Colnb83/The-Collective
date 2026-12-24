@@ -3865,7 +3865,7 @@ await regression("Wave 11: a repository's size is remembered for one minute, the
 await regression('recentStats counts the runs that ended lately, in all and by tool, from memory only', async () => {
   const { dir, crew, board, done } = switchSetup()
   try {
-    const none = { runs: 0, done: 0, failed: 0, stopped: 0 }
+    const none = { runs: 0, done: 0, failed: 0, stopped: 0, costUsd: 0, byReason: {} }
     assert.deepEqual(board.recentStats(), { windowMs: 86400000, ...none, byTool: {} })
     const ago = hours => new Date(Date.now() - hours * 3600000).toISOString()
     const add = (id, cli, status, endedAt) => crew.workers.set(id, { id, name: id, cli, status, startedAt: ago(30), endedAt, parent: {} })
@@ -3875,11 +3875,55 @@ await regression('recentStats counts the runs that ended lately, in all and by t
     board.saveNow(); crew.saveNow()
     const before = files(), save = board.save, crewSave = crew.save
     board.save = crew.save = () => assert.fail('nothing is saved')
-    assert.deepEqual(board.recentStats(), { windowMs: 86400000, runs: 4, done: 1, failed: 1, stopped: 1, byTool: {
-      claude: { runs: 2, done: 1, failed: 1, stopped: 0 }, kimi: { ...none, runs: 1, stopped: 1 }, '(none)': { ...none, runs: 1 } } })
+    assert.deepEqual(board.recentStats(), { windowMs: 86400000, runs: 4, done: 1, failed: 1, stopped: 1, costUsd: 0, byReason: { other: 1 }, byTool: {
+      claude: { runs: 2, done: 1, failed: 1, stopped: 0, costUsd: 0, byReason: { other: 1 } }, kimi: { ...none, runs: 1, stopped: 1 }, '(none)': { ...none, runs: 1 } } })
     assert.deepEqual(board.recentStats(3600000), { windowMs: 3600000, ...none, runs: 1, done: 1, byTool: { claude: { ...none, runs: 1, done: 1 } } })
     board.save = save; crew.save = crewSave
     assert.deepEqual(files(), before, 'no file is written')
+    crew.workers.clear()
+  } finally { await done() }
+})
+
+await regression('recentStats adds up what the last day cost and why its failed runs failed, in all and by tool, from memory only', async () => {
+  const { dir, crew, board, done } = switchSetup()
+  try {
+    const ago = hours => new Date(Date.now() - hours * 3600000).toISOString()
+    const add = (id, cli, status, more = {}) => crew.workers.set(id, { id, name: id, cli, status, startedAt: ago(30), endedAt: ago(2), parent: {}, ...more })
+    add('l1', 'claude', 'failed', { failedWhy: 'limit', costUsd: 0.5 }); add('l2', 'claude', 'failed', { failedWhy: 'limit' })
+    add('s1', 'claude', 'failed', { failedWhy: 'sign-in' }); add('s2', 'claude', 'failed', { failedWhy: 'session', costUsd: 0.25 })
+    add('o1', 'claude', 'failed'); add('o2', 'claude', 'failed', { failedWhy: '' }); add('o3', 'codex', 'failed', { failedWhy: 42, costUsd: 'much' })
+    add('d1', 'codex', 'done', { costUsd: 0.1, failedWhy: 'limit' }); add('d2', 'codex', 'stopped', { costUsd: 0.2, failedWhy: 'session' }) // 0.30000000000000004
+    add('g1', 'gemini', 'done', { costUsd: 1.23456 })
+    for (const id of ['k1', 'k2', 'k3']) add(id, 'kimi', 'done', { costUsd: 0.00004 }) // each alone rounds to nothing; together they do not
+    add('n1', 'kimi', 'done', { costUsd: NaN }); add('n2', 'kimi', 'lost', { costUsd: Infinity, failedWhy: 'limit' }); add('n3', undefined, 'done', { costUsd: null })
+    add('x1', 'claude', 'failed', { failedWhy: 'limit', costUsd: 5, endedAt: ago(25) }); add('x2', 'grok', 'done', { costUsd: 7, endedAt: ago(25) })
+    add('x3', 'claude', 'running', { failedWhy: 'limit', costUsd: 9 }); add('x4', 'claude', 'failed', { failedWhy: 'limit', costUsd: 3, endedAt: undefined })
+    const files = () => readdirSync(dir, { recursive: true }).sort()
+    board.saveNow(); crew.saveNow()
+    const before = files(), save = board.save, crewSave = crew.save, events = crew.events.get
+    board.save = crew.save = () => assert.fail('nothing is saved')
+    crew.events.get = () => assert.fail('no log is read')
+    let stats
+    try { stats = board.recentStats() } finally { board.save = save; crew.save = crewSave; crew.events.get = events }
+    assert.deepEqual(stats, { windowMs: 86400000, runs: 16, done: 7, failed: 7, stopped: 1, costUsd: 2.2847, byReason: { limit: 2, 'sign-in': 1, session: 1, other: 3 }, byTool: {
+      claude: { runs: 6, done: 0, failed: 6, stopped: 0, costUsd: 0.75, byReason: { limit: 2, 'sign-in': 1, session: 1, other: 2 } },
+      codex: { runs: 3, done: 1, failed: 1, stopped: 1, costUsd: 0.3, byReason: { other: 1 } },
+      gemini: { runs: 1, done: 1, failed: 0, stopped: 0, costUsd: 1.2346, byReason: {} },
+      kimi: { runs: 5, done: 4, failed: 0, stopped: 0, costUsd: 0.0001, byReason: {} },
+      '(none)': { runs: 1, done: 1, failed: 0, stopped: 0, costUsd: 0, byReason: {} } } })
+    assert.equal(stats.byTool.grok, undefined, 'a run that ended before the window opens no bucket')
+    for (const tool of Object.values(stats.byTool)) assert.equal(Object.values(tool.byReason).reduce((sum, n) => sum + n, 0), tool.failed, 'every failed run has exactly one reason')
+    assert.notEqual(stats.byReason, stats.byTool.claude.byReason, 'each count is its own object')
+    assert.deepEqual(files(), before, 'no file is written')
+    assert.equal(crew.workers.get('l1').costUsd, 0.5); assert.equal(crew.workers.get('o1').failedWhy, undefined, 'and no run is changed')
+    crew.workers.clear()
+    // a time written another way is still read as a time, and a window with no beginning takes every ended run
+    const short = hours => ago(hours).replace(/\.\d{3}Z$/, '+00:00'), one = { runs: 1, done: 0, failed: 1, stopped: 0, costUsd: 0.5, byReason: { limit: 1 } }
+    add('t1', 'claude', 'failed', { failedWhy: 'limit', costUsd: 0.5, endedAt: short(2) }); add('t2', 'claude', 'failed', { failedWhy: 'session', costUsd: 2, endedAt: short(30) })
+    add('t3', 'claude', 'done', { costUsd: 4, endedAt: new Date(Date.now() - 30 * 3600000).toUTCString() }); add('t4', 'claude', 'done', { costUsd: 8, endedAt: ago(-1) }); add('t5', 'claude', 'done', { costUsd: 8, endedAt: short(-1) })
+    assert.deepEqual(board.recentStats(), { windowMs: 86400000, ...one, byTool: { claude: one } }, 'neither the earlier ones nor one that ends in the future')
+    const every = { runs: 3, done: 1, failed: 2, stopped: 0, costUsd: 6.5, byReason: { limit: 1, session: 1 } }
+    assert.deepEqual(board.recentStats(Infinity), { windowMs: Infinity, ...every, byTool: { claude: every } })
     crew.workers.clear()
   } finally { await done() }
 })

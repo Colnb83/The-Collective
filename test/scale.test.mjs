@@ -812,5 +812,51 @@ const megabytes = 'x'.repeat(4 << 20)
   ok('teamBalance: a team of 6,000 is counted in under a millisecond from memory alone')
 }
 
+{ // ---- what the last day cost and why its runs failed: from memory only, and fast on thousands of ended runs
+  const dir = mkdtempSync(join(tmpdir(), 'scale-recent-'))
+  const crew = new Crew({ stateDir: dir }), board = new Board(crew)
+  const none = { runs: 0, done: 0, failed: 0, stopped: 0, costUsd: 0, byReason: {} }
+  assert.deepEqual(board.recentStats(), { windowMs: 86400000, ...none, byTool: {} }, 'an empty board')
+
+  const tools = ['claude', 'codex', 'gemini', undefined], whys = ['limit', 'sign-in', 'session', undefined, '']
+  const ago = hours => new Date(Date.now() - hours * 3600000).toISOString()
+  // 6,000 runs of the last day: every fifth failed, every twentieth was stopped, the rest are done, and each cost a quarter of a cent
+  for (let i = 0; i < 6000; i++) crew.workers.set(`r${i}`, runOf(`r${i}`, { cli: tools[i % 4], status: i % 5 === 0 ? 'failed' : i % 20 === 1 ? 'stopped' : 'done', endedAt: ago(1 + i % 20), costUsd: 0.0025, ...(i % 5 === 0 ? { failedWhy: whys[i / 5 % 5] } : {}) }))
+  for (let i = 0; i < 1000; i++) crew.workers.set(`old${i}`, runOf(`old${i}`, { cli: 'claude', status: 'failed', failedWhy: 'limit', endedAt: ago(30), costUsd: 1 }))
+  for (let i = 0; i < 300; i++) crew.workers.set(`w${i}`, runOf(`w${i}`, { cli: 'codex', status: 'running', costUsd: 1 }))
+  const real = { ...fs }, exec = { execFile: childProcess.execFile, execFileSync: childProcess.execFileSync, spawn: childProcess.spawn, changes: Board.prototype.changes, list: board.list, events: crew.events.get, save: board.save, crewSave: crew.save }
+  let looked = 0
+  const count = call => (...args) => { looked++; return call(...args) }
+  const reads = ['statSync', 'lstatSync', 'existsSync', 'readdirSync', 'readFileSync', 'accessSync', 'realpathSync', 'openSync', 'writeFileSync', 'renameSync']
+  for (const name of reads) fs[name] = count(real[name])
+  for (const name of ['execFile', 'execFileSync', 'spawn']) childProcess[name] = count(exec[name])
+  Board.prototype.changes = function (...args) { looked++; return exec.changes.apply(this, args) }
+  board.list = (...args) => { looked++; return exec.list.apply(board, args) }
+  crew.events.get = (...args) => { looked++; return exec.events.apply(crew.events, args) }
+  board.save = crew.save = () => { looked++ }
+  syncBuiltinESMExports()
+  let big, took = Infinity
+  try { for (let n = 0; n < 50; n++) { const start = performance.now(); big = board.recentStats(); took = Math.min(took, performance.now() - start) } }
+  finally { for (const name of reads) fs[name] = real[name]; Object.assign(childProcess, { execFile: exec.execFile, execFileSync: exec.execFileSync, spawn: exec.spawn }); syncBuiltinESMExports(); Board.prototype.changes = exec.changes; delete board.list; crew.events.get = exec.events; board.save = exec.save; crew.save = exec.crewSave }
+  assert.equal(looked, 0, 'no file, no folder, no git, no log, no save, no look through the tasks')
+  assert.ok(took < 1, `under 1 ms on 6,000 runs of the last day among 7,300: ${took.toFixed(3)} ms`)
+  assert.deepEqual(Object.keys(big), ['windowMs', 'runs', 'done', 'failed', 'stopped', 'costUsd', 'byReason', 'byTool'])
+  assert.deepEqual(Object.keys(big.byTool), ['claude', 'codex', 'gemini', '(none)'])
+  const { byTool, ...all } = big
+  assert.deepEqual(all, { windowMs: 86400000, runs: 6000, done: 4500, failed: 1200, stopped: 300, costUsd: 15, byReason: { limit: 240, 'sign-in': 240, session: 240, other: 480 } }, 'the older and the running ones add neither cost nor reason')
+  const sum = key => Object.values(byTool).reduce((total, tool) => total + tool[key], 0)
+  assert.deepEqual([sum('runs'), sum('done'), sum('failed'), sum('stopped'), sum('costUsd')], [6000, 4500, 1200, 300, 15])
+  for (const [name, tool] of Object.entries(byTool)) {
+    assert.deepEqual(Object.keys(tool), ['runs', 'done', 'failed', 'stopped', 'costUsd', 'byReason'], name)
+    assert.equal(tool.runs, 1500); assert.equal(tool.costUsd, 3.75, `${name} cost its own 1,500 runs and no more`)
+    assert.equal(Object.values(tool.byReason).reduce((total, n) => total + n, 0), tool.failed, `every failed run of ${name} has one reason`)
+  }
+  for (const why of Object.keys(big.byReason)) assert.equal(Object.values(byTool).reduce((total, tool) => total + (tool.byReason[why] ?? 0), 0), big.byReason[why], why)
+  const hour = { ...none, runs: 300, failed: 300, costUsd: 0.75, byReason: { limit: 60, 'sign-in': 60, session: 60, other: 120 } }
+  assert.deepEqual(board.recentStats(5400000), { windowMs: 5400000, ...hour, byTool: { claude: hour } }, 'a shorter window takes only its own')
+  board.stop(); crew.close?.(); rmSync(dir, { recursive: true, force: true })
+  ok('recentStats: the cost and the failure reasons of 6,000 runs are counted in under a millisecond from memory alone')
+}
+
 console.log(`\n${passed} checks passed`)
 process.exit(0)
